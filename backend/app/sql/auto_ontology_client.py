@@ -233,11 +233,35 @@ class AutoOntologyClient:
         api_key: str,
         timeout_seconds: int = 300,
         target_db: str | None = None,
+        managed_cap_id: str | None = None,
     ) -> None:
         self.base_url = _normalize_base_url(base_url)
         self.api_key = (api_key or "").strip()
         self.timeout_seconds = max(15, min(900, int(timeout_seconds or 300)))
         self.target_db: str | None = normalize_target_db(target_db)
+        self.managed_cap_id: str | None = managed_cap_id
+
+    @classmethod
+    def from_managed_cap(cls, cap_id: str, target_db: str | None = None) -> AutoOntologyClient | None:
+        """从纯内存 EdgeSecretVault 动态取只读凭据构造直连客户端（凭据永不落盘）。"""
+        from ..service.edge.policy_guard import edge_secret_vault
+
+        entry = edge_secret_vault.get_secret(cap_id)
+        if not entry:
+            return None
+        secret = entry.get("secret") if isinstance(entry.get("secret"), dict) else entry
+        if not isinstance(secret, dict):
+            return None
+        base_url = str(secret.get("base_url") or secret.get("endpoint") or "").strip()
+        api_key = str(secret.get("api_key") or secret.get("token") or "").strip()
+        if not base_url or not api_key:
+            return None
+        return cls(
+            base_url=base_url,
+            api_key=api_key,
+            target_db=target_db or str(secret.get("target_db") or ""),
+            managed_cap_id=cap_id,
+        )
 
     @classmethod
     async def from_saved_config(cls, target_db: str | None = None) -> AutoOntologyClient | None:
@@ -377,6 +401,45 @@ class AutoOntologyClient:
                 "target_db 不能为空，必须显式指定为 fencinginfo 或 equestrianinfo，严禁留空以防跨库检索"
             )
 
+        try:
+            return await self._ask_question_once(
+                question=question,
+                conversation_id=conversation_id,
+                effective_target_db=effective_target_db,
+                on_progress=on_progress,
+            )
+        except PermissionError:
+            if not self.managed_cap_id:
+                raise
+            from ..service.edge.heartbeat_agent import edge_heartbeat_agent
+            from ..service.edge.policy_guard import edge_secret_vault
+
+            await edge_heartbeat_agent.force_sync_now(debounce_seconds=30.0)
+            refreshed = edge_secret_vault.get_secret(self.managed_cap_id)
+            if refreshed:
+                sec = refreshed.get("secret") if isinstance(refreshed.get("secret"), dict) else refreshed
+                if isinstance(sec, dict):
+                    new_key = str(sec.get("api_key") or sec.get("token") or "").strip()
+                    new_url = str(sec.get("base_url") or sec.get("endpoint") or "").strip()
+                    if new_key:
+                        self.api_key = new_key
+                    if new_url:
+                        self.base_url = _normalize_base_url(new_url)
+            return await self._ask_question_once(
+                question=question,
+                conversation_id=conversation_id,
+                effective_target_db=effective_target_db,
+                on_progress=on_progress,
+            )
+
+    async def _ask_question_once(
+        self,
+        *,
+        question: str,
+        conversation_id: str | None,
+        effective_target_db: str,
+        on_progress: Callable[[str], Coroutine[Any, Any, None]] | None = None,
+    ) -> dict[str, Any]:
         url = f"{self.base_url}/api/chat/completions"
         payload: dict[str, Any] = {
             "question": question.strip(),
@@ -401,8 +464,8 @@ class AutoOntologyClient:
         try:
             async with httpx.AsyncClient(**self._client_kwargs(float(self.timeout_seconds))) as client:
                 async with client.stream("POST", url, headers=headers, json=payload) as resp:
-                    if resp.status_code == 401:
-                        raise PermissionError("API Token 无效或已被撤销（HTTP 401）")
+                    if resp.status_code in (401, 403):
+                        raise PermissionError(f"API Token 无效或已被撤销（HTTP {resp.status_code}）")
                     if resp.status_code == 409:
                         raise RuntimeError("Auto Ontology 同一会话上一轮查询尚未结束（HTTP 409）")
                     resp.raise_for_status()

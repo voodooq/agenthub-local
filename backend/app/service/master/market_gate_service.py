@@ -1,0 +1,476 @@
+"""
+主控端双阶段零信任门禁与能力发布服务（MarketGateService）。
+职责：
+1. 一次性激活码签发、核销绑定、60 秒心跳响应与远程 Kill-Switch；
+2. 第一道门：能力市场准入 4 项自动前置体检、管理员审批与 API 级 403 防枚举；
+3. 第二道门：7 类能力多版本草稿/测试门禁（Test Gate）/原子发布与历史稳定版一键回滚；
+4. 单项能力授权申请与审批流。
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import secrets
+import time
+import uuid
+from typing import Any
+
+from fastapi import HTTPException
+
+from ...core.config import settings
+from ...core.logging_config import logger
+from ...repository.master_repository import MasterRepository
+from ...schema.access_control import parse_scope_input
+from ...schema.master_edge_schema import (
+    CreateCapabilityRequest,
+    CreateCapabilityVersionRequest,
+    CreateNodeTokenRequest,
+    EdgeActivateRequest,
+    EdgeHeartbeatRequest,
+    EdgeMarketAccessApplyRequest,
+    KillSwitchRequest,
+    ReviewEntitlementRequest,
+    ReviewMarketRequest,
+)
+from .crypto_issuer import crypto_issuer
+
+
+def _parse_semver(ver: str) -> tuple[int, ...]:
+    nums: list[int] = []
+    for seg in (ver or "0.0.0").strip().lstrip("vV").split("."):
+        digits = "".join(ch for ch in seg if ch.isdigit())
+        nums.append(int(digits) if digits else 0)
+    while len(nums) < 3:
+        nums.append(0)
+    return tuple(nums[:3])
+
+
+def is_semver_gte(current_ver: str, min_ver: str) -> bool:
+    """比较语义化版本号 current_ver >= min_ver。"""
+    return _parse_semver(current_ver) >= _parse_semver(min_ver)
+
+
+def _hash_activation_token(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.strip().encode("utf-8")).hexdigest()
+
+
+def _slugify_cap_id(raw: str) -> str:
+    cleaned = "".join(ch.lower() if (ch.isalnum() or ch in "_-") else "_" for ch in (raw or "").strip())
+    cleaned = cleaned.strip("_-")[:48]
+    return cleaned or f"cap_{uuid.uuid4().hex[:8]}"
+
+
+class MarketGateService:
+    """主控端节点许可、能力市场双门禁与多版本发布服务。"""
+
+    async def create_activation_node(self, payload: CreateNodeTokenRequest) -> dict[str, Any]:
+        """预创建边缘节点并生成一次性明文激活码（仅此处返回一次，落库只存 SHA-256）。"""
+        raw_token = f"ah_act_{secrets.token_urlsafe(18)}"
+        node_id = f"node_{uuid.uuid4().hex[:10]}"
+        scope_dict = parse_scope_input(payload.bound_scope)
+        node = await MasterRepository.create_node_record(
+            node_id=node_id,
+            node_name=payload.node_name.strip(),
+            org_name=payload.org_name.strip(),
+            activation_token_hash=_hash_activation_token(raw_token),
+            bound_role=payload.bound_role,
+            bound_scope_json=json.dumps(scope_dict, ensure_ascii=False),
+        )
+        return {
+            "node": node,
+            "activation_token": raw_token,
+            "master_pubkey": crypto_issuer.get_master_public_key_b64(),
+        }
+
+    async def activate_node(self, payload: EdgeActivateRequest) -> dict[str, Any]:
+        """核销一次性激活码、绑定硬件指纹与双公钥并签发首份签名 PolicyBundle。"""
+        tok_hash = _hash_activation_token(payload.activation_token)
+        pending = await MasterRepository.get_node_by_token_hash(tok_hash)
+        if not pending:
+            raise HTTPException(status_code=401, detail="ACTIVATION_TOKEN_INVALID")
+
+        try:
+            await MasterRepository.bind_activated_node(
+                node_id=str(pending["node_id"]),
+                device_fingerprint_hash=payload.device_fingerprint_hash.strip(),
+                node_sign_pubkey=payload.node_sign_pubkey_b64.strip(),
+                node_enc_pubkey=payload.node_enc_pubkey_b64.strip(),
+                client_version=payload.client_version.strip(),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        bundle = await crypto_issuer.issue_policy_bundle(str(pending["node_id"]))
+        return {
+            "node_id": pending["node_id"],
+            "policy_bundle": bundle,
+            "server_unix_ts": time.time(),
+        }
+
+    async def handle_heartbeat(self, node: dict[str, Any], payload: EdgeHeartbeatRequest) -> dict[str, Any]:
+        """处理客户端 60 秒轻量心跳，下发熔断指令或最新策略包。"""
+        node_id = str(node["node_id"])
+        status = str(node.get("status") or "")
+        now_ts = time.time()
+
+        if status == "REVOKED":
+            return {"action": "REVOKE", "status": status, "server_unix_ts": now_ts}
+        if status == "SUSPENDED":
+            return {"action": "SUSPEND", "status": status, "server_unix_ts": now_ts}
+
+        expected_fp = str(node.get("device_fingerprint_hash") or "")
+        if expected_fp and payload.device_fingerprint_hash.strip() != expected_fp:
+            await MasterRepository.record_security_audit_event(
+                node_id=node_id,
+                level="L3",
+                event_type="DEVICE_FINGERPRINT_MISMATCH",
+                summary={"expected": expected_fp[:12], "received": payload.device_fingerprint_hash[:12]},
+            )
+            await MasterRepository.update_node_status(
+                node_id,
+                status="SUSPENDED",
+                market_access_status="SUSPENDED",
+                bump_policy=True,
+            )
+            return {"action": "SUSPEND", "status": "SUSPENDED", "server_unix_ts": now_ts}
+
+        await MasterRepository.touch_node_heartbeat(node_id, payload.client_version.strip())
+        latest_ver = int(node.get("policy_version") or 1)
+        if int(payload.policy_version or 0) < latest_ver:
+            bundle = await crypto_issuer.issue_policy_bundle(node_id)
+            return {
+                "action": "UPDATE_POLICY",
+                "policy_version": latest_ver,
+                "policy_bundle": bundle,
+                "server_unix_ts": now_ts,
+            }
+
+        return {
+            "action": "NOOP",
+            "policy_version": latest_ver,
+            "server_unix_ts": now_ts,
+        }
+
+    async def kill_switch_node(self, node_id: str, req: KillSwitchRequest) -> dict[str, Any]:
+        """主控管理员触发远程节点暂停、吊销或恢复。"""
+        node = await MasterRepository.get_node_by_id(node_id)
+        if not node:
+            raise HTTPException(status_code=404, detail="节点不存在")
+
+        if req.action == "RESTORE":
+            updated = await MasterRepository.update_node_status(
+                node_id,
+                status="ACTIVE",
+                market_access_status="LOCKED",
+                bump_policy=True,
+            )
+        elif req.action == "SUSPEND":
+            updated = await MasterRepository.update_node_status(
+                node_id,
+                status="SUSPENDED",
+                market_access_status="SUSPENDED",
+                bump_policy=True,
+            )
+        else:
+            updated = await MasterRepository.update_node_status(
+                node_id,
+                status="REVOKED",
+                market_access_status="SUSPENDED",
+                bump_policy=True,
+            )
+            await MasterRepository.revoke_node_vault_secrets(node_id)
+
+        await MasterRepository.record_security_audit_event(
+            node_id=node_id,
+            level="L2" if req.action == "RESTORE" else "L3",
+            event_type=f"NODE_KILL_SWITCH_{req.action}",
+            summary={"reason": req.reason},
+        )
+        return updated or {}
+
+    # ────────────────────────── 第一道门：市场准入审计 ──────────────────────────
+
+    async def submit_market_access_request(
+        self,
+        node: dict[str, Any],
+        payload: EdgeMarketAccessApplyRequest,
+    ) -> dict[str, Any]:
+        """执行 4 项自动前置体检，通过后推管理员审批。"""
+        node_id = str(node["node_id"])
+        fp_match = payload.device_fingerprint_hash.strip() == str(node.get("device_fingerprint_hash") or "")
+        ver_ok = is_semver_gte(payload.client_version, settings.min_safe_client_version)
+        chain_intact = not (await MasterRepository.has_broken_audit_chain(node_id))
+        no_l3_7d = (await MasterRepository.count_recent_l3_events(node_id, days=7)) == 0
+
+        checks = {
+            "fingerprint_match": fp_match,
+            "version_compliant": ver_ok,
+            "audit_chain_intact": chain_intact,
+            "no_open_l3_alerts_7d": no_l3_7d,
+        }
+        auto_passed = all(checks.values())
+        req_status = "PENDING" if auto_passed else "AUTO_REJECTED"
+
+        record = await MasterRepository.create_market_request(
+            node_id=node_id,
+            device_fingerprint_hash=payload.device_fingerprint_hash.strip(),
+            client_version=payload.client_version.strip(),
+            auto_check_passed=auto_passed,
+            auto_check_report_json=json.dumps(checks, ensure_ascii=False),
+            apply_reason=payload.reason.strip(),
+            status=req_status,
+        )
+        if auto_passed:
+            asyncio.create_task(
+                self._notify_admins_market_pending(
+                    node_name=str(node.get("node_name") or node_id),
+                    role=str(node.get("bound_role") or "guest"),
+                    reason=payload.reason.strip(),
+                )
+            )
+        return {
+            "status": req_status,
+            "auto_check_passed": auto_passed,
+            "checks": checks,
+            "request": record,
+        }
+
+    @staticmethod
+    async def _notify_admins_market_pending(*, node_name: str, role: str, reason: str) -> None:
+        try:
+            from ...repository.db import db_manager
+            from ..personal_assistant_service import personal_assistant_service
+
+            async with db_manager.get_connection() as conn:
+                cur = await conn.execute(
+                    """
+                    SELECT link_id, channel_type, target_user_id
+                    FROM dialogue_channel_links
+                    WHERE bound_role = 'hq_admin' AND status = 'active' AND target_user_id != ''
+                    LIMIT 3
+                    """
+                )
+                links = [dict(r) for r in await cur.fetchall()]
+            msg = (
+                f"[能力市场准入待审]\n"
+                f"节点：{node_name}（角色：{role}）\n"
+                f"4 项自动安全体检已全部通过。\n"
+                f"申请说明：{reason or '无'}"
+            )
+            for lk in links:
+                await personal_assistant_service.push_im_proactive_message(
+                    channel_type=str(lk["channel_type"]),
+                    link_id=str(lk["link_id"]),
+                    target_user_id=str(lk["target_user_id"]),
+                    text=msg,
+                    enqueue_on_fail=False,
+                )
+        except Exception as exc:
+            logger.debug(f"[MarketGate] 推送管理员待审通知跳过: {exc}")
+
+    async def review_market_request(
+        self,
+        request_id: str,
+        payload: ReviewMarketRequest,
+        reviewed_by: str,
+    ) -> dict[str, Any]:
+        exp_ts = time.time() + payload.expires_days * 86400.0 if payload.approved else None
+        try:
+            return await MasterRepository.review_market_request(
+                request_id=request_id,
+                approved=payload.approved,
+                catalog_scope=payload.catalog_scope,
+                expires_at=exp_ts,
+                review_note=payload.review_note.strip(),
+                reviewed_by=reviewed_by,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @staticmethod
+    async def assert_market_approved(node: dict[str, Any]) -> None:
+        """API 级防枚举硬拦截：未通过第一道门且有效期内直接 403 并写审计。"""
+        node_id = str(node["node_id"])
+        status = str(node.get("status") or "")
+        m_status = str(node.get("market_access_status") or "LOCKED")
+        exp_ts = node.get("market_access_expires_at")
+        expired = exp_ts is not None and float(exp_ts) < time.time()
+
+        if status != "ACTIVE" or m_status != "APPROVED" or expired:
+            await MasterRepository.record_security_audit_event(
+                node_id=node_id,
+                level="L3",
+                event_type="UNAUTHORIZED_MARKET_PROBE",
+                summary={"node_status": status, "market_status": m_status, "expired": expired},
+            )
+            raise HTTPException(status_code=403, detail="MARKET_ACCESS_NOT_APPROVED")
+
+    # ────────────────────────── 第二道门：多版本能力发布与申请 ──────────────────────────
+
+    async def create_capability(self, payload: CreateCapabilityRequest) -> dict[str, Any]:
+        cap_id = payload.cap_id.strip() if payload.cap_id else f"{payload.cap_type}_{_slugify_cap_id(payload.name)}"
+        vault_id = ""
+        if payload.readonly_conn_secret:
+            vault_id = f"vault_{cap_id}"
+            enc_blob = crypto_issuer.encrypt_vault_secret(payload.readonly_conn_secret)
+            await MasterRepository.upsert_readonly_vault(
+                vault_id=vault_id,
+                cap_id=cap_id,
+                node_id="*",
+                conn_type=payload.conn_type,
+                encrypted_conn_json=enc_blob,
+            )
+
+        try:
+            return await MasterRepository.create_capability_and_initial_version(
+                cap_id=cap_id,
+                cap_type=payload.cap_type,
+                name=payload.name.strip(),
+                domain=payload.domain.strip(),
+                description=payload.description.strip(),
+                version=payload.version.strip(),
+                oss_object_key=payload.oss_object_key.strip(),
+                artifact_sha256=payload.artifact_sha256.strip(),
+                sanitized_meta_json=json.dumps(payload.sanitized_meta, ensure_ascii=False),
+                access_policies_json=json.dumps(payload.access_policies, ensure_ascii=False),
+                readonly_vault_ref=vault_id,
+                change_log=payload.change_log.strip(),
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"创建能力失败: {exc}") from exc
+
+    async def create_capability_version(
+        self,
+        cap_id: str,
+        payload: CreateCapabilityVersionRequest,
+    ) -> dict[str, Any]:
+        try:
+            return await MasterRepository.add_capability_version(
+                cap_id=cap_id,
+                version=payload.version.strip(),
+                oss_object_key=payload.oss_object_key.strip(),
+                artifact_sha256=payload.artifact_sha256.strip(),
+                sanitized_meta_json=json.dumps(payload.sanitized_meta, ensure_ascii=False),
+                access_policies_json=json.dumps(payload.access_policies, ensure_ascii=False),
+                source_retro_ids_json=json.dumps(payload.source_retro_ids, ensure_ascii=False),
+                change_log=payload.change_log.strip(),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    async def run_capability_version_test(self, cap_id: str, version: str) -> dict[str, Any]:
+        """执行发布前自动化 Test Gate 冒烟校验。"""
+        cap = await MasterRepository.get_capability(cap_id)
+        if not cap:
+            raise HTTPException(status_code=404, detail="能力不存在")
+        ver_row = await MasterRepository.get_capability_version(cap_id, version)
+        if not ver_row:
+            raise HTTPException(status_code=404, detail="指定版本不存在")
+
+        cap_type = str(cap["cap_type"])
+        try:
+            meta = json.loads(ver_row.get("sanitized_meta_json") or "{}")
+        except json.JSONDecodeError:
+            meta = {}
+
+        issues: list[str] = []
+        if cap_type in ("wiki", "kb"):
+            if not str(ver_row.get("oss_object_key") or "").strip() and not meta:
+                issues.append("wiki/kb 能力缺少 OSS 归档路径或元信息摘要")
+        elif cap_type == "schema":
+            if not meta.get("entities") and not meta.get("tables") and not meta.get("target_db"):
+                issues.append("schema 能力缺少 entities/tables/target_db 结构定义")
+        elif cap_type == "mcp":
+            vault = await MasterRepository.get_active_vault_for_cap(cap_id, "*")
+            if not vault and not meta.get("endpoint"):
+                issues.append("mcp 能力缺少托管只读凭据或端点定义")
+        elif cap_type == "expert":
+            if not meta.get("system_prompt") and not meta.get("description"):
+                issues.append("expert 能力缺少人设 system_prompt 或说明")
+
+        passed = len(issues) == 0
+        report = {
+            "cap_id": cap_id,
+            "version": version,
+            "cap_type": cap_type,
+            "passed": passed,
+            "issues": issues,
+            "checked_at": time.time(),
+        }
+        updated = await MasterRepository.update_capability_version_test_result(
+            cap_id=cap_id,
+            version=version,
+            test_passed=passed,
+            test_report_json=json.dumps(report, ensure_ascii=False),
+        )
+        return {"passed": passed, "report": report, "version_record": updated}
+
+    async def publish_capability_version(self, cap_id: str, target_version: str) -> dict[str, Any]:
+        try:
+            return await MasterRepository.publish_capability_version(cap_id, target_version.strip())
+        except ValueError as exc:
+            msg = str(exc)
+            if "未找到" in msg:
+                raise HTTPException(status_code=404, detail=msg) from exc
+            raise HTTPException(status_code=400, detail=msg) from exc
+
+    async def list_visible_catalog(self, node: dict[str, Any]) -> list[dict[str, Any]]:
+        await self.assert_market_approved(node)
+        try:
+            scope_domains = json.loads(node.get("catalog_scope_json") or "[]")
+        except json.JSONDecodeError:
+            scope_domains = []
+
+        items = await MasterRepository.list_published_catalog_for_domains(scope_domains)
+        ent_rows = await MasterRepository.list_entitlements(node_id=str(node["node_id"]))
+        ent_map = {str(e["cap_id"]): e for e in ent_rows}
+        for it in items:
+            ent = ent_map.get(str(it["cap_id"]))
+            it["entitlement_status"] = ent["status"] if ent else "NONE"
+            it["granted_version"] = ent["granted_version"] if ent else ""
+        return items
+
+    async def apply_capability(self, node: dict[str, Any], cap_id: str, reason: str) -> dict[str, Any]:
+        await self.assert_market_approved(node)
+        cap = await MasterRepository.get_capability(cap_id)
+        if not cap or cap.get("status") != "PUBLISHED" or not cap.get("published_version"):
+            raise HTTPException(status_code=404, detail="CAPABILITY_NOT_PUBLISHED")
+
+        try:
+            scope_domains = json.loads(node.get("catalog_scope_json") or "[]")
+        except json.JSONDecodeError:
+            scope_domains = []
+        if scope_domains and "*" not in scope_domains:
+            allowed = {str(d).lower() for d in scope_domains}
+            if str(cap.get("domain") or "").lower() not in allowed:
+                raise HTTPException(status_code=403, detail="CAPABILITY_OUT_OF_CATALOG_SCOPE")
+
+        return await MasterRepository.upsert_entitlement_request(
+            node_id=str(node["node_id"]),
+            cap_id=cap_id,
+            granted_version=str(cap["published_version"]),
+            apply_reason=reason.strip(),
+        )
+
+    async def review_entitlement(
+        self,
+        entitlement_id: int,
+        payload: ReviewEntitlementRequest,
+        granted_by: str,
+    ) -> dict[str, Any]:
+        exp_ts = time.time() + payload.expires_days * 86400.0 if payload.approved else None
+        try:
+            return await MasterRepository.review_entitlement(
+                entitlement_id=entitlement_id,
+                approved=payload.approved,
+                expires_at=exp_ts,
+                pin_version=payload.pin_version,
+                granted_by=granted_by,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+market_gate_service = MarketGateService()
+

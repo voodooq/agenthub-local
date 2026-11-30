@@ -137,6 +137,12 @@ class Settings(BaseSettings):
     # 本机访问令牌，由 main.py 启动时动态生成并注入，不持久化
     access_token: str = ""
 
+    # v1.8 主控-边缘双模配置（默认 standalone 100% 向后兼容）
+    agenthub_role: str = "standalone"  # standalone | edge | master | hybrid
+    master_admin_token: str = ""
+    min_safe_client_version: str = "1.7.6"
+    edge_lease_ttl_seconds: int = 259200
+
     # 路径配置
     db_path: str = ""
     profile_path: str = ""

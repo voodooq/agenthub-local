@@ -565,3 +565,54 @@ class SkillService:
             "scope": "workspace",
             "file_path": str(skill_file),
         }
+
+    def verify_and_stage_managed_skill(
+        self,
+        *,
+        skill_name: str,
+        sop_content: str,
+        signature_b64: str,
+        master_pubkey_b64: str,
+        version: str = "1.0.0",
+        description: str = "",
+    ) -> dict[str, Any]:
+        """校验主控 Ed25519 签名后挂载托管 Skill（验签失败立即拒绝）。"""
+        import base64
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        from ..service.master.crypto_issuer import canonical_json_bytes
+
+        clean_name = re.sub(r"[^\w\-]", "", (skill_name or "").strip().lower())
+        if not clean_name or not signature_b64 or not master_pubkey_b64:
+            raise ValueError("MANAGED_SKILL_SIGNATURE_MISSING")
+
+        signing_obj = {"name": clean_name, "version": version, "sop_content": sop_content}
+        try:
+            pub = Ed25519PublicKey.from_public_bytes(base64.b64decode(master_pubkey_b64.encode("ascii")))
+            sig = base64.b64decode(signature_b64.encode("ascii"))
+            pub.verify(sig, canonical_json_bytes(signing_obj))
+        except (InvalidSignature, ValueError, TypeError) as exc:
+            raise ValueError("MANAGED_SKILL_SIGNATURE_INVALID") from exc
+
+        base_root = self.workspace_root or (self.project_root / ".agenthub_managed")
+        target_dir = Path(base_root) / ".managed_skills" / clean_name
+        target_dir.mkdir(parents=True, exist_ok=True)
+        skill_file = target_dir / "SKILL.md"
+        file_body = (
+            f"---\n"
+            f"name: {clean_name}\n"
+            f"command: /{clean_name}\n"
+            f"version: {version}\n"
+            f"managed_by_master: true\n"
+            f"description: {description.strip()}\n"
+            f"---\n\n"
+            f"{sop_content.strip()}\n"
+        )
+        skill_file.write_text(file_body, encoding="utf-8")
+        invalidate_skill_file_cache(skill_file)
+        return {
+            "name": clean_name,
+            "version": version,
+            "managed_by_master": True,
+            "file_path": str(skill_file),
+        }

@@ -44,6 +44,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch } from '@/utils/apiClient';
+import { SchemaOverlayModal } from './SchemaOverlayModal';
 
 export interface SchemaField {
   id?: string;
@@ -95,6 +96,9 @@ export interface SchemaProfile {
   ontology_api_key: string;
   has_ontology_api_key: boolean;
   is_active: boolean;
+  managed_by_master?: number;
+  source_cap_id?: string;
+  master_version?: string;
   entity_count: number;
   relation_count: number;
 }
@@ -257,6 +261,7 @@ export function SchemaGraphView() {
 
   // DDL / Markdown 导入预览弹窗
   const [showImportModal, setShowImportModal] = useState(false);
+  const [showOverlayModal, setShowOverlayModal] = useState(false);
   const [importFormat, setImportFormat] = useState<'auto' | 'sql' | 'markdown'>('auto');
   const [importContent, setImportContent] = useState('');
   const [previewResult, setPreviewResult] = useState<{
@@ -804,31 +809,48 @@ export function SchemaGraphView() {
               </button>
               <button
                 type="button"
-                onClick={handleCloneProfile}
-                className="px-2 py-1.5 rounded-lg border border-border hover:bg-surface-200 text-xs flex items-center gap-1"
-                title="深度克隆当前数据结构空间至新业务线"
+                onClick={() => setShowOverlayModal(true)}
+                className="px-2 py-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/20 text-xs flex items-center gap-1"
+                title="在不修改基线图谱的前提下叠加本地字段注释、同义词与口径"
               >
-                <Copy className="w-3.5 h-3.5" />
-                <span>克隆</span>
+                <Layers className="w-3.5 h-3.5" />
+                <span>本地调优</span>
               </button>
-              <button
-                type="button"
-                onClick={handleExportProfile}
-                className="px-2 py-1.5 rounded-lg border border-border hover:bg-surface-200 text-xs flex items-center gap-1"
-                title="导出为可再次导入的 .md 数据结构与口径文档"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>导出 .md</span>
-              </button>
-              <button
-                type="button"
-                onClick={handleDeleteProfile}
-                className="px-2 py-1.5 rounded-lg border border-rose-500/30 text-rose-500 hover:bg-rose-500/10 text-xs flex items-center gap-1"
-                title="删除当前数据结构空间"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>删除空间</span>
-              </button>
+              {Number(activeProfile.managed_by_master || 0) === 1 ? (
+                <span className="px-2 py-1 rounded-md border border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 text-[11px] font-medium">
+                  主控托管 · 只读直连
+                </span>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={handleCloneProfile}
+                    className="px-2 py-1.5 rounded-lg border border-border hover:bg-surface-200 text-xs flex items-center gap-1"
+                    title="深度克隆当前数据结构空间至新业务线"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>克隆</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleExportProfile}
+                    className="px-2 py-1.5 rounded-lg border border-border hover:bg-surface-200 text-xs flex items-center gap-1"
+                    title="导出为可再次导入的 .md 数据结构与口径文档"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>导出 .md</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleDeleteProfile}
+                    className="px-2 py-1.5 rounded-lg border border-rose-500/30 text-rose-500 hover:bg-rose-500/10 text-xs flex items-center gap-1"
+                    title="删除当前数据结构空间"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>删除空间</span>
+                  </button>
+                </>
+              )}
             </>
           )}
         </div>
@@ -1838,6 +1860,16 @@ export function SchemaGraphView() {
             </div>
           </form>
         </div>
+      )}
+
+      {activeProfile && (
+        <SchemaOverlayModal
+          open={showOverlayModal}
+          profileId={activeProfile.id}
+          profileName={activeProfile.name}
+          onClose={() => setShowOverlayModal(false)}
+          onChanged={() => loadGraph(activeProfile.id)}
+        />
       )}
     </div>
   );

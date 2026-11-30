@@ -1225,10 +1225,36 @@ class MCPManager:
             self.config_path = data_cfg
 
         self._connections: dict[str, BaseMCPConnection] = {}
+        self._managed_servers: dict[str, dict[str, Any]] = {}
         # 记录失败时间戳（单调时钟），超过冷却期后允许自动重新探测，避免一次波动永久拉黑
         self._failed_servers: dict[str, float] = {}
         self._last_mtime: float = 0.0
         self._ensure_default_config()
+
+    def register_managed_servers(self, servers: dict[str, dict[str, Any]]) -> None:
+        """在纯内存中合并主控托管 MCP 服务配置（严禁写入 mcp_servers.json 磁盘文件）。"""
+        for name in list(self._managed_servers.keys()):
+            if name not in servers:
+                self._connections.pop(name, None)
+        self._managed_servers = {
+            str(k): {**dict(v), "managed_by_master": True}
+            for k, v in (servers or {}).items()
+            if isinstance(v, dict)
+        }
+        for name in self._managed_servers:
+            self._failed_servers.pop(name, None)
+
+    def is_managed_server(self, srv_name: str) -> bool:
+        """判断指定 MCP 服务是否为主控端托管的只读资产。"""
+        return srv_name in self._managed_servers
+
+    def get_merged_servers_config(self) -> dict[str, Any]:
+        """合并本地 mcp_servers.json 与纯内存托管 MCP 服务（后者不可改删）。"""
+        disk_cfg = self.load_config()
+        disk_map = dict(extract_mcp_servers_map(disk_cfg))
+        for srv_name, m_cfg in self._managed_servers.items():
+            disk_map[srv_name] = dict(m_cfg)
+        return {"mcpServers": disk_map}
 
     def _ensure_default_config(self) -> None:
         try:
@@ -1398,7 +1424,7 @@ class MCPManager:
     async def _collect_enabled_tools_by_server(self) -> dict[str, list[dict[str, Any]]]:
         """收集所有已启用且健康连接的 MCP Server 工具 Schema，按 server_name 分组。"""
         self._sync_config_mtime()
-        cfg = extract_mcp_servers_map(self.load_config())
+        cfg = extract_mcp_servers_map(self.get_merged_servers_config())
         server_tools: dict[str, list[dict[str, Any]]] = {}
 
         # 清理已被移除或禁用的旧连接
@@ -1514,7 +1540,7 @@ class MCPManager:
         return selected
 
     async def call_mcp_tool(self, namespaced_name: str, arguments: dict[str, Any]) -> str:
-        """路由并调用形如 mcp__<server>__<tool> 的工具"""
+        """路由并调用形如 mcp__<server>__<tool> 的工具（托管服务遇 401/403 触发防抖刷新重试）。"""
         parts = namespaced_name.split("__", 2)
         if len(parts) != 3 or parts[0] != "mcp":
             return f"Error: 非法的 MCP 工具名格式 '{namespaced_name}'"
@@ -1527,7 +1553,25 @@ class MCPManager:
             conn = self._connections.get(srv_name)
         if not conn:
             return f"Error: MCP Server '{srv_name}' 未启用或启动失败。"
-        return await conn.call_tool(raw_tool_name, arguments)
+
+        res = await conn.call_tool(raw_tool_name, arguments)
+        if (
+            self.is_managed_server(srv_name)
+            and isinstance(res, str)
+            and ("401" in res or "403" in res or "Unauthorized" in res)
+        ):
+            from ..service.edge.heartbeat_agent import edge_heartbeat_agent
+
+            await edge_heartbeat_agent.force_sync_now(debounce_seconds=30.0)
+            stale = self._connections.pop(srv_name, None)
+            if stale:
+                await stale.close()
+            self._failed_servers.pop(srv_name, None)
+            await self.get_enabled_tools()
+            refreshed_conn = self._connections.get(srv_name)
+            if refreshed_conn:
+                return await refreshed_conn.call_tool(raw_tool_name, arguments)
+        return res
 
     def has_cooling_servers(self) -> bool:
         """是否存在处于失败冷却期、等待重连的 MCP 服务"""

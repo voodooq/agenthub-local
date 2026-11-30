@@ -1,0 +1,165 @@
+'use client';
+
+import React, { useState } from 'react';
+import { X, Shield, KeyRound, AlertTriangle, Loader2 } from 'lucide-react';
+import { apiFetch } from '@/utils/apiClient';
+
+interface EdgeActivationModalProps {
+  isOpen: boolean;
+  initialMasterUrl?: string;
+  lockReason?: string;
+  onClose: () => void;
+  onActivated: () => void;
+}
+
+/**
+ * 客户端连接主控端并提交一次性激活码弹窗（Strata 纯实底规范，无毛玻璃）
+ */
+export function EdgeActivationModal({
+  isOpen,
+  initialMasterUrl = '',
+  lockReason = '',
+  onClose,
+  onActivated,
+}: EdgeActivationModalProps) {
+  const defaultOrigin = typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8686';
+  const [masterBaseUrl, setMasterBaseUrl] = useState(initialMasterUrl || defaultOrigin);
+  const [activationToken, setActivationToken] = useState('');
+  const [resetKeystore, setResetKeystore] = useState(lockReason === 'KEYSTORE_FINGERPRINT_DRIFT');
+  const [submitting, setSubmitting] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
+
+  if (!isOpen) return null;
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!masterBaseUrl.trim() || !activationToken.trim()) {
+      setErrorMsg('请完整填写主控端地址与一次性激活码');
+      return;
+    }
+    setSubmitting(true);
+    setErrorMsg('');
+    try {
+      const res = await apiFetch('/api/v1/edge/activate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          master_base_url: masterBaseUrl.trim(),
+          activation_token: activationToken.trim(),
+          reset_keystore: resetKeystore,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setErrorMsg(String(json?.detail || '激活失败，请检查激活码或网络连通性'));
+        return;
+      }
+      setActivationToken('');
+      onActivated();
+      onClose();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '网络请求异常');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
+      <div
+        className="w-full max-w-md rounded-2xl border border-[var(--border-subtle)] bg-[var(--card-bg)] text-[var(--fg-primary)] shadow-2xl p-5 space-y-4"
+        style={{ opacity: 1 }}
+      >
+        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-3">
+          <div className="flex items-center gap-2">
+            <Shield className="w-4 h-4 text-[var(--fg-primary)]" />
+            <h3 className="text-sm font-semibold">连接主控端并激活边缘节点</h3>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1 rounded-lg hover:bg-[var(--surface-hover)] text-[var(--fg-secondary)]"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {lockReason === 'KEYSTORE_FINGERPRINT_DRIFT' && (
+          <div className="p-3 rounded-xl border border-amber-500/40 bg-amber-500/10 text-xs flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 text-amber-500 mt-0.5" />
+            <div>
+              <div className="font-semibold text-amber-500">检测到设备指纹漂移</div>
+              <div className="text-[var(--fg-secondary)] mt-0.5">
+                本地安全密钥箱无法解密，请向主控管理员申请新的激活码并勾选下方「重置本地安全密钥箱」。
+              </div>
+            </div>
+          </div>
+        )}
+
+        <form onSubmit={handleSubmit} className="space-y-3 text-xs">
+          <div className="space-y-1">
+            <label className="block font-medium text-[var(--fg-secondary)]">主控端地址 (Master Hub URL)</label>
+            <input
+              type="url"
+              required
+              value={masterBaseUrl}
+              onChange={(e) => setMasterBaseUrl(e.target.value)}
+              placeholder="http://127.0.0.1:8686"
+              className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] text-[var(--fg-primary)] font-mono"
+            />
+          </div>
+
+          <div className="space-y-1">
+            <label className="block font-medium text-[var(--fg-secondary)]">一次性激活码 (Activation Token)</label>
+            <div className="relative">
+              <KeyRound className="w-3.5 h-3.5 text-[var(--fg-secondary)] absolute left-3 top-2.5" />
+              <input
+                type="text"
+                required
+                value={activationToken}
+                onChange={(e) => setActivationToken(e.target.value)}
+                placeholder="ah_act_..."
+                className="w-full pl-8 pr-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] text-[var(--fg-primary)] font-mono"
+              />
+            </div>
+          </div>
+
+          <label className="flex items-center gap-2 pt-1 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={resetKeystore}
+              onChange={(e) => setResetKeystore(e.target.checked)}
+              className="rounded border-[var(--border-subtle)]"
+            />
+            <span className="text-[var(--fg-secondary)]">重置本地 Ed25519 + X25519 安全密钥箱并重新绑定</span>
+          </label>
+
+          {errorMsg && (
+            <div className="p-2.5 rounded-xl border border-rose-500/40 bg-rose-500/10 text-rose-500">
+              {errorMsg}
+            </div>
+          )}
+
+          <div className="flex items-center justify-end gap-2 pt-2 border-t border-[var(--border-subtle)]">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] hover:bg-[var(--surface-hover)]"
+            >
+              取消
+            </button>
+            <button
+              type="submit"
+              disabled={submitting}
+              className="px-4 py-1.5 rounded-xl bg-[var(--fg-primary)] text-[var(--bg-primary)] font-semibold flex items-center gap-1.5 disabled:opacity-50"
+            >
+              {submitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              <span>激活并绑定节点</span>
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+

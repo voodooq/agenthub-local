@@ -264,3 +264,55 @@ class OSSProvider(CloudVFSProvider):
                 return resp.content
             err_detail = self._parse_error_msg(resp.text, resp.status_code)
             raise RuntimeError(f"OSS 下载失败: {err_detail}")
+
+    def generate_presigned_get_url(self, object_key: str, expires_seconds: int = 300) -> str:
+        """生成零中转临时只读预签名 GET URL（支持阿里云 OSS V1 与 S3/MinIO V4）。"""
+        from urllib.parse import quote
+
+        key_path = object_key.lstrip("/")
+        ttl = max(30, min(3600, int(expires_seconds or 300)))
+        req_url, host, canon_resource = self._normalize_request_target(key_path)
+
+        if self.is_aliyun:
+            expires_ts = int(time.time()) + ttl
+            string_to_sign = f"GET\n\n\n{expires_ts}\n{canon_resource}"
+            sig = base64.b64encode(
+                hmac.new(self.secret_key.encode("utf-8"), string_to_sign.encode("utf-8"), hashlib.sha1).digest()
+            ).decode("utf-8")
+            return (
+                f"{req_url}?OSSAccessKeyId={quote(self.access_key, safe='')}"
+                f"&Expires={expires_ts}&Signature={quote(sig, safe='')}"
+            )
+
+        now = datetime.now(timezone.utc)
+        amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+        date_stamp = now.strftime("%Y%m%d")
+        credential_scope = f"{date_stamp}/us-east-1/s3/aws4_request"
+        credential = f"{self.access_key}/{credential_scope}"
+        canonical_uri = canon_resource or "/"
+        query_params = [
+            f"X-Amz-Algorithm=AWS4-HMAC-SHA256",
+            f"X-Amz-Credential={quote(credential, safe='')}",
+            f"X-Amz-Date={amz_date}",
+            f"X-Amz-Expires={ttl}",
+            f"X-Amz-SignedHeaders=host",
+        ]
+        canonical_query = "&".join(sorted(query_params))
+        canonical_headers = f"host:{host}\n"
+        canonical_request = (
+            f"GET\n{canonical_uri}\n{canonical_query}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD"
+        )
+        string_to_sign = (
+            f"AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n"
+            f"{hashlib.sha256(canonical_request.encode('utf-8')).hexdigest()}"
+        )
+
+        def _hmac_sha256(key: bytes, msg: str) -> bytes:
+            return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
+
+        k_date = _hmac_sha256(("AWS4" + self.secret_key).encode("utf-8"), date_stamp)
+        k_region = _hmac_sha256(k_date, "us-east-1")
+        k_service = _hmac_sha256(k_region, "s3")
+        k_signing = _hmac_sha256(k_service, "aws4_request")
+        signature = hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+        return f"{req_url}?{canonical_query}&X-Amz-Signature={signature}"

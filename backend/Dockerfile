@@ -30,4 +30,5 @@ COPY . .
 
 EXPOSE 8686
 
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8686"]
+# NOTE: 固定单 Worker 运行，确保进程内 NonceTTLCache 防重放缓存一致生效
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8686", "--workers", "1"]

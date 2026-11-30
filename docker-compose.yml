@@ -5,6 +5,7 @@ services:
       dockerfile: Dockerfile
     container_name: agenthub-local
     restart: unless-stopped
+    command: ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8686", "--workers", "1"]
     ports:
       - "127.0.0.1:8686:8686"
     volumes:
@@ -24,5 +25,7 @@ services:
       - PROFILE_PATH=/app/data/profile.md
       - AUTO_FAILOVER_RETRY=3
       - LOG_LEVEL=INFO
+      - AGENTHUB_ROLE=${AGENTHUB_ROLE:-standalone}
+      - MASTER_ADMIN_TOKEN=${MASTER_ADMIN_TOKEN:-}
       - HTTP_PROXY=${HTTP_PROXY:-}
       - HTTPS_PROXY=${HTTPS_PROXY:-}

@@ -252,10 +252,10 @@ def _build_troubleshooting_bullets(recoveries: list[dict[str, str]]) -> list[str
     notes: list[str] = []
     seen: set[str] = set()
     for rec in recoveries:
-        failed_tool = str(rec.get("failed_tool") or "").strip()
-        failed_sum = str(rec.get("failed_summary") or "").strip()
-        rec_tool = str(rec.get("recovery_tool") or "").strip()
-        rec_sum = str(rec.get("recovery_compressed") or "").strip()
+        failed_tool = (rec.get("failed_tool") or "").strip()
+        failed_sum = (rec.get("failed_summary") or "").strip()
+        rec_tool = (rec.get("recovery_tool") or "").strip()
+        rec_sum = (rec.get("recovery_compressed") or "").strip()
         if not (failed_sum or rec_sum):
             continue
         raw_line = (
@@ -401,9 +401,9 @@ class ExperienceDistiller:
             ])
         if triple:
             check_texts.extend([
-                str(triple.get("problem") or ""),
-                str(triple.get("root_cause") or ""),
-                str(triple.get("solution") or ""),
+                triple.get("problem") or "",
+                triple.get("root_cause") or "",
+                triple.get("solution") or "",
             ])
 
         for txt in check_texts:
@@ -1344,7 +1344,7 @@ class ExperienceDistiller:
         # 2. 提取核心错误签名
         error_signature = ""
         if recoveries:
-            failed_txt = str(recoveries[0].get("failed_summary") or "").strip()
+            failed_txt = (recoveries[0].get("failed_summary") or "").strip()
             sig_match = re.search(r"([A-Za-z_][\w.]*(?:Error|Exception|Warning)[:：][^\n]{1,90})", failed_txt)
             error_signature = (sig_match.group(1) if sig_match else failed_txt)[:140]
 
@@ -1361,9 +1361,9 @@ class ExperienceDistiller:
         # 4. 组装场景、根因与方案
         scene_summary = (trace.user_goal or trace.final_summary or "实战任务异常修复与避坑").strip()[:60]
         if recoveries:
-            root_cause = str(recoveries[0].get("failed_summary") or "执行工具异常中断").strip()[:160]
-            rec_tool = str(recoveries[0].get("recovery_tool") or "").strip()
-            rec_comp = str(recoveries[0].get("recovery_compressed") or "").strip()
+            root_cause = (recoveries[0].get("failed_summary") or "执行工具异常中断").strip()[:160]
+            rec_tool = (recoveries[0].get("recovery_tool") or "").strip()
+            rec_comp = (recoveries[0].get("recovery_compressed") or "").strip()
             verified_solution = (
                 f"改用/调整 `{rec_tool}` 修复成功：{rec_comp}" if rec_comp else f"使用 `{rec_tool}` 重试并验证通过"
             )
@@ -2036,7 +2036,7 @@ class SkillExperienceService:
             params.append(status.strip())
 
         where_sql = f"WHERE {' AND '.join(conditions)}" if conditions else ""
-        safe_limit = max(1, min(int(limit), 200))
+        safe_limit = max(1, min(limit, 200))
 
         async with db_manager.get_connection() as conn:
             async with conn.execute(

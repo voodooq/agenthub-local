@@ -35,6 +35,7 @@ import {
   X,
   AlertCircle,
   Loader2,
+  ShieldCheck,
 } from 'lucide-react';
 import { Conversation, StatusPillData, Workspace } from '@/types';
 import { useAppVersion } from '@/config/version';
@@ -42,7 +43,7 @@ import { apiFetch } from '@/utils/apiClient';
 import { ServerFolderBrowser } from './ServerFolderBrowser';
 import { ShareConversationModal } from './ShareConversationModal';
 
-export type MainNavHub = 'chat' | 'agents' | 'library' | 'scheduled' | 'skills' | 'memory' | 'llmwiki';
+export type MainNavHub = 'chat' | 'agents' | 'library' | 'scheduled' | 'skills' | 'memory' | 'llmwiki' | 'market';
 
 interface SidebarProps {
   conversations: Conversation[];
@@ -430,6 +431,13 @@ export function Sidebar({
       title: '已安排调度 (Triggers · 计划任务)',
       icon: <Clock className="w-3.5 h-3.5 shrink-0" />,
       hasIndicator: true,
+    },
+    {
+      id: 'market',
+      label: '能力与主控',
+      title: '能力发布市场与零信任主控中枢 (v1.8)',
+      icon: <ShieldCheck className="w-3.5 h-3.5 shrink-0" />,
+      spanFull: true,
     },
   ];
 

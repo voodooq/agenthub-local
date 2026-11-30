@@ -395,3 +395,50 @@ def is_snapshot_visible_to_caller(
         return True
     return snap_role == caller.role and snap_scope_hash == caller.scope_hash()
 
+
+# 角色权限序（数值越大权限越低，用于边缘权限封顶取 min/最严格）
+ROLE_PRIORITY: dict[str, int] = {
+    "hq_admin": 4,
+    "province_admin": 3,
+    "club_admin": 2,
+    "end_user": 1,
+    "guest": 0,
+}
+
+
+def apply_privilege_ceiling(
+    caller: CallerIdentity,
+    *,
+    node_role: str,
+    node_scope: dict[str, str] | None = None,
+) -> CallerIdentity:
+    """边缘节点权限封顶定律：本地/IM 身份与主控签名节点角色/作用域取交集封顶，严禁本地提权。"""
+    ceiling_role = node_role if node_role in VALID_ROLES else "guest"
+    local_role = caller.role if caller.role in VALID_ROLES else "guest"
+
+    if ROLE_PRIORITY.get(local_role, 0) > ROLE_PRIORITY.get(ceiling_role, 0):
+        effective_role = ceiling_role
+    else:
+        effective_role = local_role
+
+    ceiling_scope = {str(k): str(v) for k, v in (node_scope or {}).items() if str(k).strip() and str(v).strip()}
+    local_scope = {str(k): str(v) for k, v in (caller.scope or {}).items() if str(k).strip() and str(v).strip()}
+
+    if not ceiling_scope:
+        effective_scope = local_scope
+    elif not local_scope:
+        effective_scope = dict(ceiling_scope)
+    else:
+        # 若双方都指定了相同键但值冲突，节点签名作用域强行封顶覆盖，防止伪造越界
+        effective_scope = dict(local_scope)
+        for k, v in ceiling_scope.items():
+            effective_scope[k] = v
+
+    return CallerIdentity(
+        channel=caller.channel,
+        role=effective_role,
+        scope=effective_scope,
+        caller_id=caller.caller_id,
+        is_simulated=caller.is_simulated,
+    )
+

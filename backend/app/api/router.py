@@ -6,7 +6,8 @@ from .v1 import (
     health, accounts, conversations, chat, search, quota, audit, oauth,
     models, settings, sync, system, memories, workspaces, loop, skills,
     artifacts, scheduled, experiences, agents, swarms, processes, knowledge,
-    kb_lifecycle, external_expert_gateway, wiki, audio, mobile, biz_sql, schema_profiles, dialogue_wiki, personal_assistant
+    kb_lifecycle, external_expert_gateway, wiki, audio, mobile, biz_sql, schema_profiles, dialogue_wiki, personal_assistant,
+    master_edge, master_admin, edge
 )
 
 api_router = APIRouter(prefix="/api/v1")
@@ -18,6 +19,9 @@ api_router.include_router(wiki.router)
 api_router.include_router(schema_profiles.router)
 api_router.include_router(dialogue_wiki.router)
 api_router.include_router(personal_assistant.router)
+api_router.include_router(master_edge.router)
+api_router.include_router(master_admin.router)
+api_router.include_router(edge.router)
 api_router.include_router(audio.router)
 api_router.include_router(mobile.router)
 api_router.include_router(biz_sql.router)

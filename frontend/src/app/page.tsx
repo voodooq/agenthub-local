@@ -53,6 +53,7 @@ import { FollowupAndSnapshotBar } from '@/components/chat/FollowupAndSnapshotBar
 
 import { Sidebar, MainNavHub } from '@/components/Sidebar';
 import { AgentsView, AgentItem } from '@/components/AgentsView';
+import { CapabilityMarketView } from '@/components/market/CapabilityMarketView';
 import { LibraryView } from '@/components/LibraryView';
 import { LLMWikiView } from '@/components/LLMWikiView';
 import { ScheduledView } from '@/components/ScheduledView';
@@ -3958,6 +3959,8 @@ function DesktopWorkbench() {
             onOpenChat={() => setActiveNavHub('chat')}
           />
         )}
+
+        {activeNavHub === 'market' && <CapabilityMarketView />}
 
         {activeNavHub === 'chat' && (
           <>

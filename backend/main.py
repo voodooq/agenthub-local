@@ -72,6 +72,18 @@ class LocalOnlyMiddleware(BaseHTTPMiddleware):
         ):
             return await call_next(request)
 
+        # v1.8.0 边缘节点跨网入站域：放行本机 Host 限制，由路由层强制执行 Ed25519 + Nonce 防重放验签
+        if path.startswith("/api/v1/master/edge/"):
+            return await call_next(request)
+
+        # v1.8.0 主控管理域：若配置了独立 MASTER_ADMIN_TOKEN 且携带 Bearer 头，放行交由路由层常量时间比对
+        if (
+            path.startswith("/api/v1/master/admin/")
+            and (settings.master_admin_token or "").strip()
+            and (request.headers.get("authorization") or "").strip().lower().startswith("bearer ")
+        ):
+            return await call_next(request)
+
         # 2. 防 DNS 重绑定：Host 只能是 localhost / 127.0.0.1 / backend / testserver
         host_header = request.headers.get("host", "")
         host_name = host_header.split(":")[0]
@@ -267,9 +279,24 @@ async def lifespan(app: FastAPI):
     clawbot_keepalive_task = asyncio.create_task(_clawbot_keepalive_loop())
 
     try:
+        from app.service.edge.heartbeat_agent import edge_heartbeat_agent
+        from app.service.edge.policy_guard import edge_policy_guard
+
+        await edge_policy_guard.evaluate_edge_runtime_gate()
+        edge_heartbeat_agent.start_background_loop(interval_seconds=60.0)
+    except Exception as hb_err:
+        logger.debug(f"[EdgeHeartbeat] 启动后台心跳调度跳过: {hb_err}")
+
+    try:
         yield
     finally:
         logger.info("应用正在优雅关机，正在清理后台任务与常驻 MCP 进程池...")
+        try:
+            from app.service.edge.heartbeat_agent import edge_heartbeat_agent
+
+            await edge_heartbeat_agent.stop_background_loop()
+        except Exception:
+            pass
         for bg_task in (
             decay_task,
             scheduler_task,

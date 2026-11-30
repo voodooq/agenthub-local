@@ -1257,6 +1257,13 @@ class DatabaseManager:
             except Exception:
                 pass
 
+            # 16. v1.8.0 主控端 8 表与边缘客户端 3 表 + 存量托管列迁移
+            from .master_repository import MasterRepository
+            from .edge_repository import EdgeRepository
+
+            await MasterRepository.ensure_tables(conn)
+            await EdgeRepository.ensure_tables(conn)
+
             await conn.commit()
             try:
                 from .agent_repository import AgentProfileRepository

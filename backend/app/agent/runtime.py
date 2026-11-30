@@ -1418,6 +1418,7 @@ class AgentRuntime:
         bound_schema_profile_id: str = ""
         round_biz_sql_records: list[dict[str, Any]] = []
         from ..schema.access_control import (
+            apply_privilege_ceiling,
             build_rls_prompt_constraint,
             mask_sensitive_rows,
             resolve_caller_identity,
@@ -1429,6 +1430,26 @@ class AgentRuntime:
             simulated_role=simulated_role,
             simulated_scope=simulated_scope,
         )
+        try:
+            from ..service.edge.policy_guard import edge_policy_guard
+
+            gate_eval = await edge_policy_guard.evaluate_edge_runtime_gate()
+            if gate_eval.connected:
+                if gate_eval.valid:
+                    caller_identity = apply_privilege_ceiling(
+                        caller_identity,
+                        node_role=gate_eval.identity_role,
+                        node_scope=gate_eval.identity_scope,
+                    )
+                else:
+                    # 节点被吊销/暂停/租约过期时 Fail-Closed 降级为 guest
+                    caller_identity = apply_privilege_ceiling(
+                        caller_identity,
+                        node_role="guest",
+                        node_scope={},
+                    )
+        except Exception as gate_err:
+            logger.debug(f"[EdgeGate] 权限封顶评估跳过: {gate_err}")
 
         # Level 1（最高优先级）：先查专家绑定百科空间 + 当前沙盒百科空间内已审核发布的百科词条
         if active_scene == "agent" and not is_planning_phase and (agent_id or workspace_id):
@@ -6037,6 +6058,15 @@ class AgentRuntime:
                                             resolved_target_db,
                                         ):
                                             continue
+                                        try:
+                                            from ..service.edge.schema_overlay_service import schema_overlay_service
+
+                                            graph_ctx = await schema_overlay_service.merge_graph_with_overlay(
+                                                graph_ctx,
+                                                primary_b["profile_id"],
+                                            )
+                                        except Exception as ov_err:
+                                            logger.debug(f"[SchemaOverlay] 合并跳过: {ov_err}")
                                         assembled = QueryInstructionAssembler.assemble_instruction(
                                             question=q_biz,
                                             profile_context=graph_ctx,

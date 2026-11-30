@@ -14,8 +14,23 @@ from ...schema.context_injector import audit_sql_rules_for_graph
 from ...schema.data_cleaner import DataResponseCleaner
 from ...schema.profiler_parser import parse_schema_content
 from ...schema.query_assembler import QueryInstructionAssembler
+from ...service.edge.schema_overlay_service import schema_overlay_service
 
 router = APIRouter(tags=["SchemaGraph"])
+
+
+async def _assert_profile_not_managed(profile_id: str) -> None:
+    """拦截对主控下发托管只读 Schema Profile 的修改与删除操作（返回 403）。"""
+    from ...repository.db import db_manager
+
+    async with db_manager.get_connection() as conn:
+        cur = await conn.execute(
+            "SELECT managed_by_master FROM schema_profiles WHERE id = ? LIMIT 1",
+            (profile_id,),
+        )
+        row = await cur.fetchone()
+    if row and int(row["managed_by_master"] or 0) == 1:
+        raise HTTPException(status_code=403, detail="MANAGED_ASSET_READONLY")
 
 
 class CreateProfileRequest(BaseModel):
@@ -129,6 +144,7 @@ async def get_schema_profile(profile_id: str) -> dict[str, Any]:
 @router.put("/profiles/{profile_id}")
 async def update_schema_profile(profile_id: str, req: UpdateProfileRequest) -> dict[str, Any]:
     """更新 Schema Profile 元信息与多库连接隔离配置。"""
+    await _assert_profile_not_managed(profile_id)
     try:
         profile = await SchemaProfileRepository.update_profile(
             profile_id,
@@ -150,6 +166,7 @@ async def update_schema_profile(profile_id: str, req: UpdateProfileRequest) -> d
 @router.delete("/profiles/{profile_id}")
 async def delete_schema_profile(profile_id: str) -> dict[str, Any]:
     """删除 Schema Profile（级联清理实体、关系与专家绑定）。"""
+    await _assert_profile_not_managed(profile_id)
     ok = await SchemaProfileRepository.delete_profile(profile_id)
     if not ok:
         raise HTTPException(status_code=404, detail="Schema Profile 不存在")
@@ -158,11 +175,12 @@ async def delete_schema_profile(profile_id: str) -> dict[str, Any]:
 
 @router.get("/profiles/{profile_id}/graph")
 async def get_schema_profile_graph(profile_id: str) -> dict[str, Any]:
-    """获取指定 Profile 的完整实体节点、字段与关系边。"""
+    """获取指定 Profile 的完整实体节点、字段与关系边（自动叠加本地 Overlay）。"""
     graph = await SchemaProfileRepository.get_profile_graph(profile_id)
     if not graph:
         raise HTTPException(status_code=404, detail="Schema Profile 不存在")
-    return {"success": True, "data": graph}
+    merged = await schema_overlay_service.merge_graph_with_overlay(graph, profile_id)
+    return {"success": True, "data": merged}
 
 
 @router.post("/profiles/{profile_id}/parse-preview")
@@ -178,6 +196,7 @@ async def preview_schema_parse(profile_id: str, req: ParsePreviewRequest) -> dic
 @router.post("/profiles/{profile_id}/import")
 async def import_parsed_schema(profile_id: str, req: ImportParsedRequest) -> dict[str, Any]:
     """将用户确认后的解析结果批量写入指定 Profile。"""
+    await _assert_profile_not_managed(profile_id)
     try:
         res = await SchemaProfileRepository.batch_import_parsed(
             profile_id=profile_id,
@@ -312,6 +331,9 @@ async def export_schema_profile(profile_id: str) -> dict[str, Any]:
     bundle = await SchemaProfileRepository.export_profile_bundle(profile_id)
     if not bundle:
         raise HTTPException(status_code=404, detail="Schema Profile 不存在")
+    prof_obj = bundle.get("profile")
+    if isinstance(prof_obj, dict) and int(prof_obj.get("managed_by_master") or 0) == 1:
+        prof_obj["ontology_api_key"] = ""
     md_text = export_profile_to_markdown(bundle)
     prof_name = str((bundle.get("profile") or {}).get("name") or profile_id).strip()
     safe_name = "".join(c if c not in r'\/:*?"<>|' else "_" for c in prof_name)
@@ -553,4 +575,43 @@ async def check_warning_precipitated_status(req: CheckWarningStatusRequest) -> d
         "precipitated": precipitated,
         "profile_name": prof_name,
     }
+
+
+class UpsertSchemaOverlayRequest(BaseModel):
+    target_type: str = Field(..., description="table_desc / field_desc / logical_relation / biz_rule_append")
+    target_key: str = Field(..., min_length=1, max_length=200)
+    value: dict[str, Any] = Field(default_factory=dict)
+    cap_id: str = ""
+    base_version: str = ""
+
+
+@router.get("/profiles/{profile_id}/overlays")
+async def list_schema_overlays(profile_id: str) -> dict[str, Any]:
+    """列出指定 Schema Profile 的本地 Overlay 调优记录。"""
+    items = await schema_overlay_service.list_overrides(profile_id)
+    return {"success": True, "data": items}
+
+
+@router.put("/profiles/{profile_id}/overlays")
+async def upsert_schema_overlay(profile_id: str, req: UpsertSchemaOverlayRequest) -> dict[str, Any]:
+    """新增或更新本地语义 Overlay（自动校验防注入且硬锁定警告边）。"""
+    try:
+        item = await schema_overlay_service.upsert_override(
+            profile_id=profile_id,
+            cap_id=req.cap_id,
+            base_version=req.base_version,
+            target_type=req.target_type,
+            target_key=req.target_key,
+            value=req.value,
+        )
+        return {"success": True, "data": item}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.delete("/profiles/{profile_id}/overlays")
+async def reset_schema_overlays(profile_id: str) -> dict[str, Any]:
+    """一键重置本地 Overlay 为主控默认（不触碰基线图谱）。"""
+    deleted = await schema_overlay_service.reset_overrides(profile_id)
+    return {"success": True, "deleted": deleted}
 

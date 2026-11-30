@@ -1,0 +1,169 @@
+"""
+主控端管理员控制台 API 路由（/api/v1/master/admin/*）。
+受本机 X-Access-Token 或独立 MASTER_ADMIN_TOKEN 双重保护。
+"""
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Depends, Query
+
+from ...repository.master_repository import MasterRepository
+from ...schema.master_edge_schema import (
+    CreateCapabilityRequest,
+    CreateCapabilityVersionRequest,
+    CreateNodeTokenRequest,
+    KillSwitchRequest,
+    PublishCapabilityVersionRequest,
+    ReviewEntitlementRequest,
+    ReviewMarketRequest,
+)
+from ...service.master.edge_auth_guard import verify_master_admin_access
+from ...service.master.market_gate_service import market_gate_service
+from ...service.master.retro_inbox_service import retro_inbox_service
+
+router = APIRouter(
+    prefix="/master/admin",
+    tags=["MasterAdmin"],
+    dependencies=[Depends(verify_master_admin_access)],
+)
+
+
+@router.get("/nodes")
+async def list_master_nodes() -> dict[str, Any]:
+    """获取全部注册节点列表（剥离激活码哈希）。"""
+    items = await MasterRepository.list_nodes()
+    for it in items:
+        it.pop("activation_token_hash", None)
+    return {"success": True, "data": items}
+
+
+@router.post("/nodes")
+async def create_master_node(payload: CreateNodeTokenRequest) -> dict[str, Any]:
+    """创建边缘节点并生成一次性明文激活码。"""
+    res = await market_gate_service.create_activation_node(payload)
+    res["node"].pop("activation_token_hash", None)
+    return {"success": True, "data": res}
+
+
+@router.post("/nodes/{node_id}/kill-switch")
+async def kill_switch_node(node_id: str, payload: KillSwitchRequest) -> dict[str, Any]:
+    """一键暂停、吊销或恢复边缘节点。"""
+    updated = await market_gate_service.kill_switch_node(node_id, payload)
+    updated.pop("activation_token_hash", None)
+    return {"success": True, "data": updated}
+
+
+@router.get("/market/requests")
+async def list_market_access_requests(status: str | None = Query(default=None)) -> dict[str, Any]:
+    """查询市场准入申请列表。"""
+    items = await MasterRepository.list_market_requests(status=status)
+    return {"success": True, "data": items}
+
+
+@router.post("/market/requests/{request_id}/review")
+async def review_market_access_request(
+    request_id: str,
+    payload: ReviewMarketRequest,
+    admin_actor: str = Depends(verify_master_admin_access),
+) -> dict[str, Any]:
+    """审批节点市场准入申请。"""
+    res = await market_gate_service.review_market_request(request_id, payload, reviewed_by=admin_actor)
+    return {"success": True, "data": res}
+
+
+@router.get("/capabilities")
+async def list_master_capabilities() -> dict[str, Any]:
+    """获取全部能力元信息及多版本历史快照。"""
+    items = await MasterRepository.list_capabilities()
+    return {"success": True, "data": items}
+
+
+@router.post("/capabilities")
+async def create_master_capability(payload: CreateCapabilityRequest) -> dict[str, Any]:
+    """创建新能力及首个版本草稿。"""
+    res = await market_gate_service.create_capability(payload)
+    return {"success": True, "data": res}
+
+
+@router.post("/capabilities/{cap_id}/versions")
+async def create_master_capability_version(
+    cap_id: str,
+    payload: CreateCapabilityVersionRequest,
+) -> dict[str, Any]:
+    """为已有能力创建新版 DRAFT 草稿（不影响线上已发布版本）。"""
+    res = await market_gate_service.create_capability_version(cap_id, payload)
+    return {"success": True, "data": res}
+
+
+@router.post("/capabilities/{cap_id}/versions/{version}/test")
+async def test_master_capability_version(cap_id: str, version: str) -> dict[str, Any]:
+    """对指定版本执行强制自动化测试门禁。"""
+    res = await market_gate_service.run_capability_version_test(cap_id, version)
+    return {"success": True, "data": res}
+
+
+@router.post("/capabilities/{cap_id}/publish")
+async def publish_master_capability_version(
+    cap_id: str,
+    payload: PublishCapabilityVersionRequest,
+) -> dict[str, Any]:
+    """原子发布指定版本或回滚至历史稳定版。"""
+    res = await market_gate_service.publish_capability_version(cap_id, payload.version)
+    return {"success": True, "data": res}
+
+
+@router.get("/entitlements")
+async def list_master_entitlements(
+    node_id: str | None = Query(default=None),
+    status: str | None = Query(default=None),
+) -> dict[str, Any]:
+    """查询节点能力授权与待审批申请。"""
+    items = await MasterRepository.list_entitlements(node_id=node_id, status=status)
+    return {"success": True, "data": items}
+
+
+@router.post("/entitlements/{entitlement_id}/review")
+async def review_master_entitlement(
+    entitlement_id: int,
+    payload: ReviewEntitlementRequest,
+    admin_actor: str = Depends(verify_master_admin_access),
+) -> dict[str, Any]:
+    """审批节点单项能力调用申请。"""
+    res = await market_gate_service.review_entitlement(
+        entitlement_id,
+        payload,
+        granted_by=admin_actor,
+    )
+    return {"success": True, "data": res}
+
+
+@router.get("/audit/logs")
+async def list_master_security_audit_logs(
+    node_id: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+) -> dict[str, Any]:
+    """查询主控侧安全探测与节点审计日志。"""
+    items = await MasterRepository.list_security_audit_logs(node_id=node_id, limit=limit)
+    return {"success": True, "data": items}
+
+
+@router.get("/retrospectives/inbox")
+async def list_retro_inbox(status: str = Query(default="OPEN")) -> dict[str, Any]:
+    """查询按 (cap_id, cluster_key) 聚合的复盘优化待办箱。"""
+    items = await retro_inbox_service.list_clustered_inbox(status=status)
+    return {"success": True, "data": items}
+
+
+@router.post("/retrospectives/adopt")
+async def adopt_retro_cluster_to_draft(payload: dict[str, Any]) -> dict[str, Any]:
+    """一键采纳复盘聚类并生成新版 DRAFT（不影响线上运行版本）。"""
+    res = await retro_inbox_service.adopt_to_new_draft(
+        cap_id=str(payload.get("cap_id") or ""),
+        cluster_key=str(payload.get("cluster_key") or ""),
+        new_version=str(payload.get("new_version") or ""),
+        sanitized_meta=payload.get("sanitized_meta") if isinstance(payload.get("sanitized_meta"), dict) else None,
+        change_log=str(payload.get("change_log") or ""),
+    )
+    return {"success": True, "data": res}
+

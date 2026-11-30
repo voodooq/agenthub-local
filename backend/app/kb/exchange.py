@@ -102,6 +102,8 @@ class KBExchangeEngine:
         output_path: Path | None = None,
         author: str = "AgentHub User",
         change_summary: str = "",
+        published_only: bool = True,
+        strip_credentials: bool = True,
     ) -> tuple[Path, str, dict[str, Any]]:
         """将指定版本的知识库打包导出为标准 .ahkb (ZIP) 资产归档文件。
 

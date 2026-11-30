@@ -1,0 +1,137 @@
+"""
+v1.8.0 主控端（Master Hub）与边缘客户端（Edge Client）请求/响应 Pydantic v2 模型。
+安全原则：所有响应模型均严格剥离明文密钥与私钥字段。
+"""
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+
+class CreateNodeTokenRequest(BaseModel):
+    """主控管理员创建边缘节点与一次性激活码请求。"""
+
+    node_name: str = Field(..., min_length=1, max_length=120, description="节点显示名称")
+    org_name: str = Field(default="", max_length=120, description="所属单位或分支机构")
+    bound_role: Literal["hq_admin", "province_admin", "club_admin", "end_user", "guest"] = Field(
+        default="guest", description="预设数据查询权限角色"
+    )
+    bound_scope: dict[str, str] | str = Field(
+        default="", description="预设行级数据作用域（如 region_code=310000）"
+    )
+
+
+class KillSwitchRequest(BaseModel):
+    """主控管理员触发远程节点熔断/吊销/恢复请求。"""
+
+    action: Literal["SUSPEND", "REVOKE", "RESTORE"]
+    reason: str = Field(default="", max_length=300)
+
+
+class ReviewMarketRequest(BaseModel):
+    """主控管理员终审节点能力市场准入请求。"""
+
+    approved: bool
+    catalog_scope: list[str] = Field(default_factory=lambda: ["general"])
+    expires_days: int = Field(default=90, ge=1, le=3650)
+    review_note: str = Field(default="", max_length=500)
+
+
+class CreateCapabilityRequest(BaseModel):
+    """主控端创建能力元信息及首个版本草稿请求。"""
+
+    cap_id: str | None = Field(default=None, max_length=64)
+    cap_type: Literal["wiki", "kb", "schema", "expert", "skill", "mcp", "runbook"]
+    name: str = Field(..., min_length=1, max_length=120)
+    domain: str = Field(default="general", min_length=1, max_length=64)
+    description: str = Field(default="", max_length=1000)
+    version: str = Field(default="1.0.0", min_length=1, max_length=32)
+    oss_object_key: str = Field(default="", max_length=512)
+    artifact_sha256: str = Field(default="", max_length=128)
+    sanitized_meta: dict[str, Any] = Field(default_factory=dict)
+    access_policies: dict[str, Any] = Field(default_factory=dict)
+    readonly_conn_secret: dict[str, Any] | None = Field(default=None)
+    conn_type: str = Field(default="ontology_api", max_length=32)
+    change_log: str = Field(default="", max_length=500)
+
+
+class CreateCapabilityVersionRequest(BaseModel):
+    """为已有能力创建新版本草稿请求（不影响线上已发布版本）。"""
+
+    version: str = Field(..., min_length=1, max_length=32)
+    oss_object_key: str = Field(default="", max_length=512)
+    artifact_sha256: str = Field(default="", max_length=128)
+    sanitized_meta: dict[str, Any] = Field(default_factory=dict)
+    access_policies: dict[str, Any] = Field(default_factory=dict)
+    source_retro_ids: list[str] = Field(default_factory=list)
+    change_log: str = Field(default="", max_length=500)
+
+
+class PublishCapabilityVersionRequest(BaseModel):
+    """原子发布指定版本或回滚至历史已通过测试的稳定版本。"""
+
+    version: str = Field(..., min_length=1, max_length=32)
+
+
+class ReviewEntitlementRequest(BaseModel):
+    """审批节点能力调用申请请求。"""
+
+    approved: bool
+    expires_days: int = Field(default=365, ge=1, le=3650)
+    pin_version: bool = Field(default=False, description="是否锁定当前版本号不随后续发布自动升级")
+
+
+class EdgeActivateRequest(BaseModel):
+    """客户端向主控提交激活码与设备双公钥请求。"""
+
+    activation_token: str = Field(..., min_length=6, max_length=128)
+    device_fingerprint_hash: str = Field(..., min_length=16, max_length=128)
+    node_sign_pubkey_b64: str = Field(..., min_length=16, max_length=256)
+    node_enc_pubkey_b64: str = Field(..., min_length=16, max_length=256)
+    client_version: str = Field(..., min_length=1, max_length=32)
+
+
+class EdgeHeartbeatRequest(BaseModel):
+    """客户端 60 秒轻量心跳请求。"""
+
+    device_fingerprint_hash: str = Field(..., min_length=16, max_length=128)
+    client_version: str = Field(..., min_length=1, max_length=32)
+    policy_version: int = Field(default=0, ge=0)
+
+
+class EdgeMarketAccessApplyRequest(BaseModel):
+    """客户端申请开启能力市场请求。"""
+
+    device_fingerprint_hash: str = Field(..., min_length=16, max_length=128)
+    client_version: str = Field(..., min_length=1, max_length=32)
+    reason: str = Field(default="", max_length=500)
+
+
+class EdgeCapabilityApplyRequest(BaseModel):
+    """客户端申请订阅指定能力请求。"""
+
+    cap_id: str = Field(..., min_length=1, max_length=64)
+    reason: str = Field(default="", max_length=500)
+
+
+class LocalConnectMasterRequest(BaseModel):
+    """客户端本地 UI 发起连接主控端激活请求。"""
+
+    master_base_url: str = Field(..., min_length=4, max_length=256)
+    activation_token: str = Field(..., min_length=6, max_length=128)
+    reset_keystore: bool = Field(default=False, description="硬件指纹漂移时允许重建本地密钥箱")
+
+
+class LocalMarketApplyRequest(BaseModel):
+    """客户端本地 UI 发起能力市场准入申请。"""
+
+    reason: str = Field(default="", max_length=500)
+
+
+class LocalCapSubscribeRequest(BaseModel):
+    """客户端本地 UI 发起单项能力申请。"""
+
+    cap_id: str = Field(..., min_length=1, max_length=64)
+    reason: str = Field(default="", max_length=500)
+
