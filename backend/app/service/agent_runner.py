@@ -3,18 +3,31 @@ class _CompatSubprocess:
     """Windows 下 SelectorEventLoop 不支持异步子进程时的透明兼容适配器"""
     def __init__(self, cmd: list[str], env: dict[str, str], cwd: str, stdin_bytes: bytes | None = None) -> None:
         import subprocess
+        import sys
         import threading
         from ..core.runtime_paths import get_silent_subprocess_kwargs
 
-        self._proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-            cwd=cwd,
-            **get_silent_subprocess_kwargs(),
-        )
+        silent_opts = get_silent_subprocess_kwargs()
+        if sys.platform == "win32":
+            self._proc: subprocess.Popen[bytes] = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                cwd=cwd,
+                creationflags=int(silent_opts.get("creationflags", 0)),
+                startupinfo=silent_opts.get("startupinfo"),
+            )
+        else:
+            self._proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                cwd=cwd,
+            )
         self.pid = self._proc.pid
         self.returncode: int | None = None
         self._queue: asyncio.Queue[bytes | None] = asyncio.Queue()
@@ -38,9 +51,12 @@ class _CompatSubprocess:
 
             threading.Thread(target=_feed_stdin, daemon=True).start()
 
-        def _pump_stdout():
+        def _pump_stdout() -> None:
             assert self._proc.stdout is not None
-            for line in iter(self._proc.stdout.readline, b""):
+            while True:
+                line = self._proc.stdout.readline()
+                if not line:
+                    break
                 self._loop.call_soon_threadsafe(self._queue.put_nowait, line)
             self._proc.stdout.close()
             self._loop.call_soon_threadsafe(self._queue.put_nowait, None)
@@ -75,6 +91,7 @@ Gemini / Antigravity CLI 子进程执行器（Agent Runner）
 本程序不接触任何 OAuth 令牌，所有认证由 CLI 自己处理。
 """
 import asyncio
+from contextlib import asynccontextmanager
 import inspect
 import json
 import os
@@ -92,6 +109,33 @@ from ..core.runtime_paths import get_silent_subprocess_kwargs
 
 # 单个请求子进程的超时时间（秒）
 PROCESS_TIMEOUT_SECONDS = 180
+# 全局 CLI 单并发串行保护与最小启动间隔（防高频并发触发反滥用 Bot 风控）
+CLI_MIN_INTERVAL_SECONDS: float = float(os.getenv("AGENTHUB_CLI_MIN_INTERVAL_SEC", "1.5"))
+_CLI_LOOP_SEMAPHORES: dict[int, asyncio.Semaphore] = {}
+_CLI_LAST_INVOCATION_TS: float = 0.0
+
+
+@asynccontextmanager
+async def _cli_single_flight_guard() -> AsyncGenerator[None, None]:
+    """进程级 CLI 单并发串行锁与最小启动间隔保护，防止并发或高频拉起 agy/gemini 触发 Bot 风控。"""
+    global _CLI_LAST_INVOCATION_TS
+    loop = asyncio.get_running_loop()
+    sem = _CLI_LOOP_SEMAPHORES.get(id(loop))
+    if sem is None:
+        sem = asyncio.Semaphore(1)
+        _CLI_LOOP_SEMAPHORES[id(loop)] = sem
+
+    async with sem:
+        min_interval = max(0.0, float(CLI_MIN_INTERVAL_SECONDS))
+        if _CLI_LAST_INVOCATION_TS > 0 and min_interval > 0:
+            elapsed = time.monotonic() - _CLI_LAST_INVOCATION_TS
+            if elapsed < min_interval:
+                await asyncio.sleep(min_interval - elapsed)
+        _CLI_LAST_INVOCATION_TS = time.monotonic()
+        try:
+            yield
+        finally:
+            _CLI_LAST_INVOCATION_TS = time.monotonic()
 # 单次会话最多允许的 chunk 块数与累计字符上限（兼顾细粒度代码流式写盘与恶意无限流防护）
 MAX_CHUNKS_PER_SESSION = 30000
 MAX_STREAM_CHARS_PER_SESSION = 300_000
@@ -240,7 +284,7 @@ def _build_safe_env(cli_home_dir: str | None = None) -> dict[str, str]:
     base_env = {k: v for k, v in os.environ.items() if k.upper() in _ALLOWED_ENV_KEYS}
     # 自动补充 Windows 注册表或环境系统代理
     base_env.update(get_system_proxy_env())
-    if cli_home_dir and str(cli_home_dir).strip().lower() not in ("", "default", "none"):
+    if cli_home_dir and cli_home_dir.strip().lower() not in ("", "default", "none"):
         base_env["GEMINI_CLI_HOME"] = cli_home_dir
     base_env["GEMINI_CLI_TRUST_WORKSPACE"] = "true"
     return base_env
@@ -492,46 +536,47 @@ async def discover_cli_models(
         cwd = str(Path.home())
 
         try:
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    *cmd,
-                    stdin=asyncio.subprocess.DEVNULL,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    limit=SUBPROCESS_STREAM_LIMIT,
-                    env=env,
-                    cwd=cwd,
-                    **get_silent_subprocess_kwargs(),
-                )
-            except NotImplementedError:
-                proc = _CompatSubprocess(cmd, env, cwd)
-
-            async def _collect_models_output() -> tuple[str, str, int]:
-                out_lines: list[str] = []
-                assert proc.stdout is not None
-                reader = _AsyncLineReader(proc.stdout)
-                while True:
-                    line = await reader.readline()
-                    if not line:
-                        break
-                    out_lines.append(line.decode("utf-8", errors="replace").strip())
-                stderr_bytes = await proc.stderr.read() if proc.stderr else b""
-                exit_code = await proc.wait()
-                return "\n".join(out_lines), stderr_bytes.decode("utf-8", errors="replace"), exit_code
-
-            try:
-                stdout_text, stderr_text, exit_code = await asyncio.wait_for(
-                    _collect_models_output(),
-                    timeout=timeout_seconds,
-                )
-            except asyncio.TimeoutError:
-                _kill_process_tree(proc)
+            async with _cli_single_flight_guard():
                 try:
-                    await asyncio.wait_for(proc.wait(), timeout=2.0)
-                except Exception:
-                    pass
-                logger.warning(f"[CLI Model Discovery] `{cli_bin} models` 超时 (>{int(timeout_seconds)}s)，保留缓存/静态回退")
-                return [dict(m) for m in cached["models"]] if cached and cached.get("models") else []
+                    proc = await asyncio.create_subprocess_exec(
+                        *cmd,
+                        stdin=asyncio.subprocess.DEVNULL,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                        limit=SUBPROCESS_STREAM_LIMIT,
+                        env=env,
+                        cwd=cwd,
+                        **get_silent_subprocess_kwargs(),
+                    )
+                except NotImplementedError:
+                    proc = _CompatSubprocess(cmd, env, cwd)
+
+                async def _collect_models_output() -> tuple[str, str, int]:
+                    out_lines: list[str] = []
+                    assert proc.stdout is not None
+                    reader = _AsyncLineReader(proc.stdout)
+                    while True:
+                        line = await reader.readline()
+                        if not line:
+                            break
+                        out_lines.append(line.decode("utf-8", errors="replace").strip())
+                    stderr_bytes = await proc.stderr.read() if proc.stderr else b""
+                    exit_code = await proc.wait()
+                    return "\n".join(out_lines), stderr_bytes.decode("utf-8", errors="replace"), exit_code
+
+                try:
+                    stdout_text, stderr_text, exit_code = await asyncio.wait_for(
+                        _collect_models_output(),
+                        timeout=timeout_seconds,
+                    )
+                except asyncio.TimeoutError:
+                    _kill_process_tree(proc)
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=2.0)
+                    except Exception:
+                        pass
+                    logger.warning(f"[CLI Model Discovery] `{cli_bin} models` 超时 (>{int(timeout_seconds)}s)，保留缓存/静态回退")
+                    return [dict(m) for m in cached["models"]] if cached and cached.get("models") else []
 
             if exit_code != 0:
                 err_msg = (stderr_text or stdout_text or f"exit={exit_code}").strip()[:160]
@@ -649,45 +694,46 @@ async def test_cli_model_availability(
     start_time = time.time()
 
     try:
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                limit=SUBPROCESS_STREAM_LIMIT,
-                env=env,
-                cwd=cwd,
-                **get_silent_subprocess_kwargs(),
-            )
-        except NotImplementedError:
-            proc = _CompatSubprocess(cmd, env, cwd)
-
-        async def _collect_output() -> tuple[str, str, int]:
-            out_lines: list[str] = []
-            assert proc.stdout is not None
-            line_reader = _AsyncLineReader(proc.stdout)
-            while True:
-                line = await line_reader.readline()
-                if not line:
-                    break
-                out_lines.append(line.decode("utf-8", errors="replace").strip())
-            stderr_bytes = await proc.stderr.read() if proc.stderr else b""
-            code = await proc.wait()
-            return "\n".join(out_lines), stderr_bytes.decode("utf-8", errors="replace"), code
-
-        try:
-            stdout_text, stderr_text, exit_code = await asyncio.wait_for(
-                _collect_output(),
-                timeout=timeout_seconds,
-            )
-        except asyncio.TimeoutError:
-            _kill_process_tree(proc)
+        async with _cli_single_flight_guard():
             try:
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
-            except Exception:
-                pass
-            return {
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    limit=SUBPROCESS_STREAM_LIMIT,
+                    env=env,
+                    cwd=cwd,
+                    **get_silent_subprocess_kwargs(),
+                )
+            except NotImplementedError:
+                proc = _CompatSubprocess(cmd, env, cwd)
+
+            async def _collect_output() -> tuple[str, str, int]:
+                out_lines: list[str] = []
+                assert proc.stdout is not None
+                line_reader = _AsyncLineReader(proc.stdout)
+                while True:
+                    line = await line_reader.readline()
+                    if not line:
+                        break
+                    out_lines.append(line.decode("utf-8", errors="replace").strip())
+                stderr_bytes = await proc.stderr.read() if proc.stderr else b""
+                code = await proc.wait()
+                return "\n".join(out_lines), stderr_bytes.decode("utf-8", errors="replace"), code
+
+            try:
+                stdout_text, stderr_text, exit_code = await asyncio.wait_for(
+                    _collect_output(),
+                    timeout=timeout_seconds,
+                )
+            except asyncio.TimeoutError:
+                _kill_process_tree(proc)
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except Exception:
+                    pass
+                return {
                 "available": False,
                 "model_flag": model_flag,
                 "latency_ms": round((time.time() - start_time) * 1000),
@@ -742,6 +788,40 @@ async def test_cli_model_availability(
 
 
 async def run_cli_stream(
+    cli_home_dir: str,
+    prompt: str,
+    model: str | None = None,
+    thinking_level: str | None = None,
+    allowed_tools: list[str] | None = None,
+    approval_mode: str = "default",
+    work_dir: str | None = None,
+    system_prompt: str | None = None,
+    conversation_id: str | None = None,
+    cancel_event: asyncio.Event | None = None,
+    allow_native_tools: bool = False,
+) -> AsyncGenerator[dict[str, Any], None]:
+    """
+    以子进程方式调用 Antigravity / Gemini CLI，逐行解析 stream-json 事件并 yield。
+    全局受 `_cli_single_flight_guard()` 串行锁与最小启动间隔保护，防止触发 Bot 风控。
+    """
+    async with _cli_single_flight_guard():
+        async for ev in _run_cli_stream_inner(
+            cli_home_dir=cli_home_dir,
+            prompt=prompt,
+            model=model,
+            thinking_level=thinking_level,
+            allowed_tools=allowed_tools,
+            approval_mode=approval_mode,
+            work_dir=work_dir,
+            system_prompt=system_prompt,
+            conversation_id=conversation_id,
+            cancel_event=cancel_event,
+            allow_native_tools=allow_native_tools,
+        ):
+            yield ev
+
+
+async def _run_cli_stream_inner(
     cli_home_dir: str,
     prompt: str,
     model: str | None = None,

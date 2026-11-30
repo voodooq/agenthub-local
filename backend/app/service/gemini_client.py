@@ -13,6 +13,7 @@ import httpx
 
 from ..core.config import settings
 from ..core.logging_config import logger
+from ..core.oauth_google import GOOGLE_OAUTH_COMPLIANCE_BLOCK_MSG
 
 
 class GeminiAPIException(Exception):
@@ -397,227 +398,10 @@ class GeminiClient:
         if proxy:
             client_kwargs["proxy"] = proxy
 
-        is_oauth = cleaned_cred.startswith("ya29.") or auth_type in ("oauth_google_one", "oauth_personal")
+        is_oauth = cleaned_cred.startswith("ya29.") or auth_type in ("oauth_google_one", "oauth_personal", "google_oauth")
 
         if is_oauth and not cleaned_cred.startswith("AIzaSy"):
-            cc_model_id = cls.resolve_cloudcode_model_id(model_name)
-            generation_config_cc: dict[str, Any] = {"temperature": temperature}
-            cc_request: dict[str, Any] = {
-                "contents": contents,
-                "generationConfig": generation_config_cc,
-            }
-            if system_instruction:
-                cc_request["systemInstruction"] = {
-                    "role": "user",
-                    "parts": [{"text": system_instruction}],
-                }
-
-            async with httpx.AsyncClient(**client_kwargs) as client:
-                active_token = cleaned_cred
-                if active_token[:32] in cls._FALLBACK_CACHE["legacy_tokens"]:
-                    active_token = await cls._get_fallback_oauth_token(client) or active_token
-                project_id = await cls._resolve_cloudcode_project(active_token, client)
-                # 若模型遇到服务端 503 容量不足、429 配额限制或版本/套餐不支持，自动降级至备选高可用模型
-                candidate_models = [cc_model_id]
-                if cc_model_id in ("gemini-4-argon", "4 Argon", "gemini-2.5-pro"):
-                    candidate_models.extend(["gemini-2.5-flash", "gemini-2.5-flash-lite"])
-                elif cc_model_id not in ("gemini-2.5-flash", "gemini-2.5-flash-lite"):
-                    candidate_models.extend(["gemini-2.5-flash", "gemini-2.5-flash-lite"])
-
-                account_key = cleaned_cred[:32]
-                now_ts = time.time()
-                seen_models: set[str] = set()
-                deduped_candidates: list[str] = []
-                for m in candidate_models:
-                    if m not in seen_models:
-                        seen_models.add(m)
-                        deduped_candidates.append(m)
-
-                # 模型级短期熔断锁：过滤处于 180s 冷却期的模型（若全部冷却则保留兜底模型）
-                active_candidates: list[str] = []
-                for m in deduped_candidates:
-                    cd_until = cls._MODEL_COOLDOWN_UNTIL.get((account_key, m), 0.0)
-                    if cd_until > now_ts:
-                        logger.info(f"[GeminiClient] 账号模型 ({account_key[:8]}, {m}) 处于熔断冷却中 (剩余 {int(cd_until - now_ts)}s)，直跳备选")
-                        continue
-                    active_candidates.append(m)
-                if not active_candidates:
-                    active_candidates = ["gemini-2.5-flash"]
-
-                ua_val = await cls.resolve_cloudcode_ua()
-                for idx, target_cc_model in enumerate(active_candidates):
-                    cc_url = f"{cls.CLOUDCODE_BASE_URL}:streamGenerateContent?alt=sse"
-                    cc_headers = {
-                        "Authorization": f"Bearer {active_token}",
-                        "Content-Type": "application/json",
-                        "User-Agent": ua_val,
-                    }
-                    cc_payload = {
-                        "model": target_cc_model,
-                        "project": project_id,
-                        "request": cc_request,
-                    }
-                    deprecation_detected = False
-                    buffered_chunks: list[str] = []
-                    total_buffered_len = 0
-                    buffer_flushed = False
-
-                    try:
-                        async with client.stream("POST", cc_url, headers=cc_headers, json=cc_payload) as response:
-                            if response.status_code in (401, 403) and idx == 0:
-                                # 尝试自动使用本机 Keyring 中的新版 Antigravity 令牌无缝接力
-                                fallback_tok = await cls._get_fallback_oauth_token(client, failed_token=active_token)
-                                if fallback_tok and fallback_tok != active_token:
-                                    active_token = fallback_tok
-                                    project_id = await cls._resolve_cloudcode_project(active_token, client)
-                                    cc_headers["Authorization"] = f"Bearer {active_token}"
-                                    async with client.stream("POST", cc_url, headers=cc_headers, json=cc_payload) as retry_resp:
-                                        if retry_resp.status_code == 200:
-                                            cls._MODEL_503_FAILURES.pop((account_key, target_cc_model), None)
-                                            first_byte_notified = False
-                                            async for line in retry_resp.aiter_lines():
-                                                if line and line.startswith("data: "):
-                                                    if not first_byte_notified and on_first_byte:
-                                                        first_byte_notified = True
-                                                        try:
-                                                            on_first_byte()
-                                                        except Exception:
-                                                            pass
-                                                    raw_data = line[6:].strip()
-                                                    if raw_data == "[DONE]":
-                                                        break
-                                                    try:
-                                                        data_json = json.loads(raw_data)
-                                                        inner = data_json.get("response", data_json)
-                                                        usage_meta = inner.get("usageMetadata") or data_json.get("usageMetadata")
-                                                        if usage_meta and on_usage:
-                                                            try:
-                                                                on_usage(usage_meta)
-                                                            except Exception:
-                                                                pass
-                                                        for cand in inner.get("candidates", []):
-                                                            for part in cand.get("content", {}).get("parts", []):
-                                                                if part.get("text") and not part.get("thought"):
-                                                                    yield part["text"]
-                                                    except json.JSONDecodeError:
-                                                        continue
-                                            return
-
-                            # 记录 429 / 503 模型级熔断冷却锁
-                            if response.status_code == 429:
-                                cls._MODEL_COOLDOWN_UNTIL[(account_key, target_cc_model)] = time.time() + 180.0
-                                logger.info(f"[GeminiClient] 模型 [{target_cc_model}] 命中 429 限流，开启 180s 熔断冷却锁")
-                            elif response.status_code == 503:
-                                fails = cls._MODEL_503_FAILURES.get((account_key, target_cc_model), 0) + 1
-                                cls._MODEL_503_FAILURES[(account_key, target_cc_model)] = fails
-                                if fails >= 2:
-                                    cls._MODEL_COOLDOWN_UNTIL[(account_key, target_cc_model)] = time.time() + 180.0
-                                    logger.info(f"[GeminiClient] 模型 [{target_cc_model}] 连续 2 次 503 容量不足，开启 180s 熔断冷却锁")
-
-                            # 404 / 429 / 503 场景下，若还有候选可用模型，自动无缝降级切换
-                            if response.status_code in (404, 429, 503) and idx < len(active_candidates) - 1:
-                                next_model = active_candidates[idx + 1]
-                                logger.info(f"CloudCode 模型 [{target_cc_model}] 响应 [{response.status_code}]，自动降级至 [{next_model}]")
-                                if on_downgrade:
-                                    try:
-                                        on_downgrade(model_name, next_model, f"{response.status_code}_quota_or_capacity")
-                                    except Exception as cb_err:
-                                        logger.warning(f"触发模型降级回调异常: {cb_err}")
-                                continue
-
-                            if response.status_code != 200:
-                                error_text = await response.aread()
-                                err_msg = error_text.decode("utf-8", errors="ignore")
-                                if cls.is_version_deprecation_message(err_msg) and idx < len(active_candidates) - 1:
-                                    next_model = active_candidates[idx + 1]
-                                    logger.warning(f"模型 [{target_cc_model}] 提示版本/套餐受限，自动降级至 [{next_model}]")
-                                    if on_downgrade:
-                                        try:
-                                            on_downgrade(model_name, next_model, "plan_quota_unsupported")
-                                        except Exception as cb_err:
-                                            logger.warning(f"触发模型降级回调异常: {cb_err}")
-                                    continue
-                                raise GeminiAPIException(status_code=response.status_code, message=err_msg)
-
-                            cls._MODEL_503_FAILURES.pop((account_key, target_cc_model), None)
-
-                            first_byte_notified = False
-                            async for line in response.aiter_lines():
-                                if not line:
-                                    continue
-                                if line.startswith("data: "):
-                                    if not first_byte_notified and on_first_byte:
-                                        first_byte_notified = True
-                                        try:
-                                            on_first_byte()
-                                        except Exception:
-                                            pass
-                                    raw_data = line[len("data: "):].strip()
-                                    if raw_data == "[DONE]":
-                                        break
-                                    try:
-                                        data_json = json.loads(raw_data)
-                                        inner = data_json.get("response", data_json)
-                                        usage_meta = inner.get("usageMetadata") or data_json.get("usageMetadata")
-                                        if usage_meta and on_usage:
-                                            try:
-                                                on_usage(usage_meta)
-                                            except Exception:
-                                                pass
-                                        candidates = inner.get("candidates", [])
-                                        if candidates:
-                                            parts = candidates[0].get("content", {}).get("parts", [])
-                                            for part in parts:
-                                                text_chunk = part.get("text")
-                                                if text_chunk and not part.get("thought"):
-                                                    if not buffer_flushed:
-                                                        buffered_chunks.append(text_chunk)
-                                                        total_buffered_len += len(text_chunk)
-                                                        combined_head = "".join(buffered_chunks)
-                                                        if cls.is_version_deprecation_message(combined_head):
-                                                            deprecation_detected = True
-                                                            break
-                                                        if total_buffered_len >= 120:
-                                                            buffer_flushed = True
-                                                            for bc in buffered_chunks:
-                                                                yield bc
-                                                            buffered_chunks.clear()
-                                                    else:
-                                                        yield text_chunk
-                                            if deprecation_detected:
-                                                break
-                                    except json.JSONDecodeError:
-                                        continue
-                    except (httpx.RemoteProtocolError, httpx.ReadError, httpx.ReadTimeout, EOFError) as eof_err:
-                        logger.warning(f"CloudCode 网关流式推流中途断开 (EOF/RemoteProtocolError): {eof_err}")
-                        # 首包 120 字符缓冲期内若尚未向外吐出 Token，直接无感重试下一候选模型
-                        if not buffer_flushed and idx < len(candidate_models) - 1:
-                            continue
-                        raise GeminiAPIException(
-                            status_code=502,
-                            message=f"CloudCode 网关推流中断 (EOF/ConnectionReset): {eof_err}"
-                        )
-
-                    if deprecation_detected:
-                        if idx < len(candidate_models) - 1:
-                            next_model = candidate_models[idx + 1]
-                            logger.warning(
-                                f"模型 [{target_cc_model}] 返回版本/套餐受限提示，自动切换至候选模型 [{next_model}]"
-                            )
-                            if on_downgrade:
-                                try:
-                                    on_downgrade(model_name, next_model, "plan_quota_unsupported")
-                                except Exception as cb_err:
-                                    logger.warning(f"触发模型降级回调异常: {cb_err}")
-                            continue
-                        else:
-                            yield "【提示】：该 Google 账号当前套餐方案暂未解锁该模型的访问权限（需 Google AI Pro/Ultra 方案），已自动为您保护并建议切换至 Gemini 2.5 Flash。"
-                            return
-
-                    if not buffer_flushed and buffered_chunks:
-                        for bc in buffered_chunks:
-                            yield bc
-                    return
+            raise GeminiAPIException(status_code=403, message=GOOGLE_OAUTH_COMPLIANCE_BLOCK_MSG)
 
         # 3. 官方 AI Studio REST API Key 通道 (AIzaSy...)
         api_model_id = cls.resolve_model_id(model_name)
@@ -741,102 +525,15 @@ class GeminiClient:
         if proxy:
             client_kwargs["proxy"] = proxy
 
-        is_oauth = cleaned_cred.startswith("ya29.") or auth_type in ("oauth_google_one", "oauth_personal")
+        is_oauth = cleaned_cred.startswith("ya29.") or auth_type in ("oauth_google_one", "oauth_personal", "google_oauth")
 
         if is_oauth and not cleaned_cred.startswith("AIzaSy"):
-            cc_model_id = cls.resolve_cloudcode_model_id(model_name)
-            candidate_models = [cc_model_id]
-            if cc_model_id == "gemini-2.5-pro":
-                candidate_models.append("gemini-3-flash")
-            elif not strict_model:
-                candidate_models.extend(["gemini-2.5-flash", "gemini-2.5-flash-lite"])
-
-            start = time.time()
-            try:
-                async with httpx.AsyncClient(**client_kwargs) as client:
-                    active_token = cleaned_cred
-                    if active_token[:32] in cls._FALLBACK_CACHE["legacy_tokens"]:
-                        active_token = await cls._get_fallback_oauth_token(client) or active_token
-                    project_id = await cls._resolve_cloudcode_project(active_token, client)
-                    ua_val = await cls.resolve_cloudcode_ua()
-                    for idx, target_m in enumerate(candidate_models):
-                        cc_url = f"{cls.CLOUDCODE_BASE_URL}:generateContent"
-                        cc_headers = {
-                            "Authorization": f"Bearer {active_token}",
-                            "Content-Type": "application/json",
-                            "User-Agent": ua_val,
-                        }
-                        cc_payload = {
-                            "model": target_m,
-                            "project": project_id,
-                            "request": {
-                                "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
-                                "generationConfig": {"maxOutputTokens": 5},
-                            },
-                        }
-                        resp = await client.post(cc_url, headers=cc_headers, json=cc_payload)
-                        if resp.status_code in (401, 403) and idx == 0:
-                            fallback_tok = await cls._get_fallback_oauth_token(client, failed_token=active_token)
-                            if fallback_tok and fallback_tok != active_token:
-                                active_token = fallback_tok
-                                project_id = await cls._resolve_cloudcode_project(active_token, client)
-                                cc_headers["Authorization"] = f"Bearer {active_token}"
-                                cc_payload["project"] = project_id
-                                resp = await client.post(cc_url, headers=cc_headers, json=cc_payload)
-
-                        latency_ms = round((time.time() - start) * 1000, 1)
-                        if resp.status_code == 200:
-                            resp_text = resp.text
-                            # 深度校验：若模型虽然返回 200 但内容是版本受限警告，标为不可用
-                            if cls.is_version_deprecation_message(resp_text):
-                                return {
-                                    "valid": False,
-                                    "latency_ms": latency_ms,
-                                    "status_code": 403,
-                                    "error": "该 Google 账号当前套餐暂未解锁此高级模型权限（需开通 Google AI Pro/Ultra 方案）",
-                                }
-                            return {"valid": True, "latency_ms": latency_ms, "status_code": 200, "model": model_name}
-                        if resp.status_code == 503 and idx < len(candidate_models) - 1:
-                            continue
-                        if resp.status_code == 429:
-                            err_msg = "该模型当前配额受限或处于频控冷却 (429)"
-                            try:
-                                raw_err = resp.json().get("error", {}).get("message", "")
-                                if raw_err:
-                                    err_msg = raw_err[:120]
-                            except Exception:
-                                pass
-                            return {
-                                "valid": False if strict_model else True,
-                                "latency_ms": latency_ms,
-                                "status_code": 429,
-                                "error": err_msg,
-                            }
-                        if resp.status_code == 404:
-                            return {
-                                "valid": False,
-                                "latency_ms": latency_ms,
-                                "status_code": 404,
-                                "error": f"该模型标识 [{target_m}] 未在当前 Cloud Code 节点开放",
-                            }
-                        err_summary = resp.text[:160]
-                        try:
-                            err_summary = resp.json().get("error", {}).get("message", err_summary)
-                        except Exception:
-                            pass
-                        return {
-                            "valid": False,
-                            "latency_ms": latency_ms,
-                            "status_code": resp.status_code,
-                            "error": f"OAuth 通道校验失败 ({resp.status_code}): {err_summary[:140]}",
-                        }
-            except Exception as e:
-                return {
-                    "valid": False,
-                    "latency_ms": round((time.time() - start) * 1000, 1),
-                    "status_code": 500,
-                    "error": f"连接 Google Cloud Code 通道异常: {str(e)[:120]}",
-                }
+            return {
+                "valid": False,
+                "latency_ms": 0.0,
+                "status_code": 403,
+                "error": GOOGLE_OAUTH_COMPLIANCE_BLOCK_MSG,
+            }
 
         # 官方 AI Studio API Key 探测
         test_models = [model_name] if strict_model else [model_name, "gemini-2.0-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash"]

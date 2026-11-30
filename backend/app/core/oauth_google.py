@@ -26,132 +26,58 @@ from ..repository.db import db_manager
 from ..repository.account_repository import AccountRepository
 
 
+GOOGLE_OAUTH_COMPLIANCE_BLOCK_MSG = (
+    "根据 Google Antigravity 服务条款第 6 条安全合规要求，已禁用第三方提取客户端 OAuth 凭据"
+    "及直连内部 CloudCode 接口（防止触发 Google/Gmail 主账号连坐封禁）。"
+    "请改用官方合规的 Google AI Studio API Key（AIzaSy...）或本地模型通道。"
+)
+
+
 class GoogleOAuthManager:
-    """Google 官方桌面端 PKCE OAuth 授权与凭据续期核心引擎"""
+    """Google OAuth 安全合规阻断管理器（已按 ToS 第 6 条物理禁用非官方 OAuth 借壳通道）"""
 
     CALLBACK_PORT = 1455
     REDIRECT_URI = f"http://localhost:{CALLBACK_PORT}/auth/callback"
 
     SCOPES = [
-        "https://www.googleapis.com/auth/cloud-platform",
+        "openid",
         "https://www.googleapis.com/auth/userinfo.email",
         "https://www.googleapis.com/auth/userinfo.profile",
-        "https://www.googleapis.com/auth/cclog",
-        "https://www.googleapis.com/auth/experimentsandconfigs",
-        "https://www.googleapis.com/auth/aicode",
-        "openid",
     ]
 
     def __init__(self) -> None:
         self._pending_sessions: Dict[str, Dict[str, Any]] = {}
         self._completed_codes: Dict[str, Dict[str, Any]] = {}
         self._server: Optional[asyncio.AbstractServer] = None
-        # 内存 Access Token 缓存: provider_id -> {"access_token": str, "expires_at": float}
         self._token_cache: Dict[str, Dict[str, Any]] = {}
         self._refresh_locks: Dict[str, asyncio.Lock] = {}
         self._cfg_file = Path("data/.oauth_client.json")
+        # 安全合规清理：若本地存在历史提取的 .oauth_client.json，启动时自动物理删除
+        try:
+            if self._cfg_file.exists():
+                self._cfg_file.unlink(missing_ok=True)
+        except Exception:
+            pass
 
     def _load_local_oauth_cfg(self) -> Dict[str, str]:
-        cfg: Dict[str, str] = {}
-        if self._cfg_file.exists():
-            try:
-                cfg = json.loads(self._cfg_file.read_text(encoding="utf-8"))
-            except Exception:
-                cfg = {}
-        cid = cfg.get("client_id", "")
-        # 若本地尚未生成配置或仍为已废弃的旧版 CLI Client ID，则自动从本机 agy 引擎提取最新官方 Client 凭据
-        if not cid or cid.startswith("681255809395-"):
-            discovered = self._discover_cli_oauth_client()
-            if discovered.get("client_id"):
-                cfg = discovered
-                try:
-                    self._cfg_file.parent.mkdir(parents=True, exist_ok=True)
-                    self._cfg_file.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
-                except Exception:
-                    pass
-        return cfg
+        return {}
 
     @staticmethod
     def _discover_cli_oauth_client() -> Dict[str, str]:
-        """从本机已安装的 Antigravity CLI 二进制中动态读取公开桌面端 OAuth 凭据（仓库零硬编码密钥）"""
-        import re
-        candidates = [
-            Path.home() / ".gemini" / "bin" / "agy.exe",
-            Path.home() / ".gemini" / "bin" / "agy",
-        ]
-        for bin_path in candidates:
-            if bin_path.exists():
-                try:
-                    raw = bin_path.read_bytes()
-                    m_id = re.search(rb"1071006060591-[a-zA-Z0-9_]+\.apps\.googleusercontent\.com", raw)
-                    m_sec = re.search(rb"GOCSPX-K58[a-zA-Z0-9_-]{25}", raw)
-                    if m_id and m_sec:
-                        return {
-                            "client_id": m_id.group(0).decode("ascii"),
-                            "client_secret": m_sec.group(0).decode("ascii"),
-                        }
-                except Exception:
-                    pass
+        """已按合规要求禁用：不再从本地 CLI 二进制提取 OAuth Client 凭据。"""
         return {}
 
     def get_host_keyring_credentials(self) -> Optional[Dict[str, str]]:
-        """读取本机 Windows 凭据管理器中已登录的 Antigravity OAuth 令牌（用于旧版令牌无缝升级或兜底）"""
-        import sys
-        if sys.platform != "win32":
-            return None
-        try:
-            import ctypes
-            import ctypes.wintypes as w
-
-            class _CREDENTIAL(ctypes.Structure):
-                _fields_ = [
-                    ("Flags", w.DWORD),
-                    ("Type", w.DWORD),
-                    ("TargetName", w.LPWSTR),
-                    ("Comment", w.LPWSTR),
-                    ("LastWritten", w.FILETIME),
-                    ("CredentialBlobSize", w.DWORD),
-                    ("CredentialBlob", ctypes.POINTER(ctypes.c_ubyte)),
-                    ("Persist", w.DWORD),
-                    ("AttributeCount", w.DWORD),
-                    ("Attributes", ctypes.c_void_p),
-                    ("TargetAlias", w.LPWSTR),
-                    ("UserName", w.LPWSTR),
-                ]
-
-            p_cred = ctypes.POINTER(_CREDENTIAL)()
-            if ctypes.windll.advapi32.CredReadW("gemini:antigravity", 1, 0, ctypes.byref(p_cred)):
-                try:
-                    blob = bytes(p_cred.contents.CredentialBlob[: p_cred.contents.CredentialBlobSize]).decode(
-                        "utf-8", errors="ignore"
-                    )
-                    parsed = json.loads(blob)
-                    tok_obj = parsed.get("token") or {}
-                    if tok_obj.get("access_token") or tok_obj.get("refresh_token"):
-                        return {
-                            "access_token": tok_obj.get("access_token", ""),
-                            "refresh_token": tok_obj.get("refresh_token", ""),
-                            "email": parsed.get("id_token_email", ""),
-                        }
-                finally:
-                    ctypes.windll.advapi32.CredFree(p_cred)
-        except Exception as e:
-            logger.debug(f"读取本机 Antigravity Keyring 凭据跳过: {e}")
+        """已按合规要求禁用：不再读取宿主机凭据管理器中的 Antigravity OAuth 令牌。"""
         return None
 
     @property
     def client_id(self) -> str:
-        env_val = os.getenv("GOOGLE_OAUTH_CLIENT_ID") or getattr(settings, "google_oauth_client_id", "")
-        if env_val:
-            return env_val.strip()
-        return self._load_local_oauth_cfg().get("client_id", "YOUR_GOOGLE_OAUTH_CLIENT_ID")
+        return ""
 
     @property
     def client_secret(self) -> str:
-        env_val = os.getenv("GOOGLE_OAUTH_CLIENT_SECRET") or getattr(settings, "google_oauth_client_secret", "")
-        if env_val:
-            return env_val.strip()
-        return self._load_local_oauth_cfg().get("client_secret", "")
+        return ""
 
     @staticmethod
     def _generate_pkce() -> tuple[str, str]:
@@ -176,51 +102,12 @@ class GoogleOAuthManager:
             return enc_val
 
     async def create_auth_session(self, remark: Optional[str] = None, role_binding: str = "both", priority: int = 5) -> Dict[str, Any]:
-        """初始化 PKCE OAuth 授权会话并确保本地 1455 端口回环监听已启动"""
-        state = secrets.token_urlsafe(16)
-        code_verifier, code_challenge = self._generate_pkce()
-        clean_remark = (remark or "").strip()
-
-        self._pending_sessions[state] = {
-            "code_verifier": code_verifier,
-            "remark": clean_remark,
-            "role_binding": role_binding or "both",
-            "priority": int(priority or 5),
-            "event": asyncio.Event(),
-            "result": None,
-        }
-
-        params = {
-            "client_id": self.client_id,
-            "redirect_uri": self.REDIRECT_URI,
-            "response_type": "code",
-            "scope": " ".join(self.SCOPES),
-            "access_type": "offline",
-            "prompt": "consent",
-            "state": state,
-            "code_challenge": code_challenge,
-            "code_challenge_method": "S256",
-        }
-        auth_url = f"https://accounts.google.com/o/oauth2/v2/auth?{urllib.parse.urlencode(params)}"
-        await self._ensure_local_callback_server()
-
-        return {
-            "state": state,
-            "auth_url": auth_url,
-            "redirect_uri": self.REDIRECT_URI,
-            "local_server_listening": self._server is not None,
-        }
+        """已按安全合规策略阻断非官方 PKCE OAuth 授权会话。"""
+        raise PermissionError(GOOGLE_OAUTH_COMPLIANCE_BLOCK_MSG)
 
     def get_session_status(self, state: str) -> Dict[str, Any]:
-        """查询指定 state 的 PKCE 授权会话是否已由 1455 端口自动回环完成"""
-        session = self._pending_sessions.get(state or "")
-        if not session:
-            return {"completed": False, "provider": None}
-        res = session.get("result")
-        return {
-            "completed": res is not None,
-            "provider": res,
-        }
+        """查询指定 state 的 PKCE 授权会话状态（合规禁用后固定未完成）。"""
+        return {"completed": False, "provider": None}
 
     async def complete_by_manual_url(
         self,
@@ -230,44 +117,8 @@ class GoogleOAuthManager:
         role_binding: str = "both",
         priority: int = 5,
     ) -> Dict[str, Any]:
-        """
-        方式 B：接收用户在指纹浏览器或远程环境登录完后复制粘贴的完整回调 URL（或直接粘贴的 code），
-        解析 code 并完成 Token 换取与 SQLite 落盘。
-        若本机 1455 端口已提前自动消费了该一次性 code，则直接幂等返回已保存的账号结果，避免二次请求触发 invalid_grant。
-        """
-        raw_input = (callback_url or "").strip()
-        if not raw_input:
-            raise ValueError("回调地址不能为空")
-
-        if raw_input.startswith("http://") or raw_input.startswith("https://") or "?" in raw_input:
-            parsed = urllib.parse.urlparse(raw_input)
-            query = urllib.parse.parse_qs(parsed.query)
-            code = (query.get("code") or [""])[0]
-            state = (query.get("state") or [fallback_state])[0]
-        else:
-            code = raw_input
-            state = fallback_state
-
-        if not code:
-            raise ValueError("未在链接中识别到有效的 code 参数，请检查粘贴的内容。")
-
-        # 幂等保护：若 1455 端口自动回环刚刚已经消费了该 code 或 state，直接返回已入库的 provider
-        if code in self._completed_codes:
-            return self._completed_codes[code]
-        session = self._pending_sessions.get(state or "")
-        if session and session.get("result"):
-            return session["result"]
-
-        token_info = await self._exchange_code_for_token(code=code, state=state)
-        saved = await self._persist_google_provider(
-            token_info=token_info,
-            remark=remark or "",
-            state=state,
-            role_binding=role_binding,
-            priority=priority,
-            code=code,
-        )
-        return saved
+        """已按安全合规策略阻断手动回调 URL 换票。"""
+        raise PermissionError(GOOGLE_OAUTH_COMPLIANCE_BLOCK_MSG)
 
     async def complete_by_refresh_token(
         self,
@@ -276,72 +127,8 @@ class GoogleOAuthManager:
         role_binding: str = "both",
         priority: int = 5,
     ) -> Dict[str, Any]:
-        """
-        方式 C (Token/JSON 直填)：解析 refresh_token 并验证有效性，拉取邮箱信息落盘。
-        """
-        raw_text = (raw_token_or_json or "").strip()
-        if not raw_text:
-            raise ValueError("Token 或 JSON 不能为空")
-
-        refresh_token = ""
-        cid = self.client_id
-        csecret = self.client_secret
-
-        if raw_text.startswith("{") and raw_text.endswith("}"):
-            try:
-                parsed = json.loads(raw_text)
-                refresh_token = parsed.get("refresh_token") or parsed.get("token") or ""
-                if parsed.get("client_id"):
-                    cid = parsed["client_id"]
-                if parsed.get("client_secret"):
-                    csecret = parsed["client_secret"]
-            except Exception:
-                pass
-        if not refresh_token:
-            refresh_token = raw_text
-
-        proxy = get_system_proxy_url()
-        client_kwargs: Dict[str, Any] = {"timeout": 20.0}
-        if proxy:
-            client_kwargs["proxy"] = proxy
-
-        payload = {
-            "client_id": cid,
-            "client_secret": csecret,
-            "refresh_token": refresh_token,
-            "grant_type": "refresh_token",
-        }
-
-        async with httpx.AsyncClient(**client_kwargs) as client:
-            resp = await client.post("https://oauth2.googleapis.com/token", data=payload)
-            if resp.status_code != 200:
-                raise RuntimeError(f"验证 Refresh Token 失败 ({resp.status_code}): {resp.text}")
-            tokens = resp.json()
-            access_token = tokens.get("access_token")
-
-            user_resp = await client.get(
-                "https://www.googleapis.com/oauth2/v2/userinfo",
-                headers={"Authorization": f"Bearer {access_token}"},
-            )
-            user_info = user_resp.json() if user_resp.status_code == 200 else {}
-
-        token_info = {
-            "email": user_info.get("email", "imported@gmail.com"),
-            "picture": user_info.get("picture", ""),
-            "access_token": access_token,
-            "refresh_token": refresh_token,
-            "expires_in": int(tokens.get("expires_in", 3600)),
-        }
-
-        saved = await self._persist_google_provider(
-            token_info=token_info,
-            remark=remark or "",
-            state=None,
-            role_binding=role_binding,
-            priority=priority,
-            code=None,
-        )
-        return saved
+        """已按安全合规策略阻断 Refresh Token 导入。"""
+        raise PermissionError(GOOGLE_OAUTH_COMPLIANCE_BLOCK_MSG)
 
     async def _exchange_code_for_token(self, code: str, state: Optional[str]) -> Dict[str, Any]:
         """向 Google OAuth2 Token 端点换取 access_token 与长期 refresh_token"""
@@ -497,94 +284,8 @@ class GoogleOAuthManager:
         return saved_payload
 
     async def ensure_valid_access_token(self, provider_row: Dict[str, Any]) -> str:
-        """
-        静默刷新 Access Token：
-        若内存缓存未过期则直接返回（<1ms）；若已过期则使用 refresh_token_encrypted 向 Google 刷新（约 100ms）。
-        内置并发单飞锁（Singleflight），防止并发测试模型时产生惊群刷新。
-        """
-        pid = provider_row["id"]
-        now = time.time()
-        cached = self._token_cache.get(pid)
-        if cached and cached.get("access_token") and cached.get("expires_at", 0) > now:
-            return cached["access_token"]
-
-        if pid not in self._refresh_locks:
-            self._refresh_locks[pid] = asyncio.Lock()
-        lock = self._refresh_locks[pid]
-
-        async with lock:
-            now = time.time()
-            cached = self._token_cache.get(pid)
-            if cached and cached.get("access_token") and cached.get("expires_at", 0) > now:
-                return cached["access_token"]
-
-            refresh_token = self._decode_secret(provider_row.get("refresh_token_encrypted") or "")
-            fallback_token = self._decode_secret(provider_row.get("api_key_encrypted") or "")
-            if not refresh_token:
-                if fallback_token:
-                    return fallback_token
-                host_cred = self.get_host_keyring_credentials()
-                if host_cred and host_cred.get("access_token"):
-                    return host_cred["access_token"]
-                raise RuntimeError(f"Google OAuth 账号 [{provider_row.get('name')}] 缺少 refresh_token，请重新授权")
-
-            payload = {
-                "client_id": self.client_id,
-                "client_secret": self.client_secret,
-                "refresh_token": refresh_token,
-                "grant_type": "refresh_token",
-            }
-            proxy = get_system_proxy_url()
-            client_kwargs: Dict[str, Any] = {"timeout": 15.0}
-            if proxy:
-                client_kwargs["proxy"] = proxy
-
-            async with httpx.AsyncClient(**client_kwargs) as client:
-                resp = await client.post("https://oauth2.googleapis.com/token", data=payload)
-                if resp.status_code != 200:
-                    # 若旧令牌因 Client ID 迁移无法刷新，优先回退有效 access_token 或本机 Keyring 令牌
-                    host_cred = self.get_host_keyring_credentials()
-                    if host_cred and host_cred.get("refresh_token"):
-                        resp2 = await client.post(
-                            "https://oauth2.googleapis.com/token",
-                            data={
-                                "client_id": self.client_id,
-                                "client_secret": self.client_secret,
-                                "refresh_token": host_cred["refresh_token"],
-                                "grant_type": "refresh_token",
-                            },
-                        )
-                        if resp2.status_code == 200:
-                            data = resp2.json()
-                            new_access = data["access_token"]
-                            expires_in = int(data.get("expires_in", 3600))
-                            self._token_cache[pid] = {
-                                "access_token": new_access,
-                                "expires_at": now + expires_in - 60,
-                            }
-                            return new_access
-                    if fallback_token:
-                        return fallback_token
-                    raise RuntimeError(f"刷新 Google Access Token 失败 ({resp.status_code}): {resp.text[:200]}")
-                data = resp.json()
-                new_access = data["access_token"]
-                expires_in = int(data.get("expires_in", 3600))
-
-            self._token_cache[pid] = {
-                "access_token": new_access,
-                "expires_at": now + expires_in - 60,
-            }
-
-            # 异步持久化最新 access_token
-            enc_access = self._encode_secret(new_access)
-            async with db_manager.get_connection() as conn:
-                await conn.execute(
-                    "UPDATE llm_providers SET api_key_encrypted = ? WHERE id = ?",
-                    (enc_access, pid),
-                )
-                await conn.commit()
-
-            return new_access
+        """已按安全合规策略阻断非官方 OAuth Access Token 刷新与获取。"""
+        raise PermissionError(GOOGLE_OAUTH_COMPLIANCE_BLOCK_MSG)
 
     async def _ensure_local_callback_server(self) -> None:
         """启动本机 127.0.0.1:1455 临时回调捕获服务（方式 A：本机自动捕获，基于标准库 asyncio 零外部依赖）"""

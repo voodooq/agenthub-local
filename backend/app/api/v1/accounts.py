@@ -180,52 +180,14 @@ async def test_account(account_id: int = Path(...)):
             }
 
     if target.auth_type in ("oauth_google_one", "oauth_personal"):
-        from ...service.gemini_client import GeminiClient
-        from ...service.oauth_service import oauth_service
-        from ...repository.db import db_manager
-        try:
-            valid_token = await oauth_service.ensure_valid_token(target)
-            probe = await GeminiClient.test_key(
-                api_key=valid_token,
-                model_name="gemini-2.5-flash",
-                auth_type="oauth_google_one",
-                strict_model=False,
-            )
-            if probe.get("valid"):
-                if target.status != "active":
-                    await AccountRepository.recover_active(account_id)
-                # 同步解除 llm_providers 中对应 OAuth 通道的冷却状态
-                if target.email:
-                    safe_slug = target.email.split("@")[0].replace(".", "_")
-                    async with db_manager.get_connection() as conn:
-                        await conn.execute(
-                            "UPDATE llm_providers SET cooldown_until = NULL, is_enabled = 1 WHERE id = ?",
-                            (f"google_oauth_{safe_slug}",),
-                        )
-                        await conn.commit()
-                return {
-                    "account_id": account_id,
-                    "name": target.name,
-                    "logged_in": True,
-                    "status": "active",
-                    "message": f"Google OAuth 算力通道连通性测试 100% 成功（延迟 {probe.get('latency_ms', 0)}ms），已恢复就绪！"
-                }
-            else:
-                return {
-                    "account_id": account_id,
-                    "name": target.name,
-                    "logged_in": False,
-                    "status": target.status,
-                    "message": probe.get("error") or "OAuth 令牌验证未通过，请重新发起 Google OAuth 授权"
-                }
-        except Exception as e:
-            return {
-                "account_id": account_id,
-                "name": target.name,
-                "logged_in": False,
-                "status": target.status,
-                "message": f"Google OAuth 连通性探测异常: {str(e)}"
-            }
+        from ...core.oauth_google import GOOGLE_OAUTH_COMPLIANCE_BLOCK_MSG
+        return {
+            "account_id": account_id,
+            "name": target.name,
+            "logged_in": False,
+            "status": "disabled",
+            "message": GOOGLE_OAUTH_COMPLIANCE_BLOCK_MSG,
+        }
 
     # 默认针对 gemini_cli
     logged_in = is_account_logged_in(target.name)
@@ -389,7 +351,7 @@ async def get_status_pill():
         logger.warning(f"获取状态胶囊异常 (已自动容错兜底): {e}")
         return AccountStatusPill(
             active_account_name="正在连接中...",
-            auth_type="oauth_google_one",
+            auth_type="none",
             status="active",
             today_used=0,
             current_rpm=0,
@@ -472,7 +434,7 @@ async def add_api_key_account(req: ApiKeyAddRequest):
 
 @router.post("/gemini-cli/add")
 async def add_gemini_cli_account(req: GeminiCliAccountAddRequest):
-    """添加新 Google 账号：创建目录并拉起官方 Gemini CLI 登录授权"""
+    """添加新 Google 账号：已按安全合规要求禁用多 CLI 账号注册"""
     try:
         result = await cli_account_service.add_account(
             alias=req.alias,
@@ -480,6 +442,8 @@ async def add_gemini_cli_account(req: GeminiCliAccountAddRequest):
             priority=req.priority
         )
         return result
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
@@ -512,10 +476,12 @@ async def submit_cli_auth_code(req: GeminiCliSubmitCodeRequest):
 
 @router.post("/gemini-cli/import-system")
 async def import_system_gemini_cli():
-    """一键纳管宿主机已安装且已登录的官方 Antigravity / Gemini CLI 原生引擎"""
+    """一键纳管宿主机已安装且已登录的官方 Antigravity / Gemini CLI 原生引擎（单实例）"""
     try:
         result = await cli_account_service.import_system_cli_account()
         return result
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
     except Exception as e:
         logger.error(f"纳管本机 Antigravity 原生引擎失败: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -528,6 +494,8 @@ async def open_cli_terminal(req: CliTerminalOpenRequest):
     try:
         success = open_interactive_terminal(req.alias)
         return {"success": success, "message": "已在系统桌面呼出 PowerShell 授权窗口，请在窗口中按回车即可完成认证"}
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -539,8 +507,11 @@ async def relogin_gemini_cli_account(account_id: int = Path(...)):
     account = await AccountRepository.get_by_id(account_id)
     if not account:
         raise HTTPException(status_code=404, detail="账号不存在")
-    result = await launch_cli_login(account.name)
-    return result
+    try:
+        result = await launch_cli_login(account.name)
+        return result
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
 
 
 @router.delete("/{account_id}/gemini-cli")

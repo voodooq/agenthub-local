@@ -91,7 +91,7 @@ export function AccountModal({ isOpen, onClose, onRefresh }: AccountModalProps) 
 
   const [data, setData] = useState<DashboardStats | null>(null);
   const [activeTab, setActiveTab] = useState<'accounts' | 'add_account' | 'audit'>('accounts');
-  const [addMode, setAddMode] = useState<'pkce_oauth' | 'custom_api' | 'cli' | 'api_key' | 'standard_oauth'>('pkce_oauth');
+  const [addMode, setAddMode] = useState<'custom_api' | 'api_key' | 'cli'>('custom_api');
   const [loading, setLoading] = useState(false);
   const [manualRefreshing, setManualRefreshing] = useState(false);
   const [testingId, setTestingId] = useState<number | null>(null);
@@ -1240,8 +1240,13 @@ export function AccountModal({ isOpen, onClose, onRefresh }: AccountModalProps) 
                               Priority: {acc.priority}
                             </span>
                             <span className="text-[10px] px-2 py-0.5 rounded bg-purple-500/15 text-purple-700 dark:text-purple-400 border border-purple-500/30">
-                              {acc.auth_type === 'api_key' ? '官方 API Key' : (acc.auth_type || '').startsWith('oauth') ? '标准 OAuth' : 'CLI 模式'}
+                              {acc.auth_type === 'api_key' ? '官方 API Key' : (acc.auth_type || '').startsWith('oauth') ? '非合规 OAuth (已停用)' : '单实例 CLI'}
                             </span>
+                            {(acc.auth_type || '').startsWith('oauth') && (
+                              <span className="text-[10px] px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-700 dark:text-rose-400 border border-rose-500/30 font-medium">
+                                已按防封号规范停用 · 请删除并改用 API Key
+                              </span>
+                            )}
                             {acc.status === 'active' ? (
                               <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border border-emerald-500/30 flex items-center space-x-1">
                                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
@@ -1512,29 +1517,22 @@ export function AccountModal({ isOpen, onClose, onRefresh }: AccountModalProps) 
             </div>
           )}
 
-          {/* ──────────────────── TAB 2: 添加 Google 账号 / 接入大模型 API ──────────────────── */}
+          {/* ──────────────────── TAB 2: 添加合规算力通道 / 本地模型 / 官方 API Key ──────────────────── */}
           {activeTab === 'add_account' && (
             <div className="max-w-3xl mx-auto space-y-6 py-2">
-              {/* 子通道选择卡 */}
-              <div className="grid grid-cols-2 md:grid-cols-5 gap-2 p-1.5 bg-surface-200 rounded-2xl border border-border">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAddMode('pkce_oauth');
-                    setFeedbackMsg(null);
-                  }}
-                  className={`py-2.5 px-2.5 rounded-xl text-xs font-semibold transition-all flex flex-col items-center space-y-1 ${addMode === 'pkce_oauth'
-                      ? 'bg-emerald-600 text-white shadow-lg shadow-emerald-500/20'
-                      : 'text-muted-foreground hover:text-foreground hover:bg-surface-50'
-                    }`}
-                >
-                  <div className="flex items-center space-x-1">
-                    <Shield className="w-3.5 h-3.5" />
-                    <span>Google OAuth (PKCE)</span>
-                  </div>
-                  <span className="text-[10px] font-normal opacity-80">免GCP门槛 · 自动/粘贴双模</span>
-                </button>
+              {/* 防封号安全合规保护横幅 */}
+              <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 space-y-1.5 text-xs">
+                <div className="flex items-center space-x-2 font-semibold text-amber-800 dark:text-amber-300">
+                  <Shield className="w-4 h-4 shrink-0" />
+                  <span>Google 账号防连坐封禁 · 安全合规保护已启用</span>
+                </div>
+                <p className="text-foreground/85 leading-relaxed">
+                  已严格遵循 Google Antigravity 服务条款第 6 条：① 禁用非官方 OAuth 借壳与内部端点直连；② CLI 锁定本机单实例且全局单并发串行、禁止 429 自动切号；③ 外部 IM 机器人与定时任务物理隔离个人 CLI。推荐使用 <strong>Google AI Studio API Key</strong>（Pro/Ultra 可合规领用附赠 Cloud 额度）或本地 <strong>llama-server / Ollama</strong> 承载高频及自动化任务。
+                </p>
+              </div>
 
+              {/* 合规子通道选择卡（3 列） */}
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-2 p-1.5 bg-surface-200 rounded-2xl border border-border">
                 <button
                   type="button"
                   onClick={() => {
@@ -1548,27 +1546,9 @@ export function AccountModal({ isOpen, onClose, onRefresh }: AccountModalProps) 
                 >
                   <div className="flex items-center space-x-1">
                     <Cpu className="w-3.5 h-3.5" />
-                    <span>自定义 API / Ollama</span>
+                    <span>自定义 API / 本地模型</span>
                   </div>
-                  <span className="text-[10px] font-normal opacity-80">DeepSeek · 本地Ollama · Claude</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAddMode('cli');
-                    setFeedbackMsg(null);
-                  }}
-                  className={`py-2.5 px-2.5 rounded-xl text-xs font-semibold transition-all flex flex-col items-center space-y-1 ${addMode === 'cli'
-                      ? 'bg-emerald-600 text-white shadow-lg shadow-emerald-500/20'
-                      : 'text-muted-foreground hover:text-foreground hover:bg-surface-50'
-                    }`}
-                >
-                  <div className="flex items-center space-x-1">
-                    <Terminal className="w-3.5 h-3.5" />
-                    <span>本地 CLI 引擎</span>
-                  </div>
-                  <span className="text-[10px] font-normal opacity-80">Antigravity 隔离环境</span>
+                  <span className="text-[10px] font-normal opacity-80">llama-server · Ollama · DeepSeek</span>
                 </button>
 
                 <button
@@ -1584,27 +1564,27 @@ export function AccountModal({ isOpen, onClose, onRefresh }: AccountModalProps) 
                 >
                   <div className="flex items-center space-x-1">
                     <Key className="w-3.5 h-3.5" />
-                    <span>Google 免费 Key</span>
+                    <span>Google 官方 API Key</span>
                   </div>
-                  <span className="text-[10px] font-normal opacity-80">AI Studio 密钥直连</span>
+                  <span className="text-[10px] font-normal opacity-80">AI Studio 密钥直连（合规推荐）</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => {
-                    setAddMode('standard_oauth');
+                    setAddMode('cli');
                     setFeedbackMsg(null);
                   }}
-                  className={`py-2.5 px-2.5 rounded-xl text-xs font-semibold transition-all flex flex-col items-center space-y-1 ${addMode === 'standard_oauth'
+                  className={`py-2.5 px-2.5 rounded-xl text-xs font-semibold transition-all flex flex-col items-center space-y-1 ${addMode === 'cli'
                       ? 'bg-emerald-600 text-white shadow-lg shadow-emerald-500/20'
                       : 'text-muted-foreground hover:text-foreground hover:bg-surface-50'
                     }`}
                 >
                   <div className="flex items-center space-x-1">
-                    <Globe className="w-3.5 h-3.5" />
-                    <span>自建 GCP OAuth</span>
+                    <Terminal className="w-3.5 h-3.5" />
+                    <span>本机单实例 CLI</span>
                   </div>
-                  <span className="text-[10px] font-normal opacity-80">企业自建 Client ID</span>
+                  <span className="text-[10px] font-normal opacity-80">仅限桌面交互 · 禁多号切号</span>
                 </button>
               </div>
 
@@ -1622,248 +1602,6 @@ export function AccountModal({ isOpen, onClose, onRefresh }: AccountModalProps) 
                     <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 mt-0.5 shrink-0" />
                   )}
                   <span className="leading-relaxed">{feedbackMsg.msg}</span>
-                </div>
-              )}
-
-              {/* ──────────────────── 模式 A: Google 官方桌面端 PKCE OAuth (免 GCP 门槛 · 自动/直填/扫描三模) ──────────────────── */}
-              {addMode === 'pkce_oauth' && (
-                <div className="space-y-4 animate-fadeIn">
-                  {/* Google OAuth 三合一子 Tab 导航 */}
-                  <div className="flex items-center space-x-1 p-1 bg-surface-200 rounded-xl border border-border text-xs">
-                    <button
-                      type="button"
-                      onClick={() => setGoogleSubTab('browser')}
-                      className={`flex-1 py-1.5 px-3 rounded-lg font-medium transition-all text-center ${googleSubTab === 'browser'
-                          ? 'bg-emerald-600 text-white shadow-sm font-semibold'
-                          : 'text-muted-foreground hover:text-foreground'
-                        }`}
-                    >
-                      🌐 浏览器 OAuth 授权 (自动/手动双模)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setGoogleSubTab('token')}
-                      className={`flex-1 py-1.5 px-3 rounded-lg font-medium transition-all text-center ${googleSubTab === 'token'
-                          ? 'bg-emerald-600 text-white shadow-sm font-semibold'
-                          : 'text-muted-foreground hover:text-foreground'
-                        }`}
-                    >
-                      🔑 Refresh Token / 凭据直填
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setGoogleSubTab('batch')}
-                      className={`flex-1 py-1.5 px-3 rounded-lg font-medium transition-all text-center ${googleSubTab === 'batch'
-                          ? 'bg-emerald-600 text-white shadow-sm font-semibold'
-                          : 'text-muted-foreground hover:text-foreground'
-                        }`}
-                    >
-                      📦 批量扫描 / CLI 凭据合并
-                    </button>
-                  </div>
-
-                  {/* 子模式 1: 浏览器授权 */}
-                  {googleSubTab === 'browser' && (
-                    <div className="p-5 rounded-2xl bg-gradient-to-r from-emerald-500/10 via-surface-200 to-indigo-500/10 border border-emerald-500/30 space-y-4">
-                      <div>
-                        <div className="flex items-center space-x-2 text-sm font-bold text-foreground">
-                          <Shield className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-                          <span>Google 官方 OAuth 浏览器授权（免 GCP 门槛 · 1455 端口回环）</span>
-                        </div>
-                        <p className="text-xs text-muted-foreground mt-1 leading-relaxed">
-                          点击后打开浏览器登录 Google 账号，系统通过本机 <code className="text-emerald-700 dark:text-emerald-400 font-mono">1455</code> 端口自动捕获授权令牌；若在隔离环境也可手动粘贴跳转后的回调 URL。
-                        </p>
-                      </div>
-
-                      <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs pt-1">
-                        <div>
-                          <label className="block text-foreground/90 mb-1.5 font-medium">账号备注名称 (可选)</label>
-                          <input
-                            type="text"
-                            value={pkceRemark}
-                            onChange={(e) => setPkceRemark(e.target.value)}
-                            placeholder="如：主力号A / 工作Gmail"
-                            className="w-full px-3 py-2 rounded-xl bg-surface-100 border border-border text-foreground placeholder:text-muted-foreground outline-none focus:border-emerald-500"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-foreground/90 mb-1.5 font-medium">角色绑定策略</label>
-                          <select
-                            value={pkceRole}
-                            onChange={(e) => setPkceRole(e.target.value as any)}
-                            className="w-full px-3 py-2 rounded-xl bg-surface-100 border border-border text-foreground outline-none focus:border-emerald-500"
-                          >
-                            <option value="both">🧠+⚡ 主力推理 + 后台记忆通用</option>
-                            <option value="primary">🧠 仅作为主力对话与 Agent 推理</option>
-                            <option value="light">⚡ 仅作为后台轻量任务：口语化 / 记忆提炼 / 摘要 (Light)</option>
-                            <option value="embedding_only">🔢 仅用于知识库向量化 / Embedding</option>
-                          </select>
-                          {pkceRole === 'embedding_only' && (
-                            <p className="text-[11px] text-sky-500 mt-1">
-                              该节点仅响应 /v1/embeddings 向量计算，不参与文本生成。
-                            </p>
-                          )}
-                        </div>
-                        <div>
-                          <label className="block text-foreground/90 mb-1.5 font-medium">调度优先级 (越小越优先)</label>
-                          <input
-                            type="number"
-                            min={1}
-                            max={100}
-                            value={pkcePriority}
-                            onChange={(e) => setPkcePriority(Number(e.target.value))}
-                            className="w-full px-3 py-2 rounded-xl bg-surface-100 border border-border text-foreground outline-none focus:border-emerald-500"
-                          />
-                        </div>
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={handleInitPkceOAuth}
-                        className="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-emerald-600 to-indigo-600 hover:from-emerald-500 hover:to-indigo-500 text-white font-semibold text-xs transition-all shadow-lg shadow-emerald-500/20 flex items-center justify-center space-x-2"
-                      >
-                        <ExternalLink className="w-4 h-4" />
-                        <span>🔗 开始 OAuth 授权 (打开浏览器并在 1455 端口自动截获)</span>
-                      </button>
-
-                      <div className="pt-3 border-t border-border space-y-2 text-xs">
-                        <label className="block text-foreground/90 font-medium">
-                          手动粘贴兜底：若浏览器授权后未自动回环，请复制浏览器地址栏的回调 URL 粘贴至此处：
-                        </label>
-                        <div className="flex items-center space-x-2">
-                          <input
-                            type="text"
-                            value={pkceManualUrl}
-                            onChange={(e) => setPkceManualUrl(e.target.value)}
-                            placeholder="粘贴完整 URL (http://localhost:1455/auth/callback?code=4/0A...&state=...)"
-                            className="flex-1 px-3 py-2.5 rounded-xl bg-surface-100 border border-border text-foreground placeholder:text-muted-foreground font-mono text-xs outline-none focus:border-emerald-500"
-                          />
-                          <button
-                            type="button"
-                            disabled={pkceSubmitting || !pkceManualUrl.trim()}
-                            onClick={handleCompleteManualPkceOAuth}
-                            className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white font-semibold text-xs transition-colors shrink-0 flex items-center space-x-1.5"
-                          >
-                            <Check className="w-3.5 h-3.5" />
-                            <span>{pkceSubmitting ? '换取中...' : '确认完成授权'}</span>
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  )}
-
-                  {/* 子模式 2: Refresh Token / JSON 直填 */}
-                  {googleSubTab === 'token' && (
-                    <form onSubmit={handleImportToken} className="p-5 rounded-2xl bg-surface-200 border border-border space-y-4 text-xs animate-fadeIn">
-                      <div>
-                        <div className="flex items-center space-x-2 text-sm font-bold text-foreground">
-                          <Key className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-                          <span>直接粘贴 Refresh Token 或 OAuth 凭据 JSON</span>
-                        </div>
-                        <p className="text-xs text-muted-foreground mt-1 leading-relaxed">
-                          支持直接粘贴 <code className="text-emerald-700 dark:text-emerald-400 font-mono">1//0...</code> 格式的长期 Refresh Token 字符串，或包含 <code className="text-emerald-700 dark:text-emerald-400 font-mono">refresh_token</code> 的完整 JSON 片段。系统将自动调用 Google 端点验活并拉取邮箱入库。
-                        </p>
-                      </div>
-
-                      <div>
-                        <label className="block text-foreground/90 mb-1.5 font-medium">Token 字符串或 JSON 内容</label>
-                        <textarea
-                          required
-                          rows={4}
-                          value={rawTokenInput}
-                          onChange={(e) => setRawTokenInput(e.target.value)}
-                          placeholder="粘贴 1//0g... 开头的 Refresh Token 或 { &quot;client_id&quot;: &quot;...&quot;, &quot;refresh_token&quot;: &quot;...&quot; }"
-                          className="w-full p-3 rounded-xl bg-surface-100 border border-border text-foreground placeholder:text-muted-foreground font-mono text-xs outline-none focus:border-emerald-500 leading-relaxed"
-                        />
-                      </div>
-
-                      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                        <div>
-                          <label className="block text-foreground/90 mb-1.5 font-medium">账号备注名 (可选)</label>
-                          <input
-                            type="text"
-                            value={tokenRemark}
-                            onChange={(e) => setTokenRemark(e.target.value)}
-                            placeholder="如：自备Token号"
-                            className="w-full px-3 py-2 rounded-xl bg-surface-100 border border-border text-foreground placeholder:text-muted-foreground outline-none focus:border-emerald-500"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-foreground/90 mb-1.5 font-medium">角色绑定策略</label>
-                          <select
-                            value={tokenRole}
-                            onChange={(e) => setTokenRole(e.target.value as any)}
-                            className="w-full px-3 py-2 rounded-xl bg-surface-100 border border-border text-foreground outline-none focus:border-emerald-500"
-                          >
-                            <option value="both">🧠+⚡ 主力推理 + 后台记忆通用</option>
-                            <option value="primary">🧠 仅作为主力对话与 Agent 推理</option>
-                            <option value="light">⚡ 仅作为后台轻量任务：口语化 / 记忆提炼 / 摘要 (Light)</option>
-                            <option value="embedding_only">🔢 仅用于知识库向量化 / Embedding</option>
-                          </select>
-                          {tokenRole === 'embedding_only' && (
-                            <p className="text-[11px] text-sky-500 mt-1">
-                              该节点仅响应 /v1/embeddings 向量计算，不参与文本生成。
-                            </p>
-                          )}
-                        </div>
-                        <div>
-                          <label className="block text-foreground/90 mb-1.5 font-medium">调度优先级</label>
-                          <input
-                            type="number"
-                            min={1}
-                            max={100}
-                            value={tokenPriority}
-                            onChange={(e) => setTokenPriority(Number(e.target.value))}
-                            className="w-full px-3 py-2 rounded-xl bg-surface-100 border border-border text-foreground outline-none focus:border-emerald-500"
-                          />
-                        </div>
-                      </div>
-
-                      <button
-                        type="submit"
-                        disabled={importingToken || !rawTokenInput.trim()}
-                        className="w-full py-3 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white font-semibold text-xs transition-colors flex items-center justify-center space-x-2"
-                      >
-                        <Check className="w-4 h-4" />
-                        <span>{importingToken ? '正在验证并导入...' : '验证 Token 并导入算力池'}</span>
-                      </button>
-                    </form>
-                  )}
-
-                  {/* 子模式 3: 批量扫描 / CLI 凭据纳管 */}
-                  {googleSubTab === 'batch' && (
-                    <div className="p-5 rounded-2xl bg-surface-200 border border-border space-y-4 text-xs animate-fadeIn">
-                      <div className="flex items-center justify-between">
-                        <div>
-                          <div className="flex items-center space-x-2 text-sm font-bold text-foreground">
-                            <Sparkles className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-                            <span>批量扫描与本机 Antigravity 环境纳管</span>
-                          </div>
-                          <p className="text-xs text-muted-foreground mt-1">
-                            自动探测本机用户目录已缓存的 Google OAuth 凭据，一键合并至算力池。
-                          </p>
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={handleImportSystemCli}
-                        disabled={importingSystemCli}
-                        className="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-semibold text-xs transition-all shadow-md flex items-center justify-center space-x-2 disabled:opacity-50"
-                      >
-                        {importingSystemCli ? (
-                          <>
-                            <RefreshCw className="w-4 h-4 animate-spin" />
-                            <span>正在扫描并纳管本机凭据...</span>
-                          </>
-                        ) : (
-                          <>
-                            <Sparkles className="w-4 h-4 text-amber-300" />
-                            <span>⚡ 一键扫描并纳管本机所有已授权凭据</span>
-                          </>
-                        )}
-                      </button>
-                    </div>
-                  )}
                 </div>
               )}
 
@@ -2248,22 +1986,22 @@ export function AccountModal({ isOpen, onClose, onRefresh }: AccountModalProps) 
                 </form>
               )}
 
-              {/* ──────────────────── 模式 1: 本地 CLI 官方通道 (Antigravity) ──────────────────── */}
+              {/* ──────────────────── 模式 1: 本机单实例 CLI 通道 (Antigravity-Local) ──────────────────── */}
               {addMode === 'cli' && (
                 <div className="space-y-5">
-                  {/* ⚡ 宿主机原生引擎一键秒纳管（免登录） */}
+                  {/* ⚡ 宿主机原生引擎一键秒纳管（单实例） */}
                   <div className="p-4 rounded-2xl bg-gradient-to-r from-emerald-500/10 via-surface-200 to-emerald-500/10 border border-emerald-500/30 space-y-2.5 animate-fadeIn">
                     <div className="flex items-center justify-between">
                       <div className="flex items-center space-x-2 text-xs font-bold text-emerald-700 dark:text-emerald-400">
                         <Sparkles className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-                        <span>检测到本机已拥有 Antigravity 官方环境</span>
+                        <span>纳管本机 Antigravity 官方原生环境（单实例模式）</span>
                       </div>
                       <span className="text-[10px] bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 px-2 py-0.5 rounded-full border border-emerald-500/30">
-                        免认证 · 零配置 · 秒级可用
+                        单并发串行 · 禁切号
                       </span>
                     </div>
                     <p className="text-[11px] text-foreground/90 leading-relaxed">
-                      系统已自动探测到本机官方 Antigravity 引擎与环境。无需重新打开浏览器授权或复制代码，可直接一键将宿主机原生算力纳管入池：
+                      按 Google 服务条款安全规范，已锁定单机唯一默认 CLI 环境（Antigravity-Local）并启用全局单并发串行保护，不支持注册多 CLI 账号池轮询；该通道仅用于本地桌面交互式对话，外部 IM 机器人与后台定时任务不会消耗此通道。
                     </p>
                     <button
                       type="button"
@@ -2274,197 +2012,16 @@ export function AccountModal({ isOpen, onClose, onRefresh }: AccountModalProps) 
                       {importingSystemCli ? (
                         <>
                           <RefreshCw className="w-4 h-4 animate-spin" />
-                          <span>正在秒级纳管本机原生引擎...</span>
+                          <span>正在纳管本机原生引擎...</span>
                         </>
                       ) : (
                         <>
                           <Sparkles className="w-4 h-4 text-amber-300" />
-                          <span>⚡ 一键纳管本机 Antigravity 原生引擎（强烈推荐）</span>
+                          <span>⚡ 一键纳管本机 Antigravity 原生引擎（单实例）</span>
                         </>
                       )}
                     </button>
                   </div>
-                  {/* 四步引导流程条 */}
-                  <div className="p-4 rounded-2xl bg-surface-200 border border-border space-y-3">
-                    <div className="flex items-center justify-between text-xs font-semibold text-foreground">
-                      <span className="flex items-center space-x-1.5">
-                        <Terminal className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-                        <span>操作指引：本地 CLI 官方通道完整 4 步向导</span>
-                      </span>
-                      <span className="text-[11px] text-emerald-700 dark:text-emerald-400 bg-emerald-500/15 px-2 py-0.5 rounded-full border border-emerald-500/30">
-                        原生 Antigravity 引擎
-                      </span>
-                    </div>
-
-                    <div className="grid grid-cols-4 gap-2 text-[11px]">
-                      <div className="p-2.5 rounded-xl bg-surface-100 border border-border space-y-1">
-                        <div className="font-bold text-emerald-700 dark:text-emerald-400 flex items-center space-x-1">
-                          <span className="w-4 h-4 rounded-full bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 flex items-center justify-center text-[10px]">1</span>
-                          <span>填写别名</span>
-                        </div>
-                        <p className="text-muted-foreground leading-tight">输入账号别名并点击下方蓝色拉起按钮</p>
-                      </div>
-
-                      <div className="p-2.5 rounded-xl bg-surface-100 border border-border space-y-1">
-                        <div className="font-bold text-indigo-700 dark:text-indigo-400 flex items-center space-x-1">
-                          <span className="w-4 h-4 rounded-full bg-indigo-500/20 text-indigo-700 dark:text-indigo-300 flex items-center justify-center text-[10px]">2</span>
-                          <span>浏览器授权</span>
-                        </div>
-                        <p className="text-muted-foreground leading-tight">在系统弹出的 Google 窗口选择账号并同意</p>
-                      </div>
-
-                      <div className="p-2.5 rounded-xl bg-surface-100 border border-border space-y-1">
-                        <div className="font-bold text-purple-700 dark:text-purple-400 flex items-center space-x-1">
-                          <span className="w-4 h-4 rounded-full bg-purple-500/20 text-purple-700 dark:text-purple-300 flex items-center justify-center text-[10px]">3</span>
-                          <span>复制授权码</span>
-                        </div>
-                        <p className="text-muted-foreground leading-tight">复制页面上以 4/0A... 开头的代码</p>
-                      </div>
-
-                      <div className="p-2.5 rounded-xl bg-surface-100 border border-border space-y-1">
-                        <div className="font-bold text-emerald-700 dark:text-emerald-400 flex items-center space-x-1">
-                          <span className="w-4 h-4 rounded-full bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 flex items-center justify-center text-[10px]">4</span>
-                          <span>提交秒入池</span>
-                        </div>
-                        <p className="text-muted-foreground leading-tight">粘贴代码至下方输入框提交，自动完成</p>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* 发起表单 */}
-                  <form onSubmit={handleAddCliAccount} className="space-y-4">
-                    <div className="grid grid-cols-2 gap-4">
-                      <div>
-                        <label className="block text-xs font-medium text-foreground/90 mb-1.5">
-                          第 1 步：账号别名 (用于调度区分)
-                        </label>
-                        <input
-                          type="text"
-                          required
-                          placeholder="例如：my-account 或 work-gmail"
-                          value={newAlias}
-                          onChange={(e) => setNewAlias(e.target.value)}
-                          disabled={addingCli}
-                          className="w-full px-3.5 py-2.5 rounded-xl bg-surface-100 border border-border text-foreground placeholder:text-muted-foreground text-xs focus:outline-none focus:border-emerald-500 disabled:opacity-50"
-                        />
-                      </div>
-
-                      <div>
-                        <label className="block text-xs font-medium text-foreground/90 mb-1.5">
-                          调度优先级 (数值越小越优先)
-                        </label>
-                        <input
-                          type="number"
-                          min={1}
-                          max={100}
-                          value={newPriority}
-                          onChange={(e) => setNewPriority(Number(e.target.value))}
-                          disabled={addingCli}
-                          className="w-full px-3.5 py-2.5 rounded-xl bg-surface-100 border border-border text-foreground text-xs focus:outline-none focus:border-emerald-500 disabled:opacity-50"
-                        />
-                      </div>
-                    </div>
-
-                    <button
-                      type="submit"
-                      disabled={addingCli}
-                      className="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-emerald-600 to-indigo-600 hover:from-emerald-500 hover:to-indigo-500 text-white font-medium text-xs transition-all shadow-lg shadow-emerald-500/20 flex items-center justify-center space-x-2 disabled:opacity-50"
-                    >
-                      {addingCli ? (
-                        <>
-                          <RefreshCw className="w-4 h-4 animate-spin" />
-                          <span>正在拉起官方授权进程...</span>
-                        </>
-                      ) : (
-                        <>
-                          <Terminal className="w-4 h-4" />
-                          <span>👉 点击拉起 Google 官方客户端授权 (打开系统浏览器)</span>
-                        </>
-                      )}
-                    </button>
-                  </form>
-
-                  {/* 步骤 2 补充按钮：手动点击打开链接 */}
-                  {authUrl && (
-                    <div className="p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/30 space-y-2.5 animate-fadeIn">
-                      <div className="text-xs font-semibold text-foreground flex items-center space-x-2">
-                        <Sparkles className="w-4 h-4 text-amber-500 dark:text-amber-300" />
-                        <span>浏览器未自动打开？请点击下方直达链接</span>
-                      </div>
-                      <a
-                        href={authUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex items-center space-x-2 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium transition-colors"
-                      >
-                        <span>👉 手动在新窗口中打开 Google 授权登录</span>
-                        <ExternalLink className="w-3.5 h-3.5" />
-                      </a>
-                    </div>
-                  )}
-
-                  {/* 步骤 3 & 4：核心提交授权码输入区 */}
-                  {(authUrl || addingCli || pollingAlias) && (
-                    <div className="p-4 rounded-xl bg-purple-500/10 border border-purple-500/30 space-y-3 animate-fadeIn">
-                      <div className="flex items-center space-x-2 text-xs font-bold text-purple-700 dark:text-purple-300">
-                        <Key className="w-4 h-4 text-purple-600 dark:text-purple-400" />
-                        <span>第 4 步：提交 Google 授权码（形如 4/0A... 开头）</span>
-                      </div>
-                      <p className="text-[11px] text-foreground/90 leading-relaxed">
-                        在刚才弹出的 Google Antigravity 网页中，点击【复制到剪贴板】，将该授权代码完整粘贴到下方并点击提交：
-                      </p>
-                      <div className="flex space-x-2">
-                        <input
-                          type="text"
-                          placeholder="在此粘贴形如 4/0AUn6Hd9o1Zix4jBGT3... 的授权代码"
-                          value={cliAuthCode}
-                          onChange={(e) => setCliAuthCode(e.target.value)}
-                          disabled={submittingCliCode}
-                          className="flex-1 px-3.5 py-2.5 rounded-lg bg-surface-100 border border-border text-foreground placeholder:text-muted-foreground font-mono text-xs focus:outline-none focus:border-purple-500"
-                        />
-                        <button
-                          type="button"
-                          onClick={handleSubmitCliCode}
-                          disabled={submittingCliCode || !cliAuthCode.trim()}
-                          className="px-5 py-2.5 rounded-lg bg-purple-600 hover:bg-purple-500 disabled:opacity-50 text-white font-semibold text-xs transition-colors shrink-0 flex items-center space-x-1.5 shadow-md shadow-purple-600/30"
-                        >
-                          {submittingCliCode ? (
-                            <>
-                              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                              <span>验证中...</span>
-                            </>
-                          ) : (
-                            <>
-                              <Check className="w-3.5 h-3.5" />
-                              <span>确认提交授权码</span>
-                            </>
-                          )}
-                        </button>
-                      </div>
-
-                      {/* 呼出终端备用入口 */}
-                      <div className="pt-2.5 border-t border-purple-500/30 flex items-center justify-between text-[11px]">
-                        <span className="text-foreground/90">💡 若网页提交后长时间等待无响应：</span>
-                        <button
-                          type="button"
-                          onClick={handleOpenTerminal}
-                          disabled={openingTerminal}
-                          className="px-3 py-1.5 rounded-lg border border-purple-500/40 bg-purple-500/15 text-purple-700 dark:text-purple-300 hover:bg-purple-500/25 transition-all flex items-center space-x-1"
-                        >
-                          <Terminal className="w-3.5 h-3.5 text-purple-600 dark:text-purple-300" />
-                          <span>{openingTerminal ? '正在呼出...' : '💻 一键呼出系统终端窗口按回车完成'}</span>
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  {/* 状态轮询指示 */}
-                  {pollingAlias && (
-                    <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 flex items-center space-x-3 text-xs text-emerald-700 dark:text-emerald-400">
-                      <RefreshCw className="w-4 h-4 animate-spin text-emerald-600 dark:text-emerald-400 shrink-0" />
-                      <span>正在实时监听认证状态... 提交授权码后将自动完成绑定入池。</span>
-                    </div>
-                  )}
                 </div>
               )}
 
@@ -2583,114 +2140,6 @@ export function AccountModal({ isOpen, onClose, onRefresh }: AccountModalProps) 
                       <span>确认添加此 API Key 入池</span>
                     </button>
                   </form>
-                </div>
-              )}
-
-              {/* ──────────────────── 模式 3: 自建 Google Cloud OAuth ──────────────────── */}
-              {addMode === 'standard_oauth' && (
-                <div className="space-y-5">
-                  <div className="p-4 rounded-2xl bg-surface-200 border border-border space-y-2">
-                    <div className="flex items-center space-x-2 text-sm font-semibold text-foreground">
-                      <Globe className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-                      <span>自建 Google Cloud OAuth 2.0 通道</span>
-                    </div>
-                    <p className="text-xs text-muted-foreground leading-relaxed">
-                      适合拥有 Google Cloud 开发者账号的用户。通过在您的 GCP 控制台创建专属 Web 客户端，实现多用户一键网页弹窗单点登录与自动续期。
-                    </p>
-                  </div>
-
-                  {oauthConfig?.is_configured ? (
-                    <div className="space-y-4 text-center py-4">
-                      <button
-                        type="button"
-                        onClick={handleLaunchGoogleOAuth}
-                        disabled={oauthLoading}
-                        className="w-full py-3.5 px-6 rounded-xl bg-gradient-to-r from-emerald-600 to-indigo-600 hover:from-emerald-500 hover:to-indigo-500 text-white font-medium text-sm transition-all shadow-lg shadow-emerald-500/20 flex items-center justify-center space-x-2 disabled:opacity-50"
-                      >
-                        {oauthLoading ? (
-                          <RefreshCw className="w-4 h-4 animate-spin" />
-                        ) : (
-                          <ExternalLink className="w-4 h-4" />
-                        )}
-                        <span>👉 一键拉起 Google 官方授权窗口</span>
-                      </button>
-                      <p className="text-[11px] text-muted-foreground">
-                        将在新弹窗中打开 accounts.google.com，授权完成后本窗口将自动捕获并加入账号池
-                      </p>
-
-                      <div className="pt-4 border-t border-border text-left">
-                        <button
-                          type="button"
-                          onClick={() => setShowConfigForm(!showConfigForm)}
-                          className="text-xs text-muted-foreground hover:text-foreground flex items-center space-x-1"
-                        >
-                          <Settings className="w-3.5 h-3.5" />
-                          <span>{showConfigForm ? '收起客户端设置' : '修改自建 Google Cloud OAuth 凭据'}</span>
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="p-4 rounded-xl bg-amber-500/15 border border-amber-500/30 space-y-3">
-                      <div className="flex items-center space-x-2 text-xs font-semibold text-amber-700 dark:text-amber-300">
-                        <AlertTriangle className="w-4 h-4" />
-                        <span>尚未配置 Google Cloud OAuth 客户端</span>
-                      </div>
-                      <p className="text-xs text-foreground/90 leading-relaxed">
-                        在 Google Cloud Console 中创建自己的 OAuth 客户端步骤：
-                      </p>
-                      <ol className="text-[11px] text-muted-foreground list-decimal list-inside space-y-1.5 pl-1">
-                        <li>打开 <a href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noreferrer" className="text-emerald-700 dark:text-emerald-400 underline">Google Cloud 控制台凭据页</a>，新建一个项目并启用 Generative Language API。</li>
-                        <li>点击「创建凭据」-&gt;「OAuth 客户端 ID」，应用类型选择「Web 应用」。</li>
-                        <li>在「已获授权的重定向 URI」中添加：<code className="text-emerald-700 dark:text-emerald-400 font-mono">http://localhost:8686/api/v1/accounts/oauth/callback</code></li>
-                        <li>将生成的客户端 ID 和密钥复制粘贴至下方并保存即可！</li>
-                      </ol>
-                    </div>
-                  )}
-
-                  {(showConfigForm || !oauthConfig?.is_configured) && (
-                    <form onSubmit={handleSaveOAuthConfig} className="p-4 rounded-xl bg-surface-200 border border-border space-y-3">
-                      <div className="text-xs font-semibold text-foreground flex items-center space-x-2">
-                        <Key className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                        <span>配置自建 Google Cloud OAuth 客户端</span>
-                      </div>
-                      <div>
-                        <label className="block text-xs font-medium text-muted-foreground mb-1">
-                          Client ID (客户端 ID)
-                        </label>
-                        <input
-                          type="text"
-                          required
-                          placeholder="例如: 123456789-xxx.apps.googleusercontent.com"
-                          value={clientIdInput}
-                          onChange={(e) => setClientIdInput(e.target.value)}
-                          className="w-full px-3 py-2 rounded-lg bg-surface-100 border border-border text-foreground placeholder:text-muted-foreground text-xs font-mono focus:outline-none focus:border-emerald-500"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs font-medium text-muted-foreground mb-1">
-                          Client Secret (客户端密钥)
-                        </label>
-                        <input
-                          type="password"
-                          required
-                          placeholder="例如: GOCSPX-xxxxxx"
-                          value={clientSecretInput}
-                          onChange={(e) => setClientSecretInput(e.target.value)}
-                          className="w-full px-3 py-2 rounded-lg bg-surface-100 border border-border text-foreground placeholder:text-muted-foreground text-xs font-mono focus:outline-none focus:border-emerald-500"
-                        />
-                      </div>
-                      <div className="pt-2">
-                        <button
-                          type="submit"
-                          disabled={oauthLoading}
-                          className="w-full py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-medium text-xs transition-colors flex items-center justify-center space-x-1.5"
-                        >
-                          {oauthLoading ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
-                          <span>保存并更新客户端凭据</span>
-                        </button>
-                      </div>
-                    </form>
-                  )}
                 </div>
               )}
             </div>

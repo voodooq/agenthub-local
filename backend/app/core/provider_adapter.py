@@ -111,6 +111,7 @@ class ProviderAdapter:
                 """
                 SELECT * FROM llm_providers
                 WHERE is_enabled = 1
+                  AND provider_type != 'google_oauth'
                   AND role_binding != 'embedding_only'
                   AND (role_binding = ? OR role_binding = 'both')
                   AND (cooldown_until IS NULL OR cooldown_until <= ?)
@@ -169,27 +170,26 @@ class ProviderAdapter:
                     provider_sql = """
                     SELECT COUNT(1) AS cnt FROM llm_providers
                     WHERE is_enabled = 1
-                      AND provider_type != 'google_pool'
+                      AND provider_type NOT IN ('google_pool', 'google_oauth')
                       AND (cooldown_until IS NULL OR cooldown_until <= ?)
                       AND (
                         provider_type IN ('ollama', 'llama_server')
                         OR base_url LIKE '%127.0.0.1%'
                         OR base_url LIKE '%localhost%'
                         OR COALESCE(api_key_encrypted, '') != ''
-                        OR COALESCE(refresh_token_encrypted, '') != ''
                       )
                     """
                 else:
                     provider_sql = """
                     SELECT COUNT(1) AS cnt FROM llm_providers
                     WHERE is_enabled = 1
+                      AND provider_type != 'google_oauth'
                       AND (cooldown_until IS NULL OR cooldown_until <= ?)
                       AND (
                         provider_type IN ('ollama', 'llama_server', 'google_pool')
                         OR base_url LIKE '%127.0.0.1%'
                         OR base_url LIKE '%localhost%'
                         OR COALESCE(api_key_encrypted, '') != ''
-                        OR COALESCE(refresh_token_encrypted, '') != ''
                       )
                     """
                 async with conn.execute(provider_sql, (now_utc_str,)) as cur:
@@ -198,18 +198,18 @@ class ProviderAdapter:
                         return True
 
                 if is_light:
-                    # 后台轻量任务绝不唤醒重型 CLI 子进程，仅认可真实具备 Google REST 凭据的活跃账号
+                    # 后台轻量任务绝不唤醒重型 CLI 子进程，仅认可真实具备官方 AI Studio API Key 的活跃账号
                     account_sql = """
                     SELECT COUNT(1) AS cnt FROM accounts
                     WHERE (status = 'active' OR (status = 'cooldown' AND cooldown_until <= ?))
-                      AND auth_type IN ('oauth_google_one', 'oauth_personal', 'api_key')
+                      AND auth_type = 'api_key'
                       AND COALESCE(credentials, '') != ''
                     """
                 else:
                     account_sql = """
                     SELECT COUNT(1) AS cnt FROM accounts
-                    WHERE status = 'active'
-                       OR (status = 'cooldown' AND cooldown_until <= ?)
+                    WHERE (status = 'active' OR (status = 'cooldown' AND cooldown_until <= ?))
+                      AND auth_type IN ('api_key', 'gemini_cli')
                     """
                 async with conn.execute(account_sql, (now_utc_str,)) as cur:
                     row2 = await cur.fetchone()
@@ -246,12 +246,15 @@ class ProviderAdapter:
         max_context_tokens: int = 0,
     ) -> dict[str, Any]:
         """新增或更新一个大模型供应商通道（支持 llama_server 与 max_context_tokens 上限配置）"""
+        if provider_type == "google_oauth":
+            from .oauth_google import GOOGLE_OAUTH_COMPLIANCE_BLOCK_MSG
+            raise ValueError(GOOGLE_OAUTH_COMPLIANCE_BLOCK_MSG)
+
         pid = provider_id or f"prov_{uuid.uuid4().hex[:8]}"
         valid_type = (
             provider_type
             if provider_type in (
                 "google_pool",
-                "google_oauth",
                 "gemini_api",
                 "openai_compat",
                 "anthropic",

@@ -171,7 +171,7 @@ OFFICIAL_API_MODELS: List[ModelMeta] = [
         badge="最新旗舰 · 4.0 Argon",
         has_thinking=True,
         is_default=True,
-        supported_auth_types=["api_key", "oauth_google_one", "oauth_personal"],
+        supported_auth_types=["api_key"],
     ),
     ModelMeta(
         id="gemini-4-hydrogen",
@@ -181,7 +181,7 @@ OFFICIAL_API_MODELS: List[ModelMeta] = [
         badge="最新旗舰 · 4.0 Hydrogen",
         has_thinking=True,
         is_default=False,
-        supported_auth_types=["api_key", "oauth_google_one", "oauth_personal"],
+        supported_auth_types=["api_key"],
     ),
     ModelMeta(
         id="gemini-pro-orchestrator-g1-pro",
@@ -191,7 +191,7 @@ OFFICIAL_API_MODELS: List[ModelMeta] = [
         badge="编排引擎 · Orchestrator",
         has_thinking=False,
         is_default=False,
-        supported_auth_types=["api_key", "oauth_google_one", "oauth_personal"],
+        supported_auth_types=["api_key"],
     ),
 ]
 
@@ -611,19 +611,23 @@ async def _probe_single_model(account, model_meta: ModelMeta) -> Dict[str, Any]:
     auth_type = getattr(account, "auth_type", "gemini_cli") or "gemini_cli"
     auth_type = auth_type.lower()
 
-    if auth_type in ("api_key", "oauth_google_one", "oauth_personal") and not getattr(account, "cli_home_dir", None):
-        try:
-            if auth_type.startswith("oauth"):
-                token = await oauth_service.ensure_valid_token(account)
-                effective_auth = "oauth_google_one"
-            else:
-                token = (getattr(account, "credentials", "") or "").strip()
-                effective_auth = "api_key"
+    if auth_type in ("oauth_google_one", "oauth_personal") and not getattr(account, "cli_home_dir", None):
+        from ...core.oauth_google import GOOGLE_OAUTH_COMPLIANCE_BLOCK_MSG
+        return {
+            "model_id": model_meta.id,
+            "available": False,
+            "latency_ms": 0.0,
+            "error": GOOGLE_OAUTH_COMPLIANCE_BLOCK_MSG,
+            "tested_at": now_str,
+        }
 
+    if auth_type == "api_key" and not getattr(account, "cli_home_dir", None):
+        try:
+            token = (getattr(account, "credentials", "") or "").strip()
             probe_res = await GeminiClient.test_key(
                 api_key=token,
                 model_name=model_meta.id,
-                auth_type=effective_auth,
+                auth_type="api_key",
                 strict_model=True,
             )
             return {
@@ -698,10 +702,29 @@ async def test_models_for_active_account(req: ModelTestRequest):
         f"{[m.id for m in models_to_test]}"
     )
 
-    # 并发探测所有目标模型，大幅缩短等待时间
-    probe_results = await asyncio.gather(
-        *(_probe_single_model(account, m) for m in models_to_test)
-    )
+    # 防风控安全约束：对于个人 CLI 账号批量探测多模型时，禁止并发拉起多次 `agy -p`，改为单次 `discover_cli_models` 核验
+    is_cli_account = getattr(account, "auth_type", "") == "gemini_cli" or bool(getattr(account, "cli_home_dir", None))
+    probe_results: list[dict[str, Any]]
+    if is_cli_account and len(models_to_test) > 1:
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        discovered = await discover_cli_models(getattr(account, "cli_home_dir", None), force_refresh=True)
+        discovered_ids = {str(d.get("id")) for d in discovered if d.get("id")}
+        probe_results = [
+            {
+                "model_id": m.id,
+                "available": (m.id in discovered_ids) if discovered_ids else True,
+                "latency_ms": 1.0,
+                "error": None if (not discovered_ids or m.id in discovered_ids) else "当前本地 CLI 未解锁该模型",
+                "tested_at": now_str,
+            }
+            for m in models_to_test
+        ]
+    else:
+        probe_results = list(
+            await asyncio.gather(
+                *(_probe_single_model(account, m) for m in models_to_test)
+            )
+        )
 
     store = _load_verified_store()
     accounts_dict = store.setdefault("accounts", {})
@@ -711,7 +734,7 @@ async def test_models_for_active_account(req: ModelTestRequest):
 
     test_results_map: Dict[str, Any] = acc_entry.setdefault("test_results", {})
     for r in probe_results:
-        test_results_map[r["model_id"]] = {
+        test_results_map[str(r["model_id"])] = {
             "available": r["available"],
             "latency_ms": r["latency_ms"],
             "error": r["error"],

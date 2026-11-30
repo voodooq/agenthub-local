@@ -11,6 +11,21 @@ from typing import AsyncGenerator, Any
 
 from ..core.config import settings
 from ..core.logging_config import logger
+from ..core.oauth_google import GOOGLE_OAUTH_COMPLIANCE_BLOCK_MSG
+
+AUTOMATED_NON_CLI_CHANNELS: frozenset[str] = frozenset({
+    "im_bot",
+    "wiki_im",
+    "scheduled_task",
+    "scheduled_runbook",
+    "external_gateway",
+})
+
+CLI_AUTOMATION_BLOCK_MSG = (
+    "【安全合规拦截】为保护您的 Google 个人订阅账号免触发自动化 Bot 风控封禁，"
+    "外部 IM 机器人、定时任务与开放网关已禁止调用本地个人 CLI 订阅通道。"
+    "请在「账号与算力池」中配置本地模型（如 llama-server / Ollama）或官方 API Key（Google AI Studio / DeepSeek 等）。"
+)
 from ..core.token_metrics import TokenMetricsCollector
 from ..agent.context_compressor import estimate_messages_tokens, estimate_tokens
 from ..agent.tool_protocol import ThinkStreamSplitter
@@ -154,6 +169,7 @@ class EnginePoolService:
         tail_injection: str = "",
         incognito: bool = False,
         cancel_event: asyncio.Event | None = None,
+        caller_channel: str = "local_agent",
     ) -> AsyncGenerator[dict[str, Any], None]:
         """
         带零感知热故障转移、三区尾注动态注入与全通道真实 Token/KV Cache 采集的流式生成执行器。
@@ -161,6 +177,7 @@ class EnginePoolService:
         total_retries = max_retries or max(4, getattr(settings, "auto_failover_retry", 3))
         retries_left = total_retries
         effective_agent_role = agent_role or ("scrubber" if task_role == "light" else "primary")
+        allow_cli_subscription = (task_role != "light") and (caller_channel not in AUTOMATED_NON_CLI_CHANNELS)
 
         if pre_built_history is not None:
             effective_history_dicts = [dict(item) for item in pre_built_history]
@@ -368,7 +385,8 @@ class EnginePoolService:
                 custom_providers.reverse()
 
             schedulable_custom = [
-                p for p in (custom_providers or []) if p.get("provider_type") != "google_pool"
+                p for p in (custom_providers or [])
+                if p.get("provider_type") not in ("google_pool", "google_oauth")
             ]
             exact_custom_match = bool(model_name) and any(
                 model_name in (p.get("models") or []) for p in schedulable_custom
@@ -760,6 +778,7 @@ class EnginePoolService:
         google_model_name = model_name or ("gemini-2.5-flash" if task_role == "light" else "gemini-2.5-pro")
         relayed_count = 0
         last_failed_account = None
+        attempted_cli_account: str | None = None
 
         while retries_left > 0:
             if cancel_event and cancel_event.is_set():
@@ -767,22 +786,67 @@ class EnginePoolService:
                 return
 
             account = await AccountRepository.get_active_candidate()
-            # NOTE: 后台轻量旁路 (light) 优先改用可用 Google REST 账号；若系统仅有 CLI 账号，降级保留当前可用 CLI 算力账号完成任务
-            if task_role == "light" and account is not None and cls._is_cli_account(account):
-                rest_fallback = None
+
+            # 安全合规拦截 1：禁止使用历史残留的非合规 OAuth 账号（优先回退寻找合规 api_key 或允许的 CLI 账号）
+            if account is not None and account.auth_type in ("oauth_google_one", "oauth_personal"):
+                compliant_fallback = None
                 try:
                     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
                     for cand in await AccountRepository.get_all():
-                        if cls._is_cli_account(cand):
+                        is_cand_ready = cand.status == "active" or (
+                            cand.status == "cooldown" and str(cand.cooldown_until or "") <= now_utc
+                        )
+                        if not is_cand_ready:
+                            continue
+                        if cand.auth_type == "api_key":
+                            compliant_fallback = cand
+                            break
+                        if allow_cli_subscription and cls._is_cli_account(cand):
+                            compliant_fallback = cand
+                            break
+                except Exception:
+                    compliant_fallback = None
+                if compliant_fallback is None:
+                    yield {"type": "error", "content": GOOGLE_OAUTH_COMPLIANCE_BLOCK_MSG}
+                    return
+                account = compliant_fallback
+
+            # 安全合规拦截 2：自动化渠道（IM 机器人/定时任务/开放网关）及后台轻量任务严禁调用个人订阅 CLI
+            if not allow_cli_subscription and account is not None and cls._is_cli_account(account):
+                api_key_fallback = None
+                try:
+                    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+                    for cand in await AccountRepository.get_all():
+                        if cand.auth_type != "api_key":
                             continue
                         if cand.status == "active" or (
                             cand.status == "cooldown" and str(cand.cooldown_until or "") <= now_utc
                         ):
-                            rest_fallback = cand
+                            api_key_fallback = cand
                             break
                 except Exception:
-                    rest_fallback = None
-                account = rest_fallback
+                    api_key_fallback = None
+                if api_key_fallback is None:
+                    if caller_channel in AUTOMATED_NON_CLI_CHANNELS and task_role != "light":
+                        logger.warning(
+                            f"[EnginePool] 安全合规拦截：渠道 [{caller_channel}] 禁止调用个人 CLI 订阅账号 [{account.name}]"
+                        )
+                        yield {"type": "error", "content": CLI_AUTOMATION_BLOCK_MSG}
+                        return
+                account = api_key_fallback
+
+            # 安全合规拦截 3：禁止 CLI 多账号池轮询接力
+            if account is not None and cls._is_cli_account(account):
+                if attempted_cli_account is not None and account.name != attempted_cli_account:
+                    logger.warning(
+                        f"[EnginePool] 安全合规拦截：已禁止从 CLI 账号 [{attempted_cli_account}] 自动切号至 [{account.name}]"
+                    )
+                    yield {
+                        "type": "error",
+                        "content": f"【安全合规保护】已禁止多 CLI 账号轮询切换（{attempted_cli_account} -> {account.name}），请配置 API Key 或本地模型。",
+                    }
+                    return
+                attempted_cli_account = account.name
 
             if not account:
                 if attempted_custom_errors:
@@ -1239,7 +1303,7 @@ class EnginePoolService:
                 retries_left -= 1
                 continue
 
-            # 处理限流/认证失效/地区网络受限：冷却当前账号，尝试切换到下一个
+            # 处理限流/认证失效/地区网络受限：冷却当前账号；若为个人 CLI 订阅账号则严禁切号轮询，立即终止
             if encountered_rate_limit or encountered_auth_error or encountered_location_error:
                 cooldown_secs = 300 if (encountered_auth_error or encountered_location_error) else settings.default_cooldown_seconds
                 cooldown_until = (
@@ -1254,6 +1318,15 @@ class EnginePoolService:
                     account_name=account.name,
                     approved=False
                 )
+                if cls._is_cli_account(account):
+                    yield {
+                        "type": "error",
+                        "content": (
+                            f"【安全合规保护】本地 CLI 账号 [{account.name}] 触发限流或认证异常 ({reason_str})，"
+                            f"已进入冷却且按防封号规范禁止自动切号轮询，请稍后重试或切换 API Key / 本地模型。"
+                        ),
+                    }
+                    return
                 last_failed_account = account.name
                 relayed_count += 1
                 retries_left -= 1

@@ -2699,6 +2699,7 @@ class AgentRuntime:
                     tail_injection=frozen_turn_tail_prompt or "",
                     incognito=active_incognito,
                     cancel_event=cancel_event,
+                    caller_channel=caller_channel,
                 ):
                     if await _check_cancelled():
                         was_cancelled = True

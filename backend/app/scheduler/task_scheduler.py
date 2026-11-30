@@ -335,6 +335,7 @@ class TaskScheduler:
             clarify_mode=False,
             allowed_tools=allowed_tools,
             allowed_write_dirs=allowed_write_dirs,
+            caller_channel="scheduled_task",
         ):
             etype = event.get("type")
             if etype == "conv_init":

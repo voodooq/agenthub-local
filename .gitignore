@@ -53,6 +53,8 @@ backend/data/
 **/.edge_keystore.bin
 .node_machine_id
 **/.node_machine_id
+.oauth_client.json
+**/.oauth_client.json
 app_override/
 
 # 5. 前端依赖与临时构建产物

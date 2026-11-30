@@ -929,16 +929,16 @@ async def list_llm_providers():
 
 @router.post("/providers/oauth/init")
 async def init_google_oauth_provider(req: GoogleOAuthInitRequest | None = None):
-    """
-    发起 Google 官方桌面端 PKCE OAuth 授权：
-    生成带 code_challenge 的授权链接，同时尝试在本地 1455 端口启动自动回环监听。
-    """
+    """已按安全合规策略阻断非官方 PKCE OAuth 授权。"""
     r = req or GoogleOAuthInitRequest()
-    return await google_oauth_manager.create_auth_session(
-        remark=r.remark,
-        role_binding=r.role_binding,
-        priority=r.priority,
-    )
+    try:
+        return await google_oauth_manager.create_auth_session(
+            remark=r.remark,
+            role_binding=r.role_binding,
+            priority=r.priority,
+        )
+    except PermissionError as pe:
+        raise HTTPException(status_code=403, detail=str(pe))
 
 
 @router.get("/providers/oauth/status/{state}")
@@ -949,10 +949,7 @@ async def get_google_oauth_session_status(state: str):
 
 @router.post("/providers/oauth/manual-callback")
 async def manual_callback_google_oauth_provider(req: GoogleOAuthManualCallbackRequest):
-    """
-    模式 B 手动粘贴完整回调 URL 兜底：
-    从 URL 中提取 code 与 state，完成 PKCE 令牌换取并加密写入 llm_providers 表。
-    """
+    """已按安全合规策略阻断手动回调 URL 换票。"""
     try:
         saved = await google_oauth_manager.complete_by_manual_url(
             callback_url=req.callback_url,
@@ -962,6 +959,8 @@ async def manual_callback_google_oauth_provider(req: GoogleOAuthManualCallbackRe
             priority=req.priority,
         )
         return {"status": "ok", "provider": saved}
+    except PermissionError as pe:
+        raise HTTPException(status_code=403, detail=str(pe))
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
     except Exception as e:
@@ -977,7 +976,7 @@ class GoogleOAuthTokenImportRequest(BaseModel):
 
 @router.post("/providers/oauth/import-token")
 async def import_google_oauth_token(req: GoogleOAuthTokenImportRequest):
-    """方式 C (Token/JSON 直填)：验证 Refresh Token 有效性并直接导入入库"""
+    """已按安全合规策略阻断 Refresh Token 导入。"""
     try:
         saved = await google_oauth_manager.complete_by_refresh_token(
             raw_token_or_json=req.token_or_json,
@@ -986,6 +985,8 @@ async def import_google_oauth_token(req: GoogleOAuthTokenImportRequest):
             priority=req.priority,
         )
         return {"status": "ok", "provider": saved}
+    except PermissionError as pe:
+        raise HTTPException(status_code=403, detail=str(pe))
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
     except Exception as e:
@@ -995,19 +996,22 @@ async def import_google_oauth_token(req: GoogleOAuthTokenImportRequest):
 @router.post("/providers")
 async def save_llm_provider(req: LLMProviderSaveRequest):
     """新增或更新一个大模型供应商配置"""
-    saved = await provider_adapter.save_provider(
-        name=req.name,
-        provider_type=req.provider_type,
-        base_url=req.base_url,
-        api_key=req.api_key,
-        models=req.models,
-        role_binding=req.role_binding,
-        tool_call_mode=req.tool_call_mode,
-        priority=req.priority,
-        is_enabled=req.is_enabled,
-        provider_id=req.id,
-        max_context_tokens=req.max_context_tokens,
-    )
+    try:
+        saved = await provider_adapter.save_provider(
+            name=req.name,
+            provider_type=req.provider_type,
+            base_url=req.base_url,
+            api_key=req.api_key,
+            models=req.models,
+            role_binding=req.role_binding,
+            tool_call_mode=req.tool_call_mode,
+            priority=req.priority,
+            is_enabled=req.is_enabled,
+            provider_id=req.id,
+            max_context_tokens=req.max_context_tokens,
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
     try:
         from ...providers.light_llm_router import light_llm_router
         from ...search.embedding_provider import embedding_router

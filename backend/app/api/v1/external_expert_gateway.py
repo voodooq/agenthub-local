@@ -296,6 +296,7 @@ async def chat_completions(
                     temperature=req.temperature,
                     pre_built_history=history_tuples,
                     task_role="primary",
+                    caller_channel="external_gateway",
                 ):
                     etype = evt.get("type")
                     if etype == "chunk":
@@ -344,6 +345,7 @@ async def chat_completions(
             temperature=req.temperature,
             pre_built_history=history_tuples,
             task_role="primary",
+            caller_channel="external_gateway",
         ):
             etype = evt.get("type")
             if etype == "chunk":

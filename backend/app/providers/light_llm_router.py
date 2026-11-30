@@ -42,6 +42,8 @@ class LightLLMRouter:
                             d["models"] = json.loads(d.get("models_json") or "[]")
                         except Exception:
                             d["models"] = []
+                        if d.get("provider_type") == "google_oauth":
+                            continue
                         if d.get("models") and not d.get("model_name"):
                             d["model_name"] = d["models"][0]
                         d["is_enabled"] = bool(d.get("is_enabled", 1))
@@ -49,18 +51,22 @@ class LightLLMRouter:
         except Exception as e:
             logger.debug(f"[LightLLMRouter] 读取 llm_providers 失败: {e}")
 
+        # 安全合规约束：后台轻量任务严禁将个人 gemini_cli 订阅账号加入候选池，仅认可官方 AI Studio API Key 账号
         try:
             from ..repository.account_repository import AccountRepository
             accs = await AccountRepository.get_all()
             for a in accs:
-                nodes.append({
-                    "id": a.id,
-                    "name": a.name,
-                    "provider_type": "gemini_cli",
-                    "role_binding": getattr(a, "role_binding", "primary"),
-                    "is_enabled": getattr(a, "is_active", True) and a.status == "active",
-                    "priority": 99,
-                })
+                cred = (getattr(a, "credentials", "") or "").strip()
+                if a.auth_type == "api_key" and cred.startswith("AIzaSy"):
+                    nodes.append({
+                        "id": a.id,
+                        "name": a.name,
+                        "provider_type": "gemini_api",
+                        "api_key": cred,
+                        "role_binding": getattr(a, "role_binding", "both"),
+                        "is_enabled": getattr(a, "is_active", True) and a.status == "active",
+                        "priority": 99,
+                    })
         except Exception as e:
             logger.debug(f"[LightLLMRouter] 读取 accounts 失败: {e}")
 
@@ -72,10 +78,11 @@ class LightLLMRouter:
         if self._cached_target and (now - self._cache_ts) < self._cache_ttl:
             return self._cached_target
 
-        # 过滤禁用、纯向量与主力专用节点
+        # 过滤禁用、纯向量、主力专用以及非合规/CLI 节点
         valid_accounts = [
             acc for acc in accounts
             if acc.get("is_enabled", True)
+            and acc.get("provider_type") not in ("gemini_cli", "google_oauth")
             and acc.get("role_binding") not in ("embedding_only", "primary")
             and not any(
                 k in (acc.get("model_name") or "").lower()
