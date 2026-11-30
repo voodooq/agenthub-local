@@ -295,12 +295,18 @@ def extract_followup_suggestions(raw_text: str) -> tuple[str, list[dict[str, Any
             if isinstance(item, str) and item.strip():
                 phrase = _to_imperative_followup(item)
                 if phrase:
-                    suggestions.append({"label": phrase[:80], "prompt": phrase, "force_live": False})
+                    spoken = phrase if phrase.startswith(("帮我", "请", "麻烦")) else f"帮我{phrase}"
+                    suggestions.append({"label": phrase[:80], "prompt": spoken[:400], "force_live": False})
             elif isinstance(item, dict):
                 raw_label = str(item.get("label") or item.get("prompt") or "").strip()
-                raw_prompt = str(item.get("prompt") or raw_label).strip()
+                raw_prompt = str(item.get("prompt") or "").strip()
                 label = _to_imperative_followup(raw_label)[:80]
-                prompt = _to_imperative_followup(raw_prompt) or label
+                if raw_prompt:
+                    prompt = raw_prompt[:400]
+                elif label:
+                    prompt = label if label.startswith(("帮我", "请", "麻烦")) else f"帮我{label}"
+                else:
+                    prompt = ""
                 if label:
                     suggestions.append(
                         {

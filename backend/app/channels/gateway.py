@@ -1050,6 +1050,9 @@ class ChannelGateway:
         """在网关前置拦截 L2 确认回复、高频零延迟快捷指令与纯转发收藏链接。"""
         import re as _re
         from ..agent.runtime import agent_runtime
+        from ..schema.access_control import apply_privilege_ceiling
+        from ..service.edge.policy_guard import edge_policy_guard
+        from ..service.edge.runbook_runner import runbook_runner
         from ..service.personal_assistant_service import personal_assistant_service
         from ..service.personal_workflow_service import personal_workflow_service
         from ..service.server_ops_service import server_ops_service
@@ -1058,20 +1061,64 @@ class ChannelGateway:
         if not raw:
             return None
 
+        # 强制受主控签名节点权限封顶约束，防止本地微信 owner_mode 越权绕过
+        effective_caller = caller
+        try:
+            gate = await edge_policy_guard.evaluate_edge_runtime_gate()
+            if gate.connected:
+                effective_caller = apply_privilege_ceiling(
+                    caller,
+                    node_role=gate.identity_role if gate.valid else "guest",
+                    node_scope=gate.identity_scope if gate.valid else {},
+                )
+        except Exception:
+            pass
+
         session_key = f"{inbound.channel_type}:{link['link_id']}:{inbound.chat_id}:{inbound.sender_id}"
         low = raw.lower()
         is_owner_mode = int(link.get("owner_mode") or 0) == 1 and (
-            inbound.channel_type == "weixin_clawbot" or caller.role == "hq_admin"
+            effective_caller.role in ("hq_admin", "ops_admin")
+            or (inbound.channel_type == "weixin_clawbot" and effective_caller.role != "guest")
         )
         reply_text: str | None = None
 
-        # 0. 优先拦截主人对 L2 高危操作的二次确认或取消回复
-        if is_owner_mode:
+        # 0. 优先拦截 60 秒二次确认回复（先匹配托管 Runbook，未命中再交给 server_ops_service）
+        rb_conf = await runbook_runner.resolve_ssh_confirmation_reply(
+            sender_id=inbound.sender_id,
+            link_id=link["link_id"],
+            text=raw,
+        )
+        if rb_conf.get("handled"):
+            reply_text = str(rb_conf.get("reply_text") or "已处理确认操作。")
+        elif is_owner_mode:
             apr_res = await server_ops_service.resolve_approval_reply(
                 sender_id=inbound.sender_id, link_id=link["link_id"], text=raw
             )
             if apr_res and apr_res.get("handled"):
                 reply_text = str(apr_res.get("reply_text") or "已处理确认操作。")
+
+        # 0.5 /runbook <cap_id> [k=v ...] 托管运维指令路由
+        if reply_text is None and low.startswith("/runbook "):
+            parts = raw.split()
+            cap_id = parts[1] if len(parts) >= 2 else ""
+            params: dict[str, str] = {}
+            for seg in parts[2:]:
+                if "=" in seg:
+                    pk, pv = seg.split("=", 1)
+                    params[pk.strip()] = pv.strip()
+            rb_res = await runbook_runner.execute_ssh_ops_runbook(
+                cap_id,
+                caller=effective_caller,
+                params=params,
+                link_id=str(link["link_id"]),
+                chat_id=inbound.chat_id,
+            )
+            if rb_res.get("status") == "PENDING_CONFIRMATION":
+                reply_text = str(rb_res.get("confirm_card_text") or "")
+            elif rb_res.get("success"):
+                reply_text = f"✅ 执行成功：\n{rb_res.get('stdout') or '(无输出)'}"
+            else:
+                reply_text = f"⛔ 运维执行被拦截或失败：{rb_res.get('reason') or rb_res.get('error') or '未知错误'}"
 
         # 1. /stop 或 停/取消任务/中止 -> 秒级中止当前运行并清理挂起防抖队列
         if reply_text is None and low in ("/stop", "停", "停止", "取消任务", "中止"):

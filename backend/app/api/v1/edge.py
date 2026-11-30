@@ -218,6 +218,62 @@ async def local_get_market_catalog() -> dict[str, Any]:
     return await _post_or_get_master(method="GET", path="/api/v1/master/edge/market/catalog")
 
 
+@router.get("/runbooks")
+async def list_local_managed_runbooks() -> dict[str, Any]:
+    """查看当前节点已授权挂载的托管对账/运维剧本列表（剥离全部 SSH 私钥明文）。"""
+    eval_res = await edge_policy_guard.evaluate_edge_runtime_gate()
+    if not eval_res.connected or not eval_res.valid:
+        return {"success": True, "data": []}
+    runbooks = [
+        {
+            "cap_id": e.get("cap_id"),
+            "name": e.get("name"),
+            "version": e.get("version"),
+            "domain": e.get("domain"),
+            "sanitized_meta": e.get("sanitized_meta") or {},
+        }
+        for e in (eval_res.entitlements or [])
+        if str(e.get("cap_type") or "") == "runbook"
+    ]
+    return {"success": True, "data": runbooks}
+
+
+@router.post("/runbooks/{cap_id}/execute")
+async def execute_local_managed_runbook(cap_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    """手动触发指定已授权 Runbook。"""
+    from ...schema.access_control import CallerIdentity
+    from ...service.edge.runbook_runner import runbook_runner
+
+    eval_res = await edge_policy_guard.evaluate_edge_runtime_gate()
+    if not eval_res.connected or not eval_res.valid:
+        raise HTTPException(status_code=403, detail=eval_res.lock_reason or "EDGE_GATE_LOCKED")
+
+    ent = next((e for e in (eval_res.entitlements or []) if str(e.get("cap_id") or "") == cap_id), None)
+    if not ent or str(ent.get("cap_type") or "") != "runbook":
+        raise HTTPException(status_code=404, detail="RUNBOOK_NOT_FOUND")
+
+    meta = ent.get("sanitized_meta") or {}
+    kind = str(meta.get("runbook_kind") or "")
+    if kind == "reconcile":
+        res = await runbook_runner.execute_reconcile_runbook(cap_id, trigger_type="manual")
+        return {"success": bool(res.get("success")), "data": res}
+
+    caller = CallerIdentity(
+        channel="web_ui",
+        role=eval_res.identity_role,
+        scope=eval_res.identity_scope or {},
+        caller_id="local_web",
+    )
+    res = await runbook_runner.execute_ssh_ops_runbook(
+        cap_id,
+        caller=caller,
+        params=(payload or {}).get("params") if isinstance(payload, dict) else {},
+        link_id="web_ui",
+        chat_id="web_ui",
+    )
+    return {"success": bool(res.get("success")), "data": res}
+
+
 @router.post("/market/apply")
 async def local_subscribe_capability(payload: LocalCapSubscribeRequest) -> dict[str, Any]:
     return await _post_or_get_master(

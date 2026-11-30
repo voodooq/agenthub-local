@@ -49,6 +49,11 @@ backend/data/
 *.pem
 *.key
 *.cert
+.edge_keystore.bin
+**/.edge_keystore.bin
+.node_machine_id
+**/.node_machine_id
+app_override/
 
 # 5. 前端依赖与临时构建产物
 node_modules/

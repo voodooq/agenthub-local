@@ -61,6 +61,37 @@ def _slugify_cap_id(raw: str) -> str:
     return cleaned or f"cap_{uuid.uuid4().hex[:8]}"
 
 
+def validate_ssh_ops_secret(secret: dict[str, Any]) -> None:
+    """强校验 ssh_ops 凭据保险箱内容：强制校验 host_public_key 格式并禁止明文密码录入。"""
+    import base64
+    import re
+
+    for bad_key in ("password", "passwd", "pwd", "root_password", "passphrase_plain"):
+        if str(secret.get(bad_key) or "").strip():
+            raise HTTPException(status_code=400, detail="SSH_OPS_PLAINTEXT_PASSWORD_FORBIDDEN")
+
+    host = str(secret.get("host") or "").strip()
+    username = str(secret.get("username") or "").strip()
+    priv_pem = str(secret.get("private_key_pem") or "").strip()
+    host_pub = str(secret.get("host_public_key") or "").strip()
+
+    if not host or not username:
+        raise HTTPException(status_code=400, detail="SSH_OPS_HOST_OR_USER_MISSING")
+    if "PRIVATE KEY" not in priv_pem:
+        raise HTTPException(status_code=400, detail="SSH_OPS_PRIVATE_KEY_INVALID")
+
+    pub_match = re.fullmatch(
+        r"(ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-nistp(?:256|384|521))\s+([A-Za-z0-9+/=]{16,})(?:\s+.*)?",
+        host_pub,
+    )
+    if not pub_match:
+        raise HTTPException(status_code=400, detail="SSH_OPS_HOST_PUBLIC_KEY_INVALID")
+    try:
+        base64.b64decode(pub_match.group(2).encode("ascii"), validate=True)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="SSH_OPS_HOST_PUBLIC_KEY_INVALID") from exc
+
+
 class MarketGateService:
     """主控端节点许可、能力市场双门禁与多版本发布服务。"""
 
@@ -312,6 +343,8 @@ class MarketGateService:
         cap_id = payload.cap_id.strip() if payload.cap_id else f"{payload.cap_type}_{_slugify_cap_id(payload.name)}"
         vault_id = ""
         if payload.readonly_conn_secret:
+            if payload.conn_type == "ssh_ops":
+                validate_ssh_ops_secret(payload.readonly_conn_secret)
             vault_id = f"vault_{cap_id}"
             enc_blob = crypto_issuer.encrypt_vault_secret(payload.readonly_conn_secret)
             await MasterRepository.upsert_readonly_vault(
@@ -388,6 +421,35 @@ class MarketGateService:
         elif cap_type == "expert":
             if not meta.get("system_prompt") and not meta.get("description"):
                 issues.append("expert 能力缺少人设 system_prompt 或说明")
+        elif cap_type == "runbook":
+            from ...scheduler.task_scheduler import CronExpression
+            from ...schema.master_edge_schema import RunbookSpec
+
+            try:
+                rb = RunbookSpec.model_validate(meta)
+                if rb.schedule.enabled:
+                    if rb.risk_level == "mutation":
+                        issues.append("变更类 (mutation) Runbook 严禁配置定时 Cron 自动执行")
+                    if not rb.schedule.cron.strip():
+                        issues.append("开启定时调度的 Runbook 必须填写 cron 表达式")
+                    else:
+                        try:
+                            CronExpression.parse(rb.schedule.cron.strip())
+                        except Exception as cron_err:
+                            issues.append(f"Cron 表达式不合法: {cron_err}")
+                if rb.runbook_kind == "reconcile":
+                    if not rb.reconcile_spec or not rb.reconcile_spec.target_profiles:
+                        issues.append("对账类 (reconcile) Runbook 缺少 target_profiles")
+                elif rb.runbook_kind == "ssh_ops":
+                    if not rb.ssh_ops_spec:
+                        issues.append("运维类 (ssh_ops) Runbook 缺少 ssh_ops_spec")
+                    elif rb.risk_level == "mutation":
+                        for p_name, p_spec in rb.ssh_ops_spec.params_schema.items():
+                            pat = p_spec.pattern.strip()
+                            if pat in (".*", ".+", "^.*$", "^.+$"):
+                                issues.append(f"变更类 SSH 参数 {p_name} 严禁使用宽泛通配正则 {pat}")
+            except Exception as rb_err:
+                issues.append(f"Runbook Schema 校验失败: {rb_err}")
 
         passed = len(issues) == 0
         report = {

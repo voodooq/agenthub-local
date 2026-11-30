@@ -347,6 +347,8 @@ def build_executable(mode: str, release_version: str) -> Path:
         "backend.app.service.edge.heartbeat_agent",
         "backend.app.service.edge.telemetry_flusher",
         "backend.app.service.edge.retro_distiller",
+        "backend.app.service.edge.runbook_runner",
+        "backend.app.service.edge.ssh_ops_executor",
         "backend.app.api.v1.master_edge",
         "backend.app.api.v1.master_admin",
         "backend.app.api.v1.edge",

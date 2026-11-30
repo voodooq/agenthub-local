@@ -81,14 +81,23 @@ class EdgeHeartbeatAgent:
 
         action = str(data.get("action") or "NOOP")
         if action in ("SUSPEND", "REVOKE"):
+            from .ssh_ops_executor import ssh_ops_executor
+
+            await ssh_ops_executor.kill_all_active_processes()
             edge_secret_vault.wipe_all()
             await EdgeRepository.set_lock_reason(f"NODE_{action}ED", wipe_secrets=True)
+            from .runbook_runner import runbook_runner
+
+            await runbook_runner.unload_all_managed_cron_tasks()
         elif action == "UPDATE_POLICY" and isinstance(data.get("policy_bundle"), dict):
-            await edge_policy_guard.verify_and_apply_bundle(
+            eval_res = await edge_policy_guard.verify_and_apply_bundle(
                 bundle=data["policy_bundle"],
                 master_base_url=master_url,
                 fingerprint_hash=fp,
             )
+            from .runbook_runner import runbook_runner
+
+            await runbook_runner.sync_managed_cron_tasks(eval_res.entitlements)
         return data
 
     async def force_sync_now(self, *, debounce_seconds: float = 30.0) -> bool:

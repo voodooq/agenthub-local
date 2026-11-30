@@ -451,6 +451,16 @@ class TaskScheduler:
                 should_push_im = should_push_im and bool(watch_res.get("has_alert"))
                 error_message = None
                 conversation_id = None
+            elif str(prompt or "").startswith("__SYS_RUNBOOK__:"):
+                cap_id = str(prompt).split(":", 1)[1].strip()
+                from ..service.edge.runbook_runner import runbook_runner
+
+                rb_res = await runbook_runner.execute_reconcile_runbook(cap_id, trigger_type=trigger_type)
+                final_status = "success" if rb_res.get("success") else "failed"
+                output_text = str(rb_res.get("alert_summary") or rb_res.get("reason") or "托管对账剧本执行完成")
+                should_push_im = False  # runbook_runner 内部已按 diff_threshold 与脱敏规则直推 IM
+                error_message = None if final_status == "success" else output_text
+                conversation_id = None
             else:
                 exec_result = await self._execute_headless_agent(workspace_id, prompt, agent_id=bound_agent_id)
                 final_status = "success" if exec_result.get("success") else "failed"

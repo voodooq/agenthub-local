@@ -14,8 +14,8 @@ class CreateNodeTokenRequest(BaseModel):
 
     node_name: str = Field(..., min_length=1, max_length=120, description="节点显示名称")
     org_name: str = Field(default="", max_length=120, description="所属单位或分支机构")
-    bound_role: Literal["hq_admin", "province_admin", "club_admin", "end_user", "guest"] = Field(
-        default="guest", description="预设数据查询权限角色"
+    bound_role: Literal["hq_admin", "ops_admin", "province_admin", "club_admin", "end_user", "guest"] = Field(
+        default="guest", description="预设数据/运维权限角色"
     )
     bound_scope: dict[str, str] | str = Field(
         default="", description="预设行级数据作用域（如 region_code=310000）"
@@ -134,4 +134,52 @@ class LocalCapSubscribeRequest(BaseModel):
 
     cap_id: str = Field(..., min_length=1, max_length=64)
     reason: str = Field(default="", max_length=500)
+
+
+class RunbookScheduleSpec(BaseModel):
+    """Runbook 定时调度配置。"""
+
+    enabled: bool = False
+    cron: str = Field(default="", max_length=64)
+    timezone: str = Field(default="Asia/Shanghai", max_length=64)
+
+
+class RunbookReconcileSpec(BaseModel):
+    """跨库定时对账剧本规格。"""
+
+    skill_name: str = Field(default="regulation-biz-reconciliation", min_length=1, max_length=120)
+    target_profiles: list[str] = Field(default_factory=list)
+    diff_threshold: int = Field(default=1, ge=1, le=10000)
+    notify_channels: list[str] = Field(default_factory=lambda: ["im_default"])
+
+
+class RunbookSshParamSpec(BaseModel):
+    """SSH 运维命令参数正则白名单定义。"""
+
+    type: Literal["string"] = "string"
+    pattern: str = Field(..., min_length=1, max_length=256)
+    description: str = Field(default="", max_length=300)
+
+
+class RunbookSshOpsSpec(BaseModel):
+    """远程 SSH 运维剧本规格。"""
+
+    vault_ref: str = Field(..., min_length=1, max_length=128)
+    command_template: str = Field(..., min_length=1, max_length=500)
+    timeout_seconds: int = Field(default=30, ge=3, le=300)
+    max_output_bytes: int = Field(default=8192, ge=256, le=65536)
+    params_schema: dict[str, RunbookSshParamSpec] = Field(default_factory=dict)
+
+
+class RunbookSpec(BaseModel):
+    """v1.8.1 统一签名 Runbook JSON Schema 契约。"""
+
+    runbook_id: str = Field(..., min_length=1, max_length=80)
+    runbook_kind: Literal["reconcile", "ssh_ops"]
+    risk_level: Literal["read_only", "mutation"] = "read_only"
+    trigger_modes: list[Literal["cron", "manual", "im"]] = Field(default_factory=lambda: ["manual"])
+    schedule: RunbookScheduleSpec = Field(default_factory=RunbookScheduleSpec)
+    reconcile_spec: RunbookReconcileSpec | None = None
+    ssh_ops_spec: RunbookSshOpsSpec | None = None
+
 

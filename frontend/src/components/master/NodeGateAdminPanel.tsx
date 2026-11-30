@@ -17,6 +17,7 @@ import {
 import { apiFetch } from '@/utils/apiClient';
 import { SecurityAuditDashboard } from './SecurityAuditDashboard';
 import { RetroInboxPanel } from './RetroInboxPanel';
+import { RunbookOpsPanel } from './RunbookOpsPanel';
 
 interface MasterNodeItem {
   node_id: string;
@@ -72,7 +73,7 @@ interface EntitlementItem {
   apply_reason: string;
 }
 
-type AdminSubTab = 'nodes' | 'gates' | 'capabilities' | 'audit' | 'retro';
+type AdminSubTab = 'nodes' | 'gates' | 'capabilities' | 'runbooks' | 'audit' | 'retro';
 
 /**
  * 主控端（Master Hub）管理控制台面板：节点激活与熔断 / 双门禁审批 / 多版本能力发布中心
@@ -245,6 +246,7 @@ export function NodeGateAdminPanel() {
             { id: 'nodes', label: '节点许可与熔断', icon: <Server className="w-3.5 h-3.5" /> },
             { id: 'gates', label: '市场准入与授权审批', icon: <ShieldCheck className="w-3.5 h-3.5" /> },
             { id: 'capabilities', label: '多版本能力发布中心', icon: <PackageCheck className="w-3.5 h-3.5" /> },
+            { id: 'runbooks', label: 'Runbook & SSH 运维', icon: <Play className="w-3.5 h-3.5" /> },
             { id: 'audit', label: '安全审计与风控', icon: <Ban className="w-3.5 h-3.5" /> },
             { id: 'retro', label: '复盘优化待办箱', icon: <Rocket className="w-3.5 h-3.5" /> },
           ].map((tab) => (
@@ -608,7 +610,10 @@ export function NodeGateAdminPanel() {
         </div>
       )}
 
-      {/* 4. 安全审计与风控熔断中心 */}
+      {/* 4. Runbook 定时对账与远程 SSH 运维编排台 */}
+      {subTab === 'runbooks' && <RunbookOpsPanel onUpdated={loadAll} />}
+
+      {/* 5. 安全审计与风控熔断中心 */}
       {subTab === 'audit' && <SecurityAuditDashboard masterToken="" />}
 
       {/* 5. 复盘聚类优化待办箱 */}

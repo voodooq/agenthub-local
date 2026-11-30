@@ -1612,8 +1612,10 @@ class AgentRuntime:
         if not is_planning_phase and not swarm_role and caller_identity.channel != "im_bot":
             followup_hint = (
                 "\n\n### 输出末尾引导约定\n"
-                "在完整回答正文结束后的最后一行，附带 2~3 个站在用户视角下达的下一步快捷指令，必须使用简短的肯定句/祈使句动作短语（如“导出赛事明细 Excel”、“核对专业赛事场次分布”、“查看报名资格限制”），**严禁使用“需要……吗？”、“要顺便……吗？”、“是否……？”等反问句**，严格采用如下单行 HTML 注释格式（禁止放在代码块中）：\n"
-                "<!-- FOLLOWUP_SUGGESTIONS: [\"下一步指令1\", \"下一步指令2\"] -->"
+                "在完整回答正文结束后的最后一行，附带 2~3 个下一步快捷引导，必须严格采用如下单行 HTML 注释格式（禁止放在代码块中），每个元素包含 `label` 与 `prompt` 两个字段：\n"
+                "- `label`：展示在卡片上的简短动作短语（6~18字，祈使句，如“测试 18082 端口模型速度”、“停止 18082 释放显存”），**严禁使用反问句**；\n"
+                "- `prompt`：用户点击卡片后实际发出的消息，需**稍微口语化、自然一些，并结合上文具体上下文（如模型名、端口、文件、表名、参数等）**补全细节（如“帮我测一下 18082 端口上 qwen3-4b-light 模型的推理响应速度和首字延迟怎么样”）。\n"
+                "<!-- FOLLOWUP_SUGGESTIONS: [{\"label\": \"快捷短语1\", \"prompt\": \"结合上下文的口语化指令1\"}, {\"label\": \"快捷短语2\", \"prompt\": \"结合上下文的口语化指令2\"}] -->"
             )
             system_override = f"{system_override}{followup_hint}" if system_override else followup_hint.strip()
 

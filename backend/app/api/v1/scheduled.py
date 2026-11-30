@@ -136,6 +136,8 @@ async def update_scheduled_task(task_id: str, req: ScheduledTaskUpdateRequest):
     """
     更新任务状态或参数，并在修改周期或恢复启用时同步刷新 next_run_at
     """
+    if task_id.startswith("managed_rb:"):
+        raise HTTPException(status_code=403, detail="MANAGED_ASSET_READONLY")
     TaskScheduler.get_instance().ensure_started()
 
     async with db_manager.get_connection() as conn:
@@ -234,6 +236,8 @@ async def delete_scheduled_task(task_id: str):
     """
     删除计划任务
     """
+    if task_id.startswith("managed_rb:"):
+        raise HTTPException(status_code=403, detail="MANAGED_ASSET_READONLY")
     async with db_manager.get_connection() as conn:
         await conn.execute("DELETE FROM scheduled_tasks WHERE id = ?;", (task_id,))
         await conn.commit()

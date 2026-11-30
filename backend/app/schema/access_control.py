@@ -13,10 +13,11 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-VALID_ROLES = ("hq_admin", "province_admin", "club_admin", "end_user", "guest")
+VALID_ROLES = ("hq_admin", "ops_admin", "province_admin", "club_admin", "end_user", "guest")
 
 ROLE_LABELS: dict[str, str] = {
     "hq_admin": "总部管理员（全量只读）",
+    "ops_admin": "运维管理员（受控巡检与运维剧本，禁查业务明细）",
     "province_admin": "省级协会管理员（按省隔离）",
     "club_admin": "俱乐部/团体管理员（按团体隔离）",
     "end_user": "个人/家长（仅本人记录）",
@@ -33,6 +34,17 @@ DEFAULT_ROLE_POLICIES: dict[str, dict[str, Any]] = {
         "denied_columns": ["password", "passwd", "pwd", "secret", "token", "private_key"],
         "mask_columns": [],
         "require_rls": False,
+        "rls_keys": [],
+    },
+    # 运维权限与业务数据权限严格隔离：ops_admin 仅可执行受控运维/巡检剧本，禁止查询业务明细
+    "ops_admin": {
+        "allow_biz_sql": False,
+        "allow_aggregation": False,
+        "allowed_tables": [],
+        "denied_tables": ["*"],
+        "denied_columns": ["*"],
+        "mask_columns": ["*"],
+        "require_rls": True,
         "rls_keys": [],
     },
     "province_admin": {
@@ -399,6 +411,7 @@ def is_snapshot_visible_to_caller(
 # 角色权限序（数值越大权限越低，用于边缘权限封顶取 min/最严格）
 ROLE_PRIORITY: dict[str, int] = {
     "hq_admin": 4,
+    "ops_admin": 3,
     "province_admin": 3,
     "club_admin": 2,
     "end_user": 1,

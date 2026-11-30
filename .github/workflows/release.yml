@@ -180,6 +180,39 @@ jobs:
             sleep 2
           fi
 
+      - name: Build Release Notes With SHA256
+        run: |
+          {
+            echo "## 🚀 AgentHub Local ${{ github.ref_name }} 核心更新"
+            echo ""
+            echo "- **统一签名 Runbook 内核（v1.8.1）**：正式启用 \`cap_type = \"runbook\"\`，支持主控签名下发跨库定时对账剧本（\`managed_rb:*\` 自动同步、权限封顶、脱敏告警直推 IM 与 L2 连续哈希审计）。"
+            echo "- **零依赖远程 SSH 运维中心与 IM 60s 二次确认（v1.8.1）**：新增 \`ops_admin\` 角色（与业务明细查数严格隔离）、\`ssh_ops\` 保险箱公钥强校验、基于系统原生 OpenSSH 的无第三方依赖安全执行器（参数正则白名单 + 元字符拦截 + 临时私钥全零覆写物理销毁）以及变更类指令 IM 60 秒一次性确认码状态机。"
+            echo "- **快捷追问引导体验升级（v1.8.1）**：升级为简短卡片短语（\`label\`）+ 结合上下文自然口语化完整指令（\`prompt\`）双字段模式。"
+            echo "- **主控-边缘零中转底座（v1.8.0）**：完整包含 Ed25519/X25519 密码学底座、双阶段零信任门禁、72h 防回拨离线租约、Schema 本地 Overlay 调优与复盘自进化待办箱。"
+            echo ""
+            echo "### 🔐 GitHub Release 云端构建产物 SHA256 校验值"
+            echo ""
+            echo "| 文件名 | SHA256 |"
+            echo "| :--- | :--- |"
+            for f in release_staging/AgentHub-Local-*; do
+              h="$(sha256sum "$f" | awk '{print toupper($1)}')"
+              b="$(basename "$f")"
+              echo "| \`$b\` | \`$h\` |"
+            done
+            echo ""
+            echo "<details><summary>本地发版验收基准包 SHA256 记录（Windows 本地构建对照）</summary>"
+            echo ""
+            echo "| 本地验收产物 | 大小 | SHA256 |"
+            echo "| :--- | :--- | :--- |"
+            echo "| \`AgentHub-Local-windows-x64.exe\` | 168.62 MB (176,814,393 bytes) | \`6889082066F9B2705DAD0F7F5B4456E868F0B0ACF2E76D6D31567BCC4350C29D\` |"
+            echo "| \`AgentHub-Local-v1.8.1-portable.zip\` | 4.08 MB (4,278,275 bytes) | \`59ACA51E224E6568A01687DD42C019F50C19A9E0A7D7BDF7C0365C641F12F1A3\` |"
+            echo "| \`AgentHub-Local-v1.8.1-portable.tar.gz\` | 3.85 MB (4,040,044 bytes) | \`C4FCE2B522825B9BA3902ACA94D86C42E826AEA89CD32F70C9C0B398D642AEA4\` |"
+            echo ""
+            echo "</details>"
+            echo ""
+          } > release_notes.md
+          cat release_notes.md
+
       - name: Create GitHub Release & Upload Assets
         uses: softprops/action-gh-release@v2
         with:
@@ -187,4 +220,5 @@ jobs:
           draft: false
           prerelease: false
           generate_release_notes: true
+          body_path: release_notes.md
           files: release_staging/AgentHub-Local-*
