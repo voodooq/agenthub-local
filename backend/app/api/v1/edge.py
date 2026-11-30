@@ -21,11 +21,31 @@ from ...schema.master_edge_schema import (
 )
 from ...service.edge.policy_guard import (
     KeystoreDriftError,
+    compose_master_url_with_auth,
     edge_policy_guard,
     get_stable_device_fingerprint,
+    parse_master_url_auth,
+    strip_url_credentials,
 )
 
 router = APIRouter(prefix="/edge", tags=["EdgeClient"])
+
+
+def _format_master_http_error(status_code: int, raw_text: str) -> str:
+    """将反代网关（如 Nginx 401 Basic Auth）或主控错误转为可读中文提示。"""
+    detail = raw_text
+    try:
+        parsed_json = json.loads(raw_text)
+        if isinstance(parsed_json, dict) and parsed_json.get("detail"):
+            detail = str(parsed_json["detail"])
+    except (ValueError, TypeError):
+        pass
+    if status_code == 401 and ("401 Authorization Required" in raw_text or "<html" in raw_text.lower() or "nginx" in raw_text.lower()):
+        return (
+            "主控端反向代理返回 401 未授权（检测到 Nginx 启用了网关访问密码）。"
+            "请展开下方「反代网关 Basic Auth 认证」填写网关用户名与密码（或直接在地址栏写为 https://用户名:密码@域名）。"
+        )
+    return detail
 
 
 async def _post_or_get_master(
@@ -38,7 +58,7 @@ async def _post_or_get_master(
     if not state or not state.get("master_base_url") or not state.get("node_id"):
         raise HTTPException(status_code=400, detail="当前客户端尚未激活连接主控端")
 
-    base_url = str(state["master_base_url"]).rstrip("/")
+    base_url, basic_auth = parse_master_url_auth(str(state["master_base_url"]))
     node_id = str(state["node_id"])
     body_bytes = (
         json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -59,7 +79,7 @@ async def _post_or_get_master(
         headers["Content-Type"] = "application/json"
 
     try:
-        async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
+        async with httpx.AsyncClient(timeout=15.0, trust_env=False, auth=basic_auth) as client:
             resp = await client.request(
                 method=method,
                 url=f"{base_url}{path}",
@@ -72,12 +92,7 @@ async def _post_or_get_master(
             detail=f"主控端不可达（{exc.__class__.__name__}: {base_url}），当前保持本地离线租约状态",
         ) from exc
     if resp.status_code >= 400:
-        detail = resp.text
-        try:
-            detail = str(resp.json().get("detail") or detail)
-        except ValueError:
-            pass
-        raise HTTPException(status_code=resp.status_code, detail=detail)
+        raise HTTPException(status_code=resp.status_code, detail=_format_master_http_error(resp.status_code, resp.text))
     return resp.json()
 
 
@@ -87,7 +102,7 @@ async def get_edge_status() -> dict[str, Any]:
     eval_res = await edge_policy_guard.evaluate_edge_runtime_gate()
     state = await EdgeRepository.get_edge_state()
     data = asdict(eval_res)
-    data["master_base_url"] = str(state.get("master_base_url") or "") if state else ""
+    data["master_base_url"] = strip_url_credentials(str(state.get("master_base_url") or "")) if state else ""
     data["agenthub_role"] = settings.agenthub_role
     return {"success": True, "data": data}
 
@@ -95,8 +110,13 @@ async def get_edge_status() -> dict[str, Any]:
 @router.post("/activate")
 async def connect_and_activate_master(payload: LocalConnectMasterRequest) -> dict[str, Any]:
     """在本地生成双密钥对并向主控端发起激活绑定。"""
-    base_url = payload.master_base_url.strip().rstrip("/")
-    parsed = urlparse(base_url)
+    stored_url = compose_master_url_with_auth(
+        payload.master_base_url,
+        gateway_username=payload.gateway_username,
+        gateway_password=payload.gateway_password,
+    )
+    clean_base_url, basic_auth = parse_master_url_auth(stored_url)
+    parsed = urlparse(clean_base_url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise HTTPException(status_code=400, detail="主控端地址格式不合法")
 
@@ -128,26 +148,21 @@ async def connect_and_activate_master(payload: LocalConnectMasterRequest) -> dic
     headers["Content-Type"] = "application/json"
 
     try:
-        async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
-            resp = await client.post(f"{base_url}{api_path}", content=body_bytes, headers=headers)
+        async with httpx.AsyncClient(timeout=15.0, trust_env=False, auth=basic_auth) as client:
+            resp = await client.post(f"{clean_base_url}{api_path}", content=body_bytes, headers=headers)
     except httpx.RequestError as exc:
         raise HTTPException(
             status_code=503,
-            detail=f"无法连接主控端 {base_url}（{exc.__class__.__name__}），请确认地址和端口可达",
+            detail=f"无法连接主控端 {clean_base_url}（{exc.__class__.__name__}），请确认地址和端口可达",
         ) from exc
 
     if resp.status_code >= 400:
-        detail = resp.text
-        try:
-            detail = str(resp.json().get("detail") or detail)
-        except ValueError:
-            pass
-        raise HTTPException(status_code=resp.status_code, detail=detail)
+        raise HTTPException(status_code=resp.status_code, detail=_format_master_http_error(resp.status_code, resp.text))
 
     bundle = resp.json()["data"]["policy_bundle"]
     eval_res = await edge_policy_guard.verify_and_apply_bundle(
         bundle=bundle,
-        master_base_url=base_url,
+        master_base_url=stored_url,
         fingerprint_hash=fp_hash,
     )
     return {"success": True, "data": asdict(eval_res)}

@@ -29,6 +29,23 @@ router = APIRouter(
 )
 
 
+@router.get("/auth/session")
+async def get_master_admin_session(
+    admin_actor: str = Depends(verify_master_admin_access),
+) -> dict[str, Any]:
+    """校验当前主控管理端访问凭证是否有效（供远程域名浏览器登录框验证使用）。"""
+    from ...core.config import settings
+
+    return {
+        "success": True,
+        "data": {
+            "actor": admin_actor,
+            "agenthub_role": settings.agenthub_role,
+            "remote_auth_enabled": bool((settings.master_admin_token or "").strip()),
+        },
+    }
+
+
 @router.get("/nodes")
 async def list_master_nodes() -> dict[str, Any]:
     """获取全部注册节点列表（剥离激活码哈希）。"""

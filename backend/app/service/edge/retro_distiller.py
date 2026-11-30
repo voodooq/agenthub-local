@@ -110,8 +110,11 @@ class EdgeRetroDistiller:
             fingerprint_hash=fp,
         )
         headers["Content-Type"] = "application/json"
-        url = f"{str(state['master_base_url']).rstrip('/')}{path}"
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        from .policy_guard import parse_master_url_auth
+
+        base_url, basic_auth = parse_master_url_auth(str(state["master_base_url"]))
+        url = f"{base_url}{path}"
+        async with httpx.AsyncClient(timeout=15.0, trust_env=False, auth=basic_auth) as client:
             resp = await client.post(url, headers=headers, content=body_bytes)
             return resp.status_code == 200
 

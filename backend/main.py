@@ -76,10 +76,9 @@ class LocalOnlyMiddleware(BaseHTTPMiddleware):
         if path.startswith("/api/v1/master/edge/"):
             return await call_next(request)
 
-        # v1.8.0 主控管理域：若配置了独立 MASTER_ADMIN_TOKEN 且携带 Bearer 头，放行交由路由层常量时间比对
+        # v1.8.0+ 主控管理域：携带 Bearer 头访问时交由路由层 verify_master_admin_access 做常量时间比对校验
         if (
             path.startswith("/api/v1/master/admin/")
-            and (settings.master_admin_token or "").strip()
             and (request.headers.get("authorization") or "").strip().lower().startswith("bearer ")
         ):
             return await call_next(request)

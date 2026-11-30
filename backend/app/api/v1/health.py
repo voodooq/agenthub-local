@@ -19,4 +19,6 @@ async def health_check():
         "app_name": settings.app_name,
         "version": current_ver,
         "edition": current_edition,
+        "agenthub_role": settings.agenthub_role,
+        "master_remote_auth_enabled": bool((settings.master_admin_token or "").strip()),
     }

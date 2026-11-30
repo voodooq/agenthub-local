@@ -18,7 +18,7 @@ import httpx
 from ...core.config import settings
 from ...core.logging_config import logger
 from ...repository.edge_repository import EdgeRepository
-from .policy_guard import edge_policy_guard, edge_secret_vault
+from .policy_guard import edge_policy_guard, edge_secret_vault, parse_master_url_auth
 
 
 class EdgeHeartbeatAgent:
@@ -49,7 +49,8 @@ class EdgeHeartbeatAgent:
             return {"action": "NOT_ACTIVATED"}
 
         node_id = str(state["node_id"])
-        master_url = str(state["master_base_url"]).rstrip("/")
+        raw_master_url = str(state["master_base_url"]).rstrip("/")
+        master_url, basic_auth = parse_master_url_auth(raw_master_url)
         policy_ver = int(state.get("policy_version") or 0)
         from .policy_guard import get_stable_device_fingerprint
 
@@ -74,7 +75,7 @@ class EdgeHeartbeatAgent:
         )
         headers["Content-Type"] = "application/json"
 
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        async with httpx.AsyncClient(timeout=15.0, trust_env=False, auth=basic_auth) as client:
             resp = await client.post(f"{master_url}{path}", headers=headers, content=body_bytes)
             resp.raise_for_status()
             data = (resp.json() or {}).get("data") or {}
@@ -92,7 +93,7 @@ class EdgeHeartbeatAgent:
         elif action == "UPDATE_POLICY" and isinstance(data.get("policy_bundle"), dict):
             eval_res = await edge_policy_guard.verify_and_apply_bundle(
                 bundle=data["policy_bundle"],
-                master_base_url=master_url,
+                master_base_url=raw_master_url,
                 fingerprint_hash=fp,
             )
             from .runbook_runner import runbook_runner

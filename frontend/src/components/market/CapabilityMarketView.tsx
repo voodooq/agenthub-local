@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect, useCallback } from 'react';
 import { ShieldCheck, Lock, Clock, RefreshCw, KeyRound, Send, CheckCircle2 } from 'lucide-react';
-import { apiFetch } from '@/utils/apiClient';
+import { apiFetch, isLoopbackHostname } from '@/utils/apiClient';
 import { EdgeActivationModal } from './EdgeActivationModal';
 import { NodeGateAdminPanel } from '../master/NodeGateAdminPanel';
 
@@ -33,7 +33,9 @@ interface CatalogItem {
  * 能力发布市场与零信任主控中枢视图（v1.8.0）
  */
 export function CapabilityMarketView() {
-  const [viewMode, setViewMode] = useState<'edge' | 'master'>('edge');
+  const [viewMode, setViewMode] = useState<'edge' | 'master'>(() =>
+    !isLoopbackHostname() ? 'master' : 'edge'
+  );
   const [edgeStatus, setEdgeStatus] = useState<EdgeStatusData | null>(null);
   const [catalog, setCatalog] = useState<CatalogItem[]>([]);
   const [applyReason, setApplyReason] = useState('');
@@ -44,6 +46,17 @@ export function CapabilityMarketView() {
   const loadEdgeStatusAndCatalog = useCallback(async () => {
     setBusy(true);
     try {
+      const hRes = await fetch('/api/v1/health').catch(() => null);
+      if (hRes && hRes.ok) {
+        const hJson = await hRes.json().catch(() => null);
+        const role = String(hJson?.agenthub_role || '');
+        if (role === 'master' || !isLoopbackHostname()) {
+          setViewMode('master');
+          if (!isLoopbackHostname()) {
+            return;
+          }
+        }
+      }
       const stRes = await apiFetch('/api/v1/edge/status');
       if (stRes.ok) {
         const stJson = await stRes.json();

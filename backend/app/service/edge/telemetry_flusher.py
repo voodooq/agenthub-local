@@ -177,8 +177,11 @@ class TelemetryFlusher:
         headers["Content-Type"] = "application/json"
         headers["Content-Encoding"] = "gzip"
 
-        url = f"{str(state['master_base_url']).rstrip('/')}{path}"
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        from .policy_guard import parse_master_url_auth
+
+        base_url, basic_auth = parse_master_url_auth(str(state["master_base_url"]))
+        url = f"{base_url}{path}"
+        async with httpx.AsyncClient(timeout=15.0, trust_env=False, auth=basic_auth) as client:
             resp = await client.post(url, headers=headers, content=body_gz)
             resp.raise_for_status()
 
@@ -204,9 +207,12 @@ class TelemetryFlusher:
             fingerprint_hash=fp,
         )
         headers["Content-Type"] = "application/json"
-        url = f"{str(state['master_base_url']).rstrip('/')}{path}"
+        from .policy_guard import parse_master_url_auth
+
+        base_url, basic_auth = parse_master_url_auth(str(state["master_base_url"]))
+        url = f"{base_url}{path}"
         try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
+            async with httpx.AsyncClient(timeout=8.0, trust_env=False, auth=basic_auth) as client:
                 resp = await client.post(url, headers=headers, content=body_bytes)
                 return resp.status_code == 200
         except Exception as exc:

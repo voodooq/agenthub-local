@@ -13,8 +13,17 @@ import {
   Play,
   Rocket,
   Ban,
+  KeyRound,
+  LogOut,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
-import { apiFetch } from '@/utils/apiClient';
+import {
+  apiFetch,
+  clearMasterAdminToken,
+  getMasterAdminToken,
+  setMasterAdminToken,
+} from '@/utils/apiClient';
 import { SecurityAuditDashboard } from './SecurityAuditDashboard';
 import { RetroInboxPanel } from './RetroInboxPanel';
 import { RunbookOpsPanel } from './RunbookOpsPanel';
@@ -86,6 +95,12 @@ export function NodeGateAdminPanel() {
   const [capabilities, setCapabilities] = useState<CapabilityItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [statusBanner, setStatusBanner] = useState('');
+  const [authRequired, setAuthRequired] = useState(false);
+  const [authChecking, setAuthChecking] = useState(true);
+  const [adminTokenInput, setAdminTokenInput] = useState('');
+  const [showAdminToken, setShowAdminToken] = useState(false);
+  const [authError, setAuthError] = useState('');
+  const [authActor, setAuthActor] = useState('');
 
   // 创建节点表单
   const [nodeName, setNodeName] = useState('');
@@ -102,21 +117,78 @@ export function NodeGateAdminPanel() {
 
   const loadAll = useCallback(async () => {
     setLoading(true);
+    setAuthChecking(true);
     try {
+      const sessRes = await apiFetch('/api/v1/master/admin/auth/session');
+      if (sessRes.status === 401 || sessRes.status === 403) {
+        setAuthRequired(true);
+        setAuthActor('');
+        return;
+      }
+      if (sessRes.ok) {
+        const sessJson = await sessRes.json().catch(() => ({}));
+        setAuthActor(String(sessJson?.data?.actor || ''));
+        setAuthRequired(false);
+      }
+
       const [nRes, rRes, eRes, cRes] = await Promise.all([
         apiFetch('/api/v1/master/admin/nodes'),
         apiFetch('/api/v1/master/admin/market/requests'),
         apiFetch('/api/v1/master/admin/entitlements'),
         apiFetch('/api/v1/master/admin/capabilities'),
       ]);
+      if (nRes.status === 401 || nRes.status === 403) {
+        setAuthRequired(true);
+        return;
+      }
       if (nRes.ok) setNodes((await nRes.json()).data || []);
       if (rRes.ok) setMarketReqs((await rRes.json()).data || []);
       if (eRes.ok) setEntitlements((await eRes.json()).data || []);
       if (cRes.ok) setCapabilities((await cRes.json()).data || []);
     } finally {
       setLoading(false);
+      setAuthChecking(false);
     }
   }, []);
+
+  const handleAdminLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const candidate = adminTokenInput.trim();
+    if (!candidate) {
+      setAuthError('请输入主控管理密钥 (MASTER_ADMIN_TOKEN)');
+      return;
+    }
+    setAuthError('');
+    setLoading(true);
+    try {
+      const res = await fetch('/api/v1/master/admin/auth/session', {
+        headers: { Authorization: `Bearer ${candidate}` },
+      });
+      if (!res.ok) {
+        clearMasterAdminToken();
+        setAuthError('管理密钥校验失败：请核对服务端的 MASTER_ADMIN_TOKEN 是否一致');
+        return;
+      }
+      setMasterAdminToken(candidate);
+      setAdminTokenInput('');
+      setAuthRequired(false);
+      await loadAll();
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : '网络请求异常');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleAdminLogout = () => {
+    clearMasterAdminToken();
+    setAuthActor('');
+    setAuthRequired(true);
+    setNodes([]);
+    setMarketReqs([]);
+    setEntitlements([]);
+    setCapabilities([]);
+  };
 
   useEffect(() => {
     loadAll();
@@ -237,6 +309,72 @@ export function NodeGateAdminPanel() {
     }
   };
 
+  if (authChecking && authRequired) {
+    return (
+      <div className="p-8 rounded-2xl border border-[var(--border-subtle)] bg-[var(--card-bg)] text-center text-xs text-[var(--fg-secondary)]">
+        正在校验主控管理权限...
+      </div>
+    );
+  }
+
+  if (authRequired) {
+    return (
+      <div className="max-w-md mx-auto my-8 p-6 rounded-2xl border border-[var(--border-subtle)] bg-[var(--card-bg)] space-y-4 shadow-xl">
+        <div className="flex items-center gap-2.5 border-b border-[var(--border-subtle)] pb-3">
+          <div className="w-8 h-8 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
+            <KeyRound className="w-4 h-4" />
+          </div>
+          <div>
+            <h3 className="text-sm font-semibold text-[var(--fg-primary)]">主控管理员密钥登录</h3>
+            <p className="text-[11px] text-[var(--fg-secondary)]">
+              输入 Linux 主控端配置的 MASTER_ADMIN_TOKEN 后即可管理节点、审批与发布能力
+            </p>
+          </div>
+        </div>
+
+        <form onSubmit={handleAdminLogin} className="space-y-3 text-xs">
+          <div className="space-y-1.5">
+            <label className="block font-medium text-[var(--fg-secondary)]">
+              主控管理密钥 (MASTER_ADMIN_TOKEN)
+            </label>
+            <div className="relative">
+              <input
+                type={showAdminToken ? 'text' : 'password'}
+                required
+                value={adminTokenInput}
+                onChange={(e) => setAdminTokenInput(e.target.value)}
+                placeholder="粘贴 MASTER_ADMIN_TOKEN..."
+                className="w-full px-3 py-2 pr-9 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] text-[var(--fg-primary)] font-mono"
+              />
+              <button
+                type="button"
+                onClick={() => setShowAdminToken((v) => !v)}
+                className="absolute right-2.5 top-2 text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+                title={showAdminToken ? '隐藏密钥' : '显示密钥'}
+              >
+                {showAdminToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
+          </div>
+
+          {authError && (
+            <div className="p-2.5 rounded-xl border border-rose-500/40 bg-rose-500/10 text-rose-400 text-[11px]">
+              {authError}
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={loading}
+            className="w-full py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold transition-colors"
+          >
+            {loading ? '正在校验密钥...' : '验证并进入主控审批台'}
+          </button>
+        </form>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-4">
       {/* 子页签切换栏 */}
@@ -266,14 +404,27 @@ export function NodeGateAdminPanel() {
           ))}
         </div>
 
-        <button
-          type="button"
-          onClick={loadAll}
-          className="px-2.5 py-1.5 rounded-xl border border-[var(--border-subtle)] text-xs flex items-center gap-1 hover:bg-[var(--surface-hover)]"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-          <span>刷新</span>
-        </button>
+        <div className="flex items-center gap-1.5">
+          {(authActor === 'remote_master_admin' || Boolean(getMasterAdminToken())) && (
+            <button
+              type="button"
+              onClick={handleAdminLogout}
+              className="px-2.5 py-1.5 rounded-xl border border-rose-500/30 text-rose-400 text-xs flex items-center gap-1 hover:bg-rose-500/10"
+              title="清除已保存的远程管理密钥"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>退出登录</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={loadAll}
+            className="px-2.5 py-1.5 rounded-xl border border-[var(--border-subtle)] text-xs flex items-center gap-1 hover:bg-[var(--surface-hover)]"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <span>刷新</span>
+          </button>
+        </div>
       </div>
 
       {statusBanner && (

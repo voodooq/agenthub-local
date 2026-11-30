@@ -25,7 +25,12 @@ export function EdgeActivationModal({
   const defaultOrigin = typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8686';
   const [masterBaseUrl, setMasterBaseUrl] = useState(initialMasterUrl || defaultOrigin);
   const [activationToken, setActivationToken] = useState('');
-  const [resetKeystore, setResetKeystore] = useState(lockReason === 'KEYSTORE_FINGERPRINT_DRIFT');
+  const [gatewayUsername, setGatewayUsername] = useState('');
+  const [gatewayPassword, setGatewayPassword] = useState('');
+  const [showGatewayAuth, setShowGatewayAuth] = useState(false);
+  const [resetKeystore, setResetKeystore] = useState(
+    lockReason === 'KEYSTORE_FINGERPRINT_DRIFT' || lockReason === 'CLOCK_ROLLBACK_DETECTED'
+  );
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
 
@@ -47,10 +52,15 @@ export function EdgeActivationModal({
           master_base_url: masterBaseUrl.trim(),
           activation_token: activationToken.trim(),
           reset_keystore: resetKeystore,
+          gateway_username: gatewayUsername.trim(),
+          gateway_password: gatewayPassword,
         }),
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok) {
+        if (res.status === 401) {
+          setShowGatewayAuth(true);
+        }
         setErrorMsg(String(json?.detail || '激活失败，请检查激活码或网络连通性'));
         return;
       }
@@ -133,6 +143,34 @@ export function EdgeActivationModal({
             />
             <span className="text-[var(--fg-secondary)]">重置本地 Ed25519 + X25519 安全密钥箱并重新绑定</span>
           </label>
+
+          <div className="pt-1">
+            <button
+              type="button"
+              onClick={() => setShowGatewayAuth((v) => !v)}
+              className="text-[11px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] underline"
+            >
+              {showGatewayAuth ? '收起反代网关认证' : '反代网关 Basic Auth 认证（可选 · 遇 Nginx 401 时填写）'}
+            </button>
+            {showGatewayAuth && (
+              <div className="mt-2 grid grid-cols-2 gap-2 p-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)]">
+                <input
+                  type="text"
+                  value={gatewayUsername}
+                  onChange={(e) => setGatewayUsername(e.target.value)}
+                  placeholder="网关用户名 (如 user)"
+                  className="px-2.5 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--card-bg)] text-[var(--fg-primary)] font-mono"
+                />
+                <input
+                  type="password"
+                  value={gatewayPassword}
+                  onChange={(e) => setGatewayPassword(e.target.value)}
+                  placeholder="网关密码"
+                  className="px-2.5 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--card-bg)] text-[var(--fg-primary)] font-mono"
+                />
+              </div>
+            )}
+          </div>
 
           {errorMsg && (
             <div className="p-2.5 rounded-xl border border-rose-500/40 bg-rose-500/10 text-rose-500">

@@ -5,14 +5,68 @@
 
 const TOKEN_STORAGE_KEY = 'agenthub_access_token';
 const LEGACY_TOKEN_STORAGE_KEY = 'geminihub_access_token';
+const MASTER_ADMIN_TOKEN_STORAGE_KEY = 'agenthub_master_admin_token';
 
 let cachedToken: string | null = null;
+let cachedMasterAdminToken: string | null = null;
+
+/**
+ * 判断当前浏览器是否通过本机回环地址访问
+ */
+export function isLoopbackHostname(): boolean {
+  if (typeof window === 'undefined') return true;
+  const host = (window.location.hostname || '').toLowerCase();
+  return host === 'localhost' || host === '127.0.0.1' || host === '::1';
+}
+
+/**
+ * 读取远程主控管理员密钥 (MASTER_ADMIN_TOKEN)
+ */
+export function getMasterAdminToken(): string {
+  if (typeof window === 'undefined') return '';
+  if (cachedMasterAdminToken) return cachedMasterAdminToken;
+  const stored = localStorage.getItem(MASTER_ADMIN_TOKEN_STORAGE_KEY) || '';
+  if (stored) {
+    cachedMasterAdminToken = stored;
+  }
+  return stored;
+}
+
+/**
+ * 保存远程主控管理员密钥
+ */
+export function setMasterAdminToken(token: string): void {
+  const clean = (token || '').trim();
+  cachedMasterAdminToken = clean;
+  if (typeof window !== 'undefined') {
+    if (clean) {
+      localStorage.setItem(MASTER_ADMIN_TOKEN_STORAGE_KEY, clean);
+    } else {
+      localStorage.removeItem(MASTER_ADMIN_TOKEN_STORAGE_KEY);
+    }
+  }
+}
+
+/**
+ * 清除远程主控管理员密钥（退出登录）
+ */
+export function clearMasterAdminToken(): void {
+  cachedMasterAdminToken = null;
+  if (typeof window !== 'undefined') {
+    localStorage.removeItem(MASTER_ADMIN_TOKEN_STORAGE_KEY);
+  }
+}
 
 /**
  * 获取当前的访问令牌
  */
 export async function getAccessToken(): Promise<string> {
   if (typeof window === 'undefined') {
+    return '';
+  }
+
+  // 非本机域名访问远程主控时，跳过本机回环令牌握手
+  if (!isLoopbackHostname()) {
     return '';
   }
 
@@ -57,12 +111,20 @@ export function setAccessToken(token: string): void {
 }
 
 /**
- * 封装带鉴权头的 fetch 请求
+ * 封装带鉴权头的 fetch 请求（支持本机 X-Access-Token 与远程主控 Bearer MASTER_ADMIN_TOKEN）
  */
 export async function apiFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
-  const token = await getAccessToken();
-
+  const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
   const headers = new Headers(init?.headers || {});
+
+  if (urlStr.includes('/api/v1/master/admin/')) {
+    const masterTok = getMasterAdminToken();
+    if (masterTok && !headers.has('Authorization')) {
+      headers.set('Authorization', `Bearer ${masterTok}`);
+    }
+  }
+
+  const token = await getAccessToken();
   if (token && !headers.has('X-Access-Token')) {
     headers.set('X-Access-Token', token);
   }

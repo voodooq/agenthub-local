@@ -121,6 +121,8 @@ class LocalConnectMasterRequest(BaseModel):
     master_base_url: str = Field(..., min_length=4, max_length=256)
     activation_token: str = Field(..., min_length=6, max_length=128)
     reset_keystore: bool = Field(default=False, description="硬件指纹漂移时允许重建本地密钥箱")
+    gateway_username: str = Field(default="", max_length=128, description="可选反代网关 Basic Auth 用户名")
+    gateway_password: str = Field(default="", max_length=256, description="可选反代网关 Basic Auth 密码")
 
 
 class LocalMarketApplyRequest(BaseModel):

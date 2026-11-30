@@ -127,7 +127,7 @@ import {
   SwarmMember,
   SwarmMessage,
 } from '@/types';
-import { apiFetch, downloadWorkspaceFile, getAccessToken } from '@/utils/apiClient';
+import { apiFetch, downloadWorkspaceFile, getAccessToken, isLoopbackHostname } from '@/utils/apiClient';
 import {
   cleanFilePathCandidate,
   extractGeneratedFilePaths,
@@ -1109,6 +1109,17 @@ function DesktopWorkbench() {
   };
 
   useEffect(() => {
+    fetch('/api/v1/health')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((h) => {
+        if (!h) return;
+        const role = String(h.agenthub_role || 'standalone');
+        if (role === 'master' || (!isLoopbackHostname() && role === 'hybrid')) {
+          setActiveNavHub('market');
+        }
+      })
+      .catch(() => {});
+
     fetchWorkspaces();
     fetchStatusPill();
     fetchActiveModels();

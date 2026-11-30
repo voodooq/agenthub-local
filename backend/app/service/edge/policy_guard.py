@@ -21,6 +21,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote, unquote, urlparse, urlunparse
 
 from cryptography.exceptions import InvalidSignature, InvalidTag
 from cryptography.hazmat.primitives import hashes, serialization
@@ -37,6 +38,61 @@ from ..master.crypto_issuer import canonical_json_bytes
 
 class KeystoreDriftError(RuntimeError):
     """本地密钥箱因设备底层指纹变化无法解密时抛出。"""
+
+
+def strip_url_credentials(raw_url: str) -> str:
+    """剥离 URL 中的 user:pass@ 凭据，仅用于前端回显与脱敏日志。"""
+    raw = (raw_url or "").strip().rstrip("/")
+    if not raw:
+        return ""
+    parsed = urlparse(raw)
+    if parsed.username is None and parsed.password is None:
+        return raw
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{parsed.port}" if parsed.port else host
+    return urlunparse((parsed.scheme, netloc, parsed.path, parsed.params, parsed.query, parsed.fragment)).rstrip("/")
+
+
+def compose_master_url_with_auth(
+    base_url: str,
+    gateway_username: str = "",
+    gateway_password: str = "",
+) -> str:
+    """将可选网关 Basic Auth 账号密码安全编码合并到持久化 URL 中。"""
+    clean_input = (base_url or "").strip().rstrip("/")
+    if not clean_input:
+        return ""
+    user = (gateway_username or "").strip()
+    pwd = gateway_password or ""
+    if not user and not pwd:
+        return clean_input
+    parsed = urlparse(clean_input)
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    host_port = f"{host}:{parsed.port}" if parsed.port else host
+    userinfo = f"{quote(user, safe='')}:{quote(pwd, safe='')}"
+    return urlunparse((parsed.scheme, f"{userinfo}@{host_port}", parsed.path, parsed.params, parsed.query, parsed.fragment)).rstrip("/")
+
+
+def parse_master_url_auth(
+    raw_url: str,
+    gateway_username: str = "",
+    gateway_password: str = "",
+) -> tuple[str, tuple[str, str] | None]:
+    """拆分主控端 URL 与可选 HTTP Basic Auth 凭据，返回 (clean_base_url, (username, password) | None)。"""
+    raw = (raw_url or "").strip().rstrip("/")
+    parsed = urlparse(raw)
+    url_user = unquote(parsed.username) if parsed.username is not None else ""
+    url_pass = unquote(parsed.password) if parsed.password is not None else ""
+    clean_url = strip_url_credentials(raw)
+    eff_user = (gateway_username or "").strip() or url_user
+    eff_pass = gateway_password if (gateway_password or (gateway_username or "").strip()) else url_pass
+    if eff_user or eff_pass:
+        return clean_url, (eff_user, eff_pass)
+    return clean_url, None
 
 
 @dataclass(slots=True)
