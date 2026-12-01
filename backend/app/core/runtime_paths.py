@@ -152,8 +152,13 @@ def get_writable_app_root(
         return override_path
 
     plat = platform or sys.platform
+    has_portable_backend_layout = (_SOURCE_REPO_ROOT / "backend" / "main.py").is_file()
     app_marker = docker_app_dir if docker_app_dir is not None else Path("/app")
-    if (docker_app_dir is not None or plat != "win32") and ((app_marker / "data").exists() or app_marker.exists()):
+    # 仅在官方 Docker 容器布局（无 backend/main.py，/app 为挂载根目录）或显式传入 docker_app_dir 时才切换至 /app
+    if (
+        (docker_app_dir is not None or (plat != "win32" and not has_portable_backend_layout))
+        and ((app_marker / "data").exists() or (app_marker / "main.py").is_file() or app_marker.exists())
+    ):
         return app_marker
 
     is_frozen = getattr(sys, "frozen", False) if frozen is None else frozen

@@ -186,6 +186,7 @@ jobs:
           {
             echo "## 🚀 AgentHub Local ${{ github.ref_name }} 核心更新"
             echo ""
+            echo "- **服务端网页在线升级与自动重启全面修复（v1.8.7）**：修复容器沙盒（如 Instabox）内手动运行便携包被误判为 \`docker\` PID 1 退出不重启的问题；修复 \`python -m uvicorn\`（\`uvicorn/__main__.py\`）与 \`--app-dir backend\` 参数规范化及重启自动加载 \`.env\` 与续写 \`master.log\`。"
             echo "- **主控台节点安全删除与按钮语义修复（v1.8.6）**：新增 \`DELETE /api/v1/master/admin/nodes/{node_id}\` 接口与前端行内二次确认删除交互，允许清理 \`PENDING_ACTIVATE\` / \`REVOKED\` 节点（活跃/暂停节点须先吊销熔断）；同时修复未激活节点误显示「恢复节点」导致误点后激活码作废的问题。"
             echo "- **Edge 重绑主控信任公钥与异常高水位重置（v1.8.6）**：勾选「重置本地安全密钥箱并重新绑定」切换/重装主控时同步重建主控公钥钉扎与时间高水位，并在未勾选重置时提前拦截返回 \`409\` 防止误耗一次性激活码，彻底消除 \`POLICY_SIGNATURE_INVALID\` 与残余 \`CLOCK_ROLLBACK_DETECTED\`。"
             echo "- **主控网页端与 Nginx Basic Auth 彻底兼容（v1.8.5）**：前端主控密钥改用独立自定义请求头 \`X-Master-Admin-Token\`（后端同时兼容 \`Authorization: Bearer\`），彻底解决 \`auth_basic\` 反代环境下登录密钥覆盖 \`Authorization: Basic\` 导致的循环弹出用户名密码框与登录失败问题。"

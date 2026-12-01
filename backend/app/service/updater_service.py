@@ -236,7 +236,12 @@ def detect_docker_update_capability(
     return True, ""
 
 
-def detect_install_mode() -> str:
+def detect_install_mode(
+    *,
+    app_root: Path | None = None,
+    pid: int | None = None,
+    in_docker: bool | None = None,
+) -> str:
     """识别当前客户端的部署/运行形态。
 
     Returns:
@@ -251,7 +256,14 @@ def detect_install_mode() -> str:
         return "windows_exe"
     if is_frozen and sys.platform == "darwin":
         return "macos_app"
-    if is_running_in_docker():
+
+    docker_env = is_running_in_docker() if in_docker is None else in_docker
+    if docker_env:
+        root = app_root or get_writable_app_root()
+        current_pid = os.getpid() if pid is None else pid
+        # 容器沙盒（如 Instabox）内以非 PID 1 手动运行便携目录时，走 portable 原地覆盖并自重启
+        if (root / "backend" / "main.py").is_file() and current_pid != 1:
+            return "portable"
         return "docker"
     return "portable"
 
@@ -889,6 +901,27 @@ def _is_posix_zombie(target_pid: int) -> bool:
         pass
     return False
 
+def _hydrate_dotenv(env_map: dict[str, str], env_path: str) -> None:
+    if not os.path.isfile(env_path):
+        return
+    try:
+        with open(env_path, 'r', encoding='utf-8', errors='ignore') as fp:
+            for raw_line in fp:
+                line = raw_line.strip()
+                if not line or line.startswith('#') or '=' not in line:
+                    continue
+                if line.startswith('export '):
+                    line = line[7:].strip()
+                key, val = line.split('=', 1)
+                key = key.strip()
+                val = val.strip()
+                if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
+                    val = val[1:-1]
+                if key:
+                    env_map.setdefault(key, val)
+    except OSError:
+        pass
+
 # 轮询等待旧进程完全退出并释放端口
 for _ in range(40):
     try:
@@ -907,61 +940,121 @@ for _ in range(40):
         break
     time.sleep(0.25)
 
-time.sleep(0.3)
+time.sleep(0.5)
 env = os.environ.copy()
+_hydrate_dotenv(env, os.path.join(cwd, '.env'))
 # 清除旧窗口的父进程心跳标识，防止新进程误触发 watch_parent_process 自毁
 env.pop('DESKTOP_PARENT_PID', None)
 env.pop('TAURI_PARENT_PID', None)
 
-kwargs = {{'cwd': cwd, 'env': env}}
-if sys.platform == 'win32':
-    kwargs['creationflags'] = (
-        getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0x00000200)
-        | getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
-    )
-    kwargs['close_fds'] = True
-else:
-    kwargs['start_new_session'] = True
-
-subprocess.Popen(cmd, **kwargs)
+kwargs = {{'cwd': cwd, 'env': env, 'stdin': subprocess.DEVNULL}}
+log_fp = None
 try:
-    os.remove(__file__)
-except OSError:
-    pass
+    if sys.platform == 'win32':
+        kwargs['creationflags'] = (
+            getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0x00000200)
+            | getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
+        )
+        kwargs['close_fds'] = True
+        kwargs['stdout'] = subprocess.DEVNULL
+        kwargs['stderr'] = subprocess.DEVNULL
+    else:
+        kwargs['start_new_session'] = True
+        try:
+            log_fp = open(os.path.join(cwd, 'master.log'), 'ab')
+            kwargs['stdout'] = log_fp
+            kwargs['stderr'] = subprocess.STDOUT
+        except OSError:
+            kwargs['stdout'] = subprocess.DEVNULL
+            kwargs['stderr'] = subprocess.DEVNULL
+
+    subprocess.Popen(cmd, **kwargs)
+finally:
+    if log_fp is not None:
+        try:
+            log_fp.close()
+        except OSError:
+            pass
+    try:
+        os.remove(__file__)
+    except OSError:
+        pass
 """
 
 
-def _resolve_portable_restart_args(app_root: Path) -> list[str]:
+def _normalize_uvicorn_portable_args(raw_args: list[str], *, has_backend_main: bool) -> list[str]:
+    """规范化 uvicorn 重启参数：保留 --app-dir backend，保持 main:app 并过滤 --reload。"""
+    cleaned: list[str] = []
+    has_app_dir = False
+    skip_next = False
+    for idx, arg in enumerate(raw_args):
+        if skip_next:
+            skip_next = False
+            continue
+        if arg == "--reload":
+            continue
+        if arg == "--app-dir":
+            has_app_dir = True
+            cleaned.append(arg)
+            if idx + 1 < len(raw_args):
+                cleaned.append(raw_args[idx + 1])
+                skip_next = True
+            continue
+        if arg.startswith("--app-dir="):
+            has_app_dir = True
+            cleaned.append(arg)
+            continue
+        if has_backend_main and arg == "backend.main:app":
+            cleaned.append("main:app")
+        else:
+            cleaned.append(arg)
+
+    if not cleaned:
+        cleaned = ["main:app", "--host", settings.host, "--port", str(settings.port)]
+    if has_backend_main and not has_app_dir:
+        cleaned.extend(["--app-dir", "backend"])
+    return cleaned
+
+
+def _resolve_portable_restart_args(
+    app_root: Path,
+    *,
+    main_file_override: str | None = None,
+    raw_argv: list[str] | None = None,
+) -> list[str]:
     """推断便携模式下重启应当使用的入口脚本及参数。"""
     main_mod = sys.modules.get("__main__")
-    main_file = getattr(main_mod, "__file__", "") or ""
-    if "desktop_app.py" in main_file or "DESKTOP_PARENT_PID" in os.environ:
+    main_file = (
+        main_file_override
+        if main_file_override is not None
+        else (getattr(main_mod, "__file__", "") or "")
+    )
+    argv_list = list(sys.argv[1:]) if raw_argv is None else list(raw_argv)
+    has_backend_main = (app_root / "backend" / "main.py").is_file()
+
+    if ("desktop_app.py" in main_file or "DESKTOP_PARENT_PID" in os.environ) and main_file_override is None:
         desktop_script = app_root / "desktop_app.py"
         if desktop_script.is_file():
             return [str(desktop_script)]
 
     if main_file and "pytest" not in main_file and "unittest" not in main_file:
         main_name = Path(main_file).name.lower()
+        main_file_lower = main_file.replace("\\", "/").lower()
         if main_name == "main.py":
-            return ["-m", "uvicorn", "backend.main:app", "--host", settings.host, "--port", str(settings.port)]
-        if "uvicorn" in main_name:
-            raw_args = list(sys.argv[1:])
-            has_backend_main = (app_root / "backend" / "main.py").is_file()
-            normalized_args = [
-                "backend.main:app" if (arg == "main:app" and has_backend_main) else arg
-                for arg in raw_args
-                if arg != "--reload"
+            return ["-m", "uvicorn", *_normalize_uvicorn_portable_args([], has_backend_main=has_backend_main)]
+        if "uvicorn" in main_name or "/uvicorn/" in main_file_lower or main_file_lower.endswith("uvicorn/__main__.py"):
+            return [
+                "-m",
+                "uvicorn",
+                *_normalize_uvicorn_portable_args(argv_list, has_backend_main=has_backend_main),
             ]
-            if not normalized_args:
-                normalized_args = ["backend.main:app", "--host", settings.host, "--port", str(settings.port)]
-            return ["-m", "uvicorn", *normalized_args]
         if Path(main_file).is_file():
-            return [str(Path(main_file).resolve()), *sys.argv[1:]]
+            return [str(Path(main_file).resolve()), *argv_list]
 
     desktop_script = app_root / "desktop_app.py"
     if desktop_script.is_file() and sys.platform == "win32":
         return [str(desktop_script)]
-    return ["-m", "uvicorn", "backend.main:app", "--host", settings.host, "--port", str(settings.port)]
+    return ["-m", "uvicorn", *_normalize_uvicorn_portable_args([], has_backend_main=has_backend_main)]
 
 
 class AutoUpdaterService:
