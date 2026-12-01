@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { X, Shield, KeyRound, AlertTriangle, Loader2 } from 'lucide-react';
 import { apiFetch } from '@/utils/apiClient';
 
@@ -11,6 +11,12 @@ interface EdgeActivationModalProps {
   onClose: () => void;
   onActivated: () => void;
 }
+
+const RESET_RECOMMENDED_LOCK_REASONS = new Set([
+  'KEYSTORE_FINGERPRINT_DRIFT',
+  'CLOCK_ROLLBACK_DETECTED',
+  'POLICY_SIGNATURE_INVALID',
+]);
 
 /**
  * 客户端连接主控端并提交一次性激活码弹窗（Strata 纯实底规范，无毛玻璃）
@@ -28,11 +34,19 @@ export function EdgeActivationModal({
   const [gatewayUsername, setGatewayUsername] = useState('');
   const [gatewayPassword, setGatewayPassword] = useState('');
   const [showGatewayAuth, setShowGatewayAuth] = useState(false);
-  const [resetKeystore, setResetKeystore] = useState(
-    lockReason === 'KEYSTORE_FINGERPRINT_DRIFT' || lockReason === 'CLOCK_ROLLBACK_DETECTED'
-  );
+  const [resetKeystore, setResetKeystore] = useState(RESET_RECOMMENDED_LOCK_REASONS.has(lockReason));
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+
+  // 弹窗复用同一挂载实例：每次打开时同步最新锁定原因，确保错误态自动默认勾选重置并清空旧报错
+  useEffect(() => {
+    if (!isOpen) return;
+    setErrorMsg('');
+    setResetKeystore(RESET_RECOMMENDED_LOCK_REASONS.has(lockReason));
+    if (initialMasterUrl) {
+      setMasterBaseUrl((prev) => prev || initialMasterUrl);
+    }
+  }, [isOpen, lockReason, initialMasterUrl]);
 
   if (!isOpen) return null;
 
@@ -94,13 +108,19 @@ export function EdgeActivationModal({
           </button>
         </div>
 
-        {lockReason === 'KEYSTORE_FINGERPRINT_DRIFT' && (
+        {RESET_RECOMMENDED_LOCK_REASONS.has(lockReason) && (
           <div className="p-3 rounded-xl border border-amber-500/40 bg-amber-500/10 text-xs flex items-start gap-2">
             <AlertTriangle className="w-4 h-4 shrink-0 text-amber-500 mt-0.5" />
             <div>
-              <div className="font-semibold text-amber-500">检测到设备指纹漂移</div>
+              <div className="font-semibold text-amber-500">
+                {lockReason === 'KEYSTORE_FINGERPRINT_DRIFT'
+                  ? '检测到设备指纹漂移'
+                  : lockReason === 'CLOCK_ROLLBACK_DETECTED'
+                    ? '检测到本地安全门禁时钟异常锁定'
+                    : '检测到主控公钥签名不匹配'}
+              </div>
               <div className="text-[var(--fg-secondary)] mt-0.5">
-                本地安全密钥箱无法解密，请向主控管理员申请新的激活码并勾选下方「重置本地安全密钥箱」。
+                已为您默认勾选下方「重置本地安全密钥箱并重新绑定」，请使用新的激活码完成重绑以重建主控信任。
               </div>
             </div>
           </div>

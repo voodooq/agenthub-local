@@ -109,6 +109,7 @@ class EdgeRepository:
         lease_ttl_seconds: int,
         max_observed_wall_ts: float,
         lock_reason: str = "",
+        reset_watermark: bool = False,
     ) -> None:
         now = time.time()
         async with db_manager.get_connection() as conn:
@@ -128,7 +129,10 @@ class EdgeRepository:
                     signed_bundle_json = excluded.signed_bundle_json,
                     verified_wall_ts = excluded.verified_wall_ts,
                     lease_ttl_seconds = excluded.lease_ttl_seconds,
-                    max_observed_wall_ts = MAX(edge_master_state.max_observed_wall_ts, excluded.max_observed_wall_ts),
+                    max_observed_wall_ts = CASE
+                        WHEN ? THEN excluded.max_observed_wall_ts
+                        ELSE MAX(edge_master_state.max_observed_wall_ts, excluded.max_observed_wall_ts)
+                    END,
                     lock_reason = excluded.lock_reason,
                     updated_at = excluded.updated_at
                 """,
@@ -143,6 +147,7 @@ class EdgeRepository:
                     max_observed_wall_ts,
                     lock_reason,
                     now,
+                    1 if reset_watermark else 0,
                 ),
             )
             await conn.commit()

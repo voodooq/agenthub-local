@@ -120,6 +120,21 @@ async def connect_and_activate_master(payload: LocalConnectMasterRequest) -> dic
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise HTTPException(status_code=400, detail="主控端地址格式不合法")
 
+    # NOTE: 若本地已绑定其他主控或处于门禁锁定态且未勾选重置重绑，在发起请求前拦下，避免浪费主控一次性激活码
+    existing_state = await EdgeRepository.get_edge_state()
+    if existing_state and existing_state.get("node_id") and not payload.reset_keystore:
+        prev_clean_url = strip_url_credentials(str(existing_state.get("master_base_url") or ""))
+        prev_lock = str(existing_state.get("lock_reason") or "")
+        if (prev_clean_url and prev_clean_url != clean_base_url) or prev_lock in (
+            "CLOCK_ROLLBACK_DETECTED",
+            "POLICY_SIGNATURE_INVALID",
+            "KEYSTORE_FINGERPRINT_DRIFT",
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="检测到主控切换或本地安全门禁锁定，请勾选「重置本地 Ed25519 + X25519 安全密钥箱并重新绑定」后再提交",
+            )
+
     fp_hash = get_stable_device_fingerprint()
     try:
         ks = edge_policy_guard.load_or_create_keystore(
@@ -160,11 +175,20 @@ async def connect_and_activate_master(payload: LocalConnectMasterRequest) -> dic
         raise HTTPException(status_code=resp.status_code, detail=_format_master_http_error(resp.status_code, resp.text))
 
     bundle = resp.json()["data"]["policy_bundle"]
-    eval_res = await edge_policy_guard.verify_and_apply_bundle(
-        bundle=bundle,
-        master_base_url=stored_url,
-        fingerprint_hash=fp_hash,
-    )
+    try:
+        eval_res = await edge_policy_guard.verify_and_apply_bundle(
+            bundle=bundle,
+            master_base_url=stored_url,
+            fingerprint_hash=fp_hash,
+            reset_trust=payload.reset_keystore,
+        )
+    except ValueError as exc:
+        detail_msg = (
+            "主控策略签名校验失败：当前本地已绑定其他主控公钥，请勾选「重置本地安全密钥箱并重新绑定」并使用新激活码重试"
+            if not payload.reset_keystore
+            else f"主控返回策略包签名校验失败 ({exc})"
+        )
+        raise HTTPException(status_code=409, detail=detail_msg) from exc
     return {"success": True, "data": asdict(eval_res)}
 
 

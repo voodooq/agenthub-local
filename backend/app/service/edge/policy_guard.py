@@ -401,11 +401,22 @@ class EdgePolicyGuard:
         master_base_url: str = "",
         fingerprint_hash: str | None = None,
         now_wall_override: float | None = None,
+        reset_trust: bool = False,
     ) -> EdgeGateEvaluation:
         """验签、解封只读凭据至内存并持久化最新策略包与时钟高水位线。"""
         existing = await EdgeRepository.get_edge_state()
-        pinned_pubkey = str(existing["master_pubkey"]) if existing and existing.get("master_pubkey") else ""
+        pinned_pubkey = (
+            ""
+            if reset_trust
+            else (str(existing["master_pubkey"]) if existing and existing.get("master_pubkey") else "")
+        )
+        # NOTE: 仅在用户显式勾选重置并重新绑定（reset_trust=True）时，才放弃旧主控钉扎并用新主控公钥重建信任
         payload = self.verify_bundle_signature(bundle, expected_master_pubkey_b64=pinned_pubkey)
+        effective_pubkey = (
+            str(bundle.get("master_pubkey") or "")
+            if reset_trust
+            else (pinned_pubkey or str(bundle.get("master_pubkey") or ""))
+        )
 
         node_id = str(payload["node_id"])
         status = str(payload.get("status") or "SUSPENDED")
@@ -416,7 +427,7 @@ class EdgePolicyGuard:
             lock_reason = f"NODE_{status}"
             await EdgeRepository.save_edge_state(
                 master_base_url=master_base_url,
-                master_pubkey=pinned_pubkey or str(bundle.get("master_pubkey") or ""),
+                master_pubkey=effective_pubkey,
                 node_id=node_id,
                 policy_version=int(payload.get("policy_version") or 0),
                 signed_bundle_json=json.dumps(bundle, ensure_ascii=False),
@@ -424,6 +435,7 @@ class EdgePolicyGuard:
                 lease_ttl_seconds=int(payload.get("lease_ttl_seconds") or settings.edge_lease_ttl_seconds),
                 max_observed_wall_ts=now_wall,
                 lock_reason=lock_reason,
+                reset_watermark=reset_trust,
             )
             await EdgeRepository.set_lock_reason(lock_reason, wipe_secrets=True)
             return EdgeGateEvaluation(connected=True, valid=False, lock_reason=lock_reason, node_id=node_id)
@@ -456,7 +468,7 @@ class EdgePolicyGuard:
         lease_ttl = int(payload.get("lease_ttl_seconds") or settings.edge_lease_ttl_seconds)
         await EdgeRepository.save_edge_state(
             master_base_url=master_base_url,
-            master_pubkey=pinned_pubkey or str(bundle.get("master_pubkey") or ""),
+            master_pubkey=effective_pubkey,
             node_id=node_id,
             policy_version=int(payload.get("policy_version") or 1),
             signed_bundle_json=json.dumps(bundle, ensure_ascii=False),
@@ -464,6 +476,7 @@ class EdgePolicyGuard:
             lease_ttl_seconds=lease_ttl,
             max_observed_wall_ts=now_wall,
             lock_reason="",
+            reset_watermark=reset_trust,
         )
         return await self.evaluate_edge_runtime_gate(
             now_wall_override=now_wall,

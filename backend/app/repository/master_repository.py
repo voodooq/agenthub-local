@@ -357,12 +357,30 @@ class MasterRepository:
             if bump_policy:
                 fields.append("policy_version = policy_version + 1")
             params.append(node_id)
-            await conn.execute(
-                f"UPDATE master_client_nodes SET {', '.join(fields)} WHERE node_id = ?",
-                tuple(params),
-            )
-            await conn.commit()
+            try:
+                await conn.execute(
+                    f"UPDATE master_client_nodes SET {', '.join(fields)} WHERE node_id = ?",
+                    tuple(params),
+                )
+                await conn.commit()
+            except sqlite3.IntegrityError as exc:
+                raise ValueError("该物理设备已绑定其他活跃节点，无法恢复此节点") from exc
         return await MasterRepository.get_node_by_id(node_id)
+
+    @staticmethod
+    async def delete_node_cascade(node_id: str) -> bool:
+        """删除节点记录及其附属准入申请、能力授权与专属凭据（保留审计与复盘历史）。"""
+        async with db_manager.get_connection() as conn:
+            await MasterRepository.ensure_tables(conn)
+            await conn.execute("DELETE FROM master_market_requests WHERE node_id = ?", (node_id,))
+            await conn.execute("DELETE FROM master_node_entitlements WHERE node_id = ?", (node_id,))
+            await conn.execute(
+                "DELETE FROM master_readonly_vault WHERE node_id = ? AND node_id != '*'",
+                (node_id,),
+            )
+            cur = await conn.execute("DELETE FROM master_client_nodes WHERE node_id = ?", (node_id,))
+            await conn.commit()
+        return cur.rowcount > 0
 
     @staticmethod
     async def bump_node_policy_version(node_id: str) -> None:

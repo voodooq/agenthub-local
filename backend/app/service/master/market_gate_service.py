@@ -189,13 +189,22 @@ class MarketGateService:
         if not node:
             raise HTTPException(status_code=404, detail="节点不存在")
 
+        current_status = str(node.get("status") or "")
         if req.action == "RESTORE":
-            updated = await MasterRepository.update_node_status(
-                node_id,
-                status="ACTIVE",
-                market_access_status="LOCKED",
-                bump_policy=True,
-            )
+            if current_status == "PENDING_ACTIVATE" or not node.get("node_sign_pubkey"):
+                raise HTTPException(
+                    status_code=400,
+                    detail="尚未激活绑定设备的节点无法执行恢复，请等待客户端激活或直接删除",
+                )
+            try:
+                updated = await MasterRepository.update_node_status(
+                    node_id,
+                    status="ACTIVE",
+                    market_access_status="LOCKED",
+                    bump_policy=True,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
         elif req.action == "SUSPEND":
             updated = await MasterRepository.update_node_status(
                 node_id,
@@ -219,6 +228,31 @@ class MarketGateService:
             summary={"reason": req.reason},
         )
         return updated or {}
+
+    async def delete_node(self, node_id: str) -> dict[str, Any]:
+        """安全删除未激活或已吊销节点（活跃或暂停节点须先吊销熔断后再删除）。"""
+        node = await MasterRepository.get_node_by_id(node_id)
+        if not node:
+            raise HTTPException(status_code=404, detail="节点不存在")
+
+        status = str(node.get("status") or "")
+        if status in ("ACTIVE", "SUSPENDED"):
+            raise HTTPException(
+                status_code=409,
+                detail="活跃或暂停中的节点不可直接删除，请先执行「吊销熔断」后再删除",
+            )
+
+        deleted = await MasterRepository.delete_node_cascade(node_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="节点不存在或已被删除")
+
+        await MasterRepository.record_security_audit_event(
+            node_id=node_id,
+            level="L2",
+            event_type="NODE_DELETED",
+            summary={"node_name": str(node.get("node_name") or ""), "prev_status": status},
+        )
+        return {"node_id": node_id, "deleted": True, "prev_status": status}
 
     # ────────────────────────── 第一道门：市场准入审计 ──────────────────────────
 

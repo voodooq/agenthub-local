@@ -71,6 +71,13 @@ async def kill_switch_node(node_id: str, payload: KillSwitchRequest) -> dict[str
     return {"success": True, "data": updated}
 
 
+@router.delete("/nodes/{node_id}")
+async def delete_master_node(node_id: str) -> dict[str, Any]:
+    """删除未激活或已吊销的边缘节点记录。"""
+    res = await market_gate_service.delete_node(node_id)
+    return {"success": True, "data": res}
+
+
 @router.get("/market/requests")
 async def list_market_access_requests(status: str | None = Query(default=None)) -> dict[str, Any]:
     """查询市场准入申请列表。"""

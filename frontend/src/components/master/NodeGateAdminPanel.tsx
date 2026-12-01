@@ -17,6 +17,7 @@ import {
   LogOut,
   Eye,
   EyeOff,
+  Trash2,
 } from 'lucide-react';
 import {
   apiFetch,
@@ -108,6 +109,7 @@ export function NodeGateAdminPanel() {
   const [boundRole, setBoundRole] = useState('province_admin');
   const [boundScope, setBoundScope] = useState('region_code=310000');
   const [issuedToken, setIssuedToken] = useState('');
+  const [confirmDeleteNodeId, setConfirmDeleteNodeId] = useState<string | null>(null);
 
   // 新建能力草稿表单
   const [capName, setCapName] = useState('');
@@ -223,9 +225,27 @@ export function NodeGateAdminPanel() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action, reason: `控制台手动触发 ${action}` }),
     });
+    const json = await res.json().catch(() => ({}));
     if (res.ok) {
+      setConfirmDeleteNodeId(null);
       setStatusBanner(`已对节点 ${nodeId} 执行 ${action}`);
       loadAll();
+    } else {
+      setStatusBanner(String(json?.detail || `操作节点 ${nodeId} 失败`));
+    }
+  };
+
+  const handleDeleteNode = async (nodeId: string) => {
+    const res = await apiFetch(`/api/v1/master/admin/nodes/${nodeId}`, {
+      method: 'DELETE',
+    });
+    const json = await res.json().catch(() => ({}));
+    if (res.ok) {
+      setConfirmDeleteNodeId(null);
+      setStatusBanner(`已永久删除节点 ${nodeId}`);
+      loadAll();
+    } else {
+      setStatusBanner(String(json?.detail || `删除节点 ${nodeId} 失败`));
     }
   };
 
@@ -519,7 +539,7 @@ export function NodeGateAdminPanel() {
                   </div>
                 </div>
                 <div className="flex items-center gap-1.5">
-                  {n.status === 'ACTIVE' ? (
+                  {n.status === 'ACTIVE' && (
                     <>
                       <button
                         type="button"
@@ -537,7 +557,29 @@ export function NodeGateAdminPanel() {
                         <span>吊销熔断</span>
                       </button>
                     </>
-                  ) : (
+                  )}
+
+                  {n.status === 'SUSPENDED' && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => handleKillSwitch(n.node_id, 'RESTORE')}
+                        className="px-2.5 py-1 rounded-lg border border-[var(--border-subtle)] hover:bg-[var(--surface-hover)]"
+                      >
+                        恢复节点
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleKillSwitch(n.node_id, 'REVOKE')}
+                        className="px-2.5 py-1 rounded-lg border border-rose-500/40 text-rose-500 hover:bg-rose-500/10 flex items-center gap-1"
+                      >
+                        <Ban className="w-3 h-3" />
+                        <span>吊销熔断</span>
+                      </button>
+                    </>
+                  )}
+
+                  {n.status === 'REVOKED' && (
                     <button
                       type="button"
                       onClick={() => handleKillSwitch(n.node_id, 'RESTORE')}
@@ -545,6 +587,36 @@ export function NodeGateAdminPanel() {
                     >
                       恢复节点
                     </button>
+                  )}
+
+                  {(n.status === 'PENDING_ACTIVATE' || n.status === 'REVOKED') && (
+                    confirmDeleteNodeId === n.node_id ? (
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteNode(n.node_id)}
+                          className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-medium"
+                        >
+                          确认删除
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteNodeId(null)}
+                          className="px-2 py-1 rounded-lg border border-[var(--border-subtle)] hover:bg-[var(--surface-hover)]"
+                        >
+                          取消
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteNodeId(n.node_id)}
+                        className="px-2.5 py-1 rounded-lg border border-rose-500/40 text-rose-500 hover:bg-rose-500/10 flex items-center gap-1"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        <span>删除</span>
+                      </button>
+                    )
                   )}
                 </div>
               </div>
