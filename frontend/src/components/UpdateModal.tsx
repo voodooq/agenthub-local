@@ -16,8 +16,30 @@ import {
   Package,
   Clock,
 } from 'lucide-react';
-import { apiFetch } from '@/utils/apiClient';
+import { apiFetch, isLoopbackHostname } from '@/utils/apiClient';
 import { UpdateStatusData } from '@/types';
+
+async function parseResponseSafely(res: Response): Promise<{ json: any; rawText: string }> {
+  const rawText = await res.text().catch(() => '');
+  if (!rawText) {
+    return { json: null, rawText: '' };
+  }
+  try {
+    return { json: JSON.parse(rawText), rawText };
+  } catch {
+    return { json: null, rawText };
+  }
+}
+
+function formatUpdateHttpError(res: Response, parsedJson: any, rawText: string, defaultMsg: string): string {
+  if (res.status === 401 || res.status === 403) {
+    if (!isLoopbackHostname()) {
+      return '远程域名下执行系统检测与更新，请先在「能力与主控 → 主控审批与发布台」输入 MASTER_ADMIN_TOKEN 登录后再操作（或请于本机 127.0.0.1 使用）。';
+    }
+    return String(parsedJson?.detail || rawText || '本机访问令牌校验未通过，请刷新页面重连');
+  }
+  return String(parsedJson?.detail || rawText || defaultMsg);
+}
 
 interface ExtendedUpdateStatusData extends UpdateStatusData {
   can_auto_update?: boolean;
@@ -80,6 +102,7 @@ export function UpdateModal({
   onUpdateStateChange,
 }: UpdateModalProps) {
   const [updateState, setUpdateState] = useState<ExtendedUpdateStatusData | null>(initialUpdateState);
+  const [fallbackVersion, setFallbackVersion] = useState<string>('');
   const [isChecking, setIsChecking] = useState(false);
   const [isRestarting, setIsRestarting] = useState(false);
   const [restartMessage, setRestartMessage] = useState<string>('');
@@ -128,11 +151,11 @@ export function UpdateModal({
         setIsChecking(true);
         setLocalError('');
         const res = await apiFetch(`/api/v1/system/update/check?force=${force ? 'true' : 'false'}`);
-        const data: UpdateStatusData = await res.json();
-        if (res.ok) {
-          syncState(data);
+        const { json, rawText } = await parseResponseSafely(res);
+        if (res.ok && json) {
+          syncState(json as UpdateStatusData);
         } else {
-          setLocalError((data as any)?.detail || '检查版本更新失败');
+          setLocalError(formatUpdateHttpError(res, json, rawText, '检查版本更新失败'));
         }
       } catch (err: any) {
         setLocalError(err?.message || '连接本地更新服务失败');
@@ -143,17 +166,30 @@ export function UpdateModal({
     [syncState]
   );
 
-  // 打开弹窗时若尚无检查结果或处于 idle，自动触发一次检查；否则同步一次最新状态
+  // 打开弹窗时读取真实版本号并触发或同步检查结果
   useEffect(() => {
     if (!isOpen) {
       stopDownloadPolling();
       return;
     }
+    fetch('/api/v1/health', { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((h) => {
+        if (h?.version) {
+          setFallbackVersion(String(h.version).replace(/^v/i, '').trim());
+        }
+      })
+      .catch(() => {});
+
     if (!updateState || updateState.status === 'idle') {
       void handleCheckUpdate(true);
     } else {
       void apiFetch('/api/v1/system/update/status')
-        .then((res) => (res.ok ? res.json() : null))
+        .then(async (res) => {
+          if (!res.ok) return null;
+          const { json } = await parseResponseSafely(res);
+          return json as UpdateStatusData | null;
+        })
         .then((data: UpdateStatusData | null) => {
           if (data && data.status && data.status !== 'idle') {
             syncState(data);
@@ -202,11 +238,11 @@ export function UpdateModal({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ force }),
       });
-      const data = await res.json();
-      if (res.ok) {
-        syncState(data);
+      const { json, rawText } = await parseResponseSafely(res);
+      if (res.ok && json) {
+        syncState(json);
       } else {
-        setLocalError(data?.detail || '触发客户端下载失败');
+        setLocalError(formatUpdateHttpError(res, json, rawText, '触发客户端下载失败'));
       }
     } catch (err: any) {
       setLocalError(err?.message || '触发客户端下载异常');
@@ -252,11 +288,11 @@ export function UpdateModal({
       const res = await apiFetch('/api/v1/system/update/apply-and-restart', {
         method: 'POST',
       });
-      const data = await res.json().catch(() => ({}));
+      const { json: data, rawText } = await parseResponseSafely(res);
       if (!res.ok) {
         setIsRestarting(false);
         setRestartMessage('');
-        setLocalError(data?.detail || '应用更新并重启失败');
+        setLocalError(formatUpdateHttpError(res, data, rawText, '应用更新并重启失败'));
         return;
       }
       if (data?.status === 'manual_action_required') {
@@ -368,7 +404,7 @@ export function UpdateModal({
             <div className="space-y-1.5">
               <div className="flex items-center space-x-2 text-xs">
                 <span className="px-2 py-0.5 rounded-lg bg-surface-200 border border-border font-mono text-muted-foreground">
-                  当前 v{updateState?.current_version || '1.4.0'}
+                  当前 v{updateState?.current_version || fallbackVersion || '...'}
                 </span>
                 {updateState?.has_update && (
                   <>

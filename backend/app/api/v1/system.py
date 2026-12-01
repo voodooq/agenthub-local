@@ -9,11 +9,12 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 import webbrowser
-from fastapi import APIRouter, Body, Query, HTTPException
+from fastapi import APIRouter, Body, Depends, Query, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from ...probe.collector import hardware_probe
 from ...service.hardware_skills import hardware_skills, proposal_manager
+from ...service.master.edge_auth_guard import verify_master_admin_access
 from ...service.updater_service import auto_updater
 from ...core.config import settings
 
@@ -154,26 +155,26 @@ class UpdateDownloadRequest(BaseModel):
     force: bool = False
 
 
-@router.get("/update/check")
+@router.get("/update/check", dependencies=[Depends(verify_master_admin_access)])
 async def check_system_update(force: bool = Query(False, description="是否跳过本地缓存强制联网检查")) -> dict[str, Any]:
     """检查 GitHub Releases 最新版本、升级日志及对应平台客户端产物。"""
     return await auto_updater.check_for_updates(force=force)
 
 
-@router.get("/update/status")
+@router.get("/update/status", dependencies=[Depends(verify_master_admin_access)])
 async def get_system_update_status() -> dict[str, Any]:
     """获取当前版本检查与客户端下载实时进度快照。"""
     return auto_updater.get_status()
 
 
-@router.post("/update/download")
+@router.post("/update/download", dependencies=[Depends(verify_master_admin_access)])
 async def start_system_update_download(req: UpdateDownloadRequest | None = Body(default=None)) -> dict[str, Any]:
     """触发后台流式下载已检测到的新版本客户端安装包。"""
     force_download = bool(req.force) if req else False
     return await auto_updater.start_download(force=force_download)
 
 
-@router.post("/update/apply-and-restart")
+@router.post("/update/apply-and-restart", dependencies=[Depends(verify_master_admin_access)])
 async def apply_system_update_and_restart() -> dict[str, Any]:
     """应用已下载完毕的新版本安装包并自动重启客户端以加载新版本。"""
     try:

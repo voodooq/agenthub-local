@@ -117,7 +117,7 @@ export async function apiFetch(input: RequestInfo | URL, init?: RequestInit): Pr
   const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
   const headers = new Headers(init?.headers || {});
 
-  if (urlStr.includes('/api/v1/master/admin/')) {
+  if (urlStr.includes('/api/v1/master/admin/') || urlStr.includes('/api/v1/system/update/')) {
     const masterTok = getMasterAdminToken();
     if (masterTok && !headers.has('Authorization')) {
       headers.set('Authorization', `Bearer ${masterTok}`);
