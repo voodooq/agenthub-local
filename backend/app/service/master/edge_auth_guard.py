@@ -144,8 +144,14 @@ async def verify_edge_node_request(request: Request) -> dict[str, Any]:
 
 
 async def verify_master_admin_access(request: Request) -> str:
-    """校验主控管理员权限（支持本机 X-Access-Token 或独立 MASTER_ADMIN_TOKEN）。"""
+    """校验主控管理员权限（支持独立 X-Master-Admin-Token / Bearer MASTER_ADMIN_TOKEN 与本机 X-Access-Token）。"""
     configured_admin_tok = (settings.master_admin_token or "").strip()
+    custom_admin_tok = (request.headers.get("x-master-admin-token") or "").strip()
+    if custom_admin_tok:
+        if configured_admin_tok and secrets.compare_digest(custom_admin_tok, configured_admin_tok):
+            return "remote_master_admin"
+        raise HTTPException(status_code=403, detail="MASTER_ADMIN_FORBIDDEN")
+
     auth_header = (request.headers.get("authorization") or "").strip()
     if configured_admin_tok and auth_header.lower().startswith("bearer "):
         candidate = auth_header[7:].strip()

@@ -162,7 +162,7 @@ export function NodeGateAdminPanel() {
     setLoading(true);
     try {
       const res = await fetch('/api/v1/master/admin/auth/session', {
-        headers: { Authorization: `Bearer ${candidate}` },
+        headers: { 'X-Master-Admin-Token': candidate },
       });
       if (!res.ok) {
         clearMasterAdminToken();

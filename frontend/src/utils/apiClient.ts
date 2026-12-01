@@ -117,10 +117,11 @@ export async function apiFetch(input: RequestInfo | URL, init?: RequestInit): Pr
   const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
   const headers = new Headers(init?.headers || {});
 
+  // 使用独立 X-Master-Admin-Token 头传递管理密钥，避免覆盖 Nginx auth_basic 的 Authorization: Basic 头
   if (urlStr.includes('/api/v1/master/admin/') || urlStr.includes('/api/v1/system/update/')) {
     const masterTok = getMasterAdminToken();
-    if (masterTok && !headers.has('Authorization')) {
-      headers.set('Authorization', `Bearer ${masterTok}`);
+    if (masterTok && !headers.has('X-Master-Admin-Token')) {
+      headers.set('X-Master-Admin-Token', masterTok);
     }
   }
 

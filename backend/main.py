@@ -76,10 +76,13 @@ class LocalOnlyMiddleware(BaseHTTPMiddleware):
         if path.startswith("/api/v1/master/edge/"):
             return await call_next(request)
 
-        # v1.8.0+ 主控管理域与受控在线更新域：携带 Bearer 头访问时交由路由层 verify_master_admin_access 做常量时间比对校验
+        # v1.8.0+ 主控管理域与受控在线更新域：支持 X-Master-Admin-Token（兼容 Nginx Basic Auth 并存）或 Bearer 头放行至路由层校验
+        has_master_header = bool((request.headers.get("x-master-admin-token") or "").strip()) or (
+            request.headers.get("authorization") or ""
+        ).strip().lower().startswith("bearer ")
         if (
             (path.startswith("/api/v1/master/admin/") or path.startswith("/api/v1/system/update/"))
-            and (request.headers.get("authorization") or "").strip().lower().startswith("bearer ")
+            and has_master_header
         ):
             return await call_next(request)
 
