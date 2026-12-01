@@ -30,8 +30,8 @@ _AUTH_URL_STORE: dict[str, str] = {}
 _AUTH_MSG_STORE: dict[str, str] = {}
 
 CLI_MULTI_POOL_BLOCK_MSG = (
-    "根据 Google Antigravity 服务条款安全合规要求，已禁用创建隔离目录多 CLI 账号池与自动切号轮询"
-    "（防止多账号连坐封禁）。仅支持纳管本机单一默认 CLI 环境（Antigravity-Local），"
+    "根据 Google Antigravity 服务条款（antigravity.google/terms），禁止多账号拼池（pooling）、自动切号轮询与共享转售额度。"
+    "仅支持纳管本机唯一官方原生 CLI 无头运行时（Antigravity-Local），"
     "扩容并发请配置 Google AI Studio API Key 或本地模型。"
 )
 
@@ -283,12 +283,24 @@ class CliAccountService:
             raise FileNotFoundError("未在系统中检测到可用的 Antigravity (agy) 或 Gemini CLI 可执行文件")
 
         alias = "Antigravity-Local"
+        detected_email = "local-antigravity@gemini"
+        try:
+            from .antigravity_service import antigravity_service
+            env_info = antigravity_service.detect_environment()
+            if env_info.active_email:
+                detected_email = env_info.active_email
+        except Exception:
+            pass
+
         all_accounts = await AccountRepository.get_all()
         for acc in all_accounts:
             if acc.name == alias or (acc.auth_type == "gemini_cli" and acc.cli_home_dir == "default"):
                 return {
                     "account_id": acc.id,
                     "alias": acc.name,
+                    "active_email": detected_email,
+                    "cli_type": cli_type,
+                    "cli_binary": cli_bin,
                     "message": f"宿主机官方 {cli_type} 原生引擎已存在于算力池中（就绪状态）！"
                 }
 
@@ -305,7 +317,7 @@ class CliAccountService:
             "priority": priority,
             "rpm_limit": 60,
             "rpd_limit": 1500,
-            "email": "local-antigravity@gemini",
+            "email": detected_email,
             "cli_home_dir": "default",
             "extra_meta": json.dumps({"source": "system_default", "cli_binary": cli_bin})
         })
@@ -314,7 +326,10 @@ class CliAccountService:
         return {
             "account_id": account_id,
             "alias": alias,
-            "message": f"成功一键纳管宿主机官方 {cli_type} 原生引擎，已就绪可随时调用！"
+            "active_email": detected_email,
+            "cli_type": cli_type,
+            "cli_binary": cli_bin,
+            "message": f"成功一键纳管宿主机官方 {cli_type} 原生引擎（{detected_email}），已就绪可随时调用！"
         }
 
 

@@ -186,6 +186,8 @@ jobs:
           {
             echo "## 🚀 AgentHub Local ${{ github.ref_name }} 核心更新"
             echo ""
+            echo "- **Google Antigravity 2026-12-01 新版条款合规适配与原生运行时探测（v1.8.8）**：在不修改原版 \`agy\` / \`gemini\` CLI 无头运行时与单并发串行保护的前提下，合法放行个人本地定时任务（\`scheduled_task\`）、运维对账（\`scheduled_runbook\`）与主人本人私用 IM 遥控（\`owner_mode=True\`）；新增只读探测接口 \`GET /api/v1/accounts/antigravity/status\` 并全面更新前端接入向导与新条款边界说明，同时仍严格禁抽 OAuth 凭据、禁改裸模型网关及禁拼池共享。"
+            echo "- **GitHub Releases 自动瘦身（v1.8.8）**：CI 发版流水线新增历史版本自动清理策略，每次发版完成后自动删掉多余历史版本与旧版本标签，固定保留最近 3 个版本。"
             echo "- **服务端网页在线升级与自动重启全面修复（v1.8.7）**：修复容器沙盒（如 Instabox）内手动运行便携包被误判为 \`docker\` PID 1 退出不重启的问题；修复 \`python -m uvicorn\`（\`uvicorn/__main__.py\`）与 \`--app-dir backend\` 参数规范化及重启自动加载 \`.env\` 与续写 \`master.log\`。"
             echo "- **主控台节点安全删除与按钮语义修复（v1.8.6）**：新增 \`DELETE /api/v1/master/admin/nodes/{node_id}\` 接口与前端行内二次确认删除交互，允许清理 \`PENDING_ACTIVATE\` / \`REVOKED\` 节点（活跃/暂停节点须先吊销熔断）；同时修复未激活节点误显示「恢复节点」导致误点后激活码作废的问题。"
             echo "- **Edge 重绑主控信任公钥与异常高水位重置（v1.8.6）**：勾选「重置本地安全密钥箱并重新绑定」切换/重装主控时同步重建主控公钥钉扎与时间高水位，并在未勾选重置时提前拦截返回 \`409\` 防止误耗一次性激活码，彻底消除 \`POLICY_SIGNATURE_INVALID\` 与残余 \`CLOCK_ROLLBACK_DETECTED\`。"
@@ -216,3 +218,96 @@ jobs:
           generate_release_notes: true
           body_path: release_notes.md
           files: release_staging/AgentHub-Local-*
+
+      - name: Prune Historical Releases & Tags (Keep Latest 3)
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KEEP_COUNT: "3"
+          CURRENT_TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          repo = os.environ["REPO"]
+          current_tag = os.environ["CURRENT_TAG"].strip()
+          keep_count = max(1, int(os.environ.get("KEEP_COUNT", "3")))
+
+          def run_gh(args: list[str], check: bool = True) -> subprocess.CompletedProcess[str]:
+              return subprocess.run(
+                  ["gh", *args],
+                  check=check,
+                  capture_output=True,
+                  text=True,
+              )
+
+          def version_sort_key(tag: str, ts: str = "") -> tuple[int, tuple[int, ...], str]:
+              match = re.match(r"^v?(\d+(?:\.\d+)*)", tag.strip())
+              nums = tuple(int(part) for part in match.group(1).split(".")) if match else (0,)
+              return (1 if tag == current_tag else 0, nums, ts)
+
+          # 1. 拉取全部正式 Releases，保留当前发布版 + 最近 (KEEP_COUNT - 1) 个历史版本，删除更早版本及其 tag
+          rel_proc = run_gh(["api", "--paginate", "--jq", ".[]", f"repos/{repo}/releases?per_page=100"])
+          releases = [json.loads(line) for line in rel_proc.stdout.splitlines() if line.strip()]
+          hist_releases = [
+              r for r in releases
+              if str(r.get("tag_name") or "").strip() != current_tag and not r.get("draft")
+          ]
+          hist_releases.sort(
+              key=lambda r: version_sort_key(
+                  str(r.get("tag_name") or "").strip(),
+                  str(r.get("published_at") or r.get("created_at") or ""),
+              ),
+              reverse=True,
+          )
+          hist_keep_count = max(0, keep_count - 1)
+          keep_release_tags = {
+              str(r.get("tag_name") or "").strip()
+              for r in hist_releases[:hist_keep_count]
+              if r.get("tag_name")
+          }
+          if current_tag:
+              keep_release_tags.add(current_tag)
+
+          for rel in hist_releases[hist_keep_count:]:
+              tag = str(rel.get("tag_name") or "").strip()
+              if not tag or tag in keep_release_tags:
+                  continue
+              print(f"Deleting historical release (and tag): {tag}")
+              del_proc = run_gh(
+                  ["release", "delete", tag, "--repo", repo, "--yes", "--cleanup-tag"],
+                  check=False,
+              )
+              if del_proc.returncode != 0:
+                  print(f"Warning deleting release {tag}: {del_proc.stderr.strip()}", file=sys.stderr)
+
+          # 2. 清理游离的历史 v*.*.* 版本 Git Tags，只保留最近 KEEP_COUNT 个版本标签
+          tag_proc = run_gh(["api", "--paginate", "--jq", ".[]", f"repos/{repo}/tags?per_page=100"])
+          all_tags = [json.loads(line) for line in tag_proc.stdout.splitlines() if line.strip()]
+          semver_tags = [
+              str(t.get("name") or "").strip()
+              for t in all_tags
+              if re.match(r"^v\d+\.\d+\.\d+(?:[-+].+)?$", str(t.get("name") or "").strip())
+          ]
+          semver_tags.sort(key=lambda t: version_sort_key(t), reverse=True)
+          keep_tags = set(semver_tags[:keep_count]) | keep_release_tags
+
+          for tag in semver_tags:
+              if tag in keep_tags:
+                  continue
+              print(f"Deleting historical version tag: {tag}")
+              del_ref = run_gh(
+                  ["api", "-X", "DELETE", f"repos/{repo}/git/refs/tags/{tag}"],
+                  check=False,
+              )
+              if del_ref.returncode != 0 and "Reference does not exist" not in del_ref.stderr:
+                  print(f"Warning deleting tag {tag}: {del_ref.stderr.strip()}", file=sys.stderr)
+
+          kept_sorted = sorted(keep_tags, key=lambda t: version_sort_key(t), reverse=True)
+          print(f"Retention policy enforced (keep={keep_count}): kept versions = {kept_sorted}")
+          PY

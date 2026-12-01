@@ -13,17 +13,19 @@ from ..core.config import settings
 from ..core.logging_config import logger
 from ..core.oauth_google import GOOGLE_OAUTH_COMPLIANCE_BLOCK_MSG
 
-AUTOMATED_NON_CLI_CHANNELS: frozenset[str] = frozenset({
+# NOTE: 按 Google Antigravity 2026-12-01 新版条款，个人本地定时调度/Agent Harness 与主人私用调用原版无头 CLI 允许放行；
+# 仅禁止用于对外开放 API 网关（裸模型代理红线）与非主人多用户共享 IM 渠道（拼池共享红线）。
+SHARED_OR_PROXY_NON_CLI_CHANNELS: frozenset[str] = frozenset({
     "im_bot",
     "wiki_im",
-    "scheduled_task",
-    "scheduled_runbook",
     "external_gateway",
 })
+AUTOMATED_NON_CLI_CHANNELS: frozenset[str] = SHARED_OR_PROXY_NON_CLI_CHANNELS
 
 CLI_AUTOMATION_BLOCK_MSG = (
-    "【安全合规拦截】为保护您的 Google 个人订阅账号免触发自动化 Bot 风控封禁，"
-    "外部 IM 机器人、定时任务与开放网关已禁止调用本地个人 CLI 订阅通道。"
+    "【服务条款合规拦截】根据 Google Antigravity 服务条款（antigravity.google/terms），"
+    "禁止将个人订阅改造成供外部调用的裸模型 API 代理或向多用户对外共享/拼池"
+    "（开放网关 external_gateway 及非主人共享 IM 机器人禁止调用个人 CLI）。"
     "请在「账号与算力池」中配置本地模型（如 llama-server / Ollama）或官方 API Key（Google AI Studio / DeepSeek 等）。"
 )
 from ..core.token_metrics import TokenMetricsCollector
@@ -170,6 +172,7 @@ class EnginePoolService:
         incognito: bool = False,
         cancel_event: asyncio.Event | None = None,
         caller_channel: str = "local_agent",
+        owner_mode: bool = False,
     ) -> AsyncGenerator[dict[str, Any], None]:
         """
         带零感知热故障转移、三区尾注动态注入与全通道真实 Token/KV Cache 采集的流式生成执行器。
@@ -177,7 +180,10 @@ class EnginePoolService:
         total_retries = max_retries or max(4, getattr(settings, "auto_failover_retry", 3))
         retries_left = total_retries
         effective_agent_role = agent_role or ("scrubber" if task_role == "light" else "primary")
-        allow_cli_subscription = (task_role != "light") and (caller_channel not in AUTOMATED_NON_CLI_CHANNELS)
+        is_owner_private_im = caller_channel in ("im_bot", "wiki_im") and bool(owner_mode)
+        allow_cli_subscription = (task_role != "light") and (
+            (caller_channel not in SHARED_OR_PROXY_NON_CLI_CHANNELS) or is_owner_private_im
+        )
 
         if pre_built_history is not None:
             effective_history_dicts = [dict(item) for item in pre_built_history]
@@ -811,7 +817,7 @@ class EnginePoolService:
                     return
                 account = compliant_fallback
 
-            # 安全合规拦截 2：自动化渠道（IM 机器人/定时任务/开放网关）及后台轻量任务严禁调用个人订阅 CLI
+            # 安全合规拦截 2：对外开放网关、非主人多用户 IM 及后台轻量旁路严禁占用个人 CLI 订阅
             if not allow_cli_subscription and account is not None and cls._is_cli_account(account):
                 api_key_fallback = None
                 try:
@@ -827,9 +833,9 @@ class EnginePoolService:
                 except Exception:
                     api_key_fallback = None
                 if api_key_fallback is None:
-                    if caller_channel in AUTOMATED_NON_CLI_CHANNELS and task_role != "light":
+                    if not allow_cli_subscription and task_role != "light":
                         logger.warning(
-                            f"[EnginePool] 安全合规拦截：渠道 [{caller_channel}] 禁止调用个人 CLI 订阅账号 [{account.name}]"
+                            f"[EnginePool] 安全合规拦截：渠道 [{caller_channel}] (owner_mode={owner_mode}) 禁止调用个人 CLI 订阅账号 [{account.name}]"
                         )
                         yield {"type": "error", "content": CLI_AUTOMATION_BLOCK_MSG}
                         return
@@ -1323,7 +1329,7 @@ class EnginePoolService:
                         "type": "error",
                         "content": (
                             f"【安全合规保护】本地 CLI 账号 [{account.name}] 触发限流或认证异常 ({reason_str})，"
-                            f"已进入冷却且按防封号规范禁止自动切号轮询，请稍后重试或切换 API Key / 本地模型。"
+                            f"已进入冷却且按服务条款禁止自动切号拼池（单机单实例限制不会影响您的 Google 主账号），请稍后重试或切换 API Key / 本地模型。"
                         ),
                     }
                     return

@@ -27,14 +27,14 @@ from ..repository.account_repository import AccountRepository
 
 
 GOOGLE_OAUTH_COMPLIANCE_BLOCK_MSG = (
-    "根据 Google Antigravity 服务条款第 6 条安全合规要求，已禁用第三方提取客户端 OAuth 凭据"
-    "及直连内部 CloudCode 接口（防止触发 Google/Gmail 主账号连坐封禁）。"
-    "请改用官方合规的 Google AI Studio API Key（AIzaSy...）或本地模型通道。"
+    "根据 Google Antigravity 服务条款（antigravity.google/terms），禁止抽取客户端 OAuth 凭据"
+    "在官方 Runtime 之外直连内部 CloudCode 接口或改造成裸模型代理。"
+    "请改用本机原版 Antigravity CLI 无头运行时、官方 Google AI Studio API Key（AIzaSy...）或本地模型通道。"
 )
 
 
 class GoogleOAuthManager:
-    """Google OAuth 安全合规阻断管理器（已按 ToS 第 6 条物理禁用非官方 OAuth 借壳通道）"""
+    """Google OAuth 安全合规阻断管理器（严守禁用非官方 OAuth Token 抽取与内部代理红线）"""
 
     CALLBACK_PORT = 1455
     REDIRECT_URI = f"http://localhost:{CALLBACK_PORT}/auth/callback"

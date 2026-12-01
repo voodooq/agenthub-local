@@ -2700,6 +2700,7 @@ class AgentRuntime:
                     incognito=active_incognito,
                     cancel_event=cancel_event,
                     caller_channel=caller_channel,
+                    owner_mode=owner_mode,
                 ):
                     if await _check_cancelled():
                         was_cancelled = True

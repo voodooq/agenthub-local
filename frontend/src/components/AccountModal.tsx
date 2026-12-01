@@ -159,6 +159,18 @@ export function AccountModal({ isOpen, onClose, onRefresh }: AccountModalProps) 
   const [submittingCliCode, setSubmittingCliCode] = useState(false);
   const [importingSystemCli, setImportingSystemCli] = useState(false);
   const [openingTerminal, setOpeningTerminal] = useState(false);
+  const [antigravityStatus, setAntigravityStatus] = useState<{
+    cli_detected: boolean;
+    cli_type: string | null;
+    cli_binary: string | null;
+    ide_detected: boolean;
+    installed_path: string | null;
+    active_email: string | null;
+    already_imported: boolean;
+    imported_account_id: number | null;
+    imported_alias: string | null;
+  } | null>(null);
+  const [checkingCliStatus, setCheckingCliStatus] = useState(false);
 
   // 2. Google AI Studio 官方免费 API Key 状态
   const [apiKeyName, setApiKeyName] = useState('');
@@ -210,6 +222,22 @@ export function AccountModal({ isOpen, onClose, onRefresh }: AccountModalProps) 
       }
     } catch (e) {
       console.error('获取 OAuth 配置状态失败:', e);
+    }
+  };
+
+  // 只读探测宿主机原版 Antigravity / Gemini CLI 状态（不碰凭据）
+  const fetchAntigravityStatus = async () => {
+    try {
+      setCheckingCliStatus(true);
+      const res = await apiFetch('/api/v1/accounts/antigravity/status');
+      if (res.ok) {
+        const st = await res.json();
+        setAntigravityStatus(st);
+      }
+    } catch (e) {
+      console.error('探测本机 Antigravity CLI 状态失败:', e);
+    } finally {
+      setCheckingCliStatus(false);
     }
   };
 
@@ -629,6 +657,7 @@ export function AccountModal({ isOpen, onClose, onRefresh }: AccountModalProps) 
     fetchAccounts(false);
     fetchProviders();
     fetchOAuthConfig();
+    fetchAntigravityStatus();
     if (activeTab === 'audit') {
       fetchAuditLogs(false);
     }
@@ -787,6 +816,7 @@ export function AccountModal({ isOpen, onClose, onRefresh }: AccountModalProps) 
           msg: data.message || '已成功纳管宿主机 Antigravity 原生引擎入池！',
         });
         fetchAccounts();
+        fetchAntigravityStatus();
         if (onRefresh) onRefresh();
       } else {
         setFeedbackMsg({ success: false, msg: data.detail || '纳管宿主机原生引擎失败' });
@@ -991,6 +1021,7 @@ export function AccountModal({ isOpen, onClose, onRefresh }: AccountModalProps) 
       const res = await apiFetch(`/api/v1/accounts/${id}`, { method: 'DELETE' });
       if (res.ok) {
         await fetchAccounts();
+        fetchAntigravityStatus();
         if (onRefresh) onRefresh();
       }
     } catch (e) {
@@ -1008,6 +1039,7 @@ export function AccountModal({ isOpen, onClose, onRefresh }: AccountModalProps) 
       if (res.ok) {
         setFeedbackMsg({ success: true, msg: resData.message || '算力池所有账号与本地缓存已全部彻底清空！' });
         await fetchAccounts();
+        fetchAntigravityStatus();
         if (onRefresh) onRefresh();
       }
     } catch (e: any) {
@@ -1038,11 +1070,11 @@ export function AccountModal({ isOpen, onClose, onRefresh }: AccountModalProps) 
               <div className="flex items-center space-x-2">
                 <h2 className="text-base font-bold text-foreground tracking-wide">账号管理与多源算力池中心</h2>
                 <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border border-emerald-500/30 font-medium">
-                  PKCE OAuth · CLI · 多协议 API · &lt;50ms 429 无感接力
+                  原版 AGY 无头运行时 · 官方 API Key · 多协议模型池
                 </span>
               </div>
               <p className="text-xs text-muted-foreground mt-0.5">
-                统一管理 Google 官方 OAuth (1455端口自动回环/手动粘贴URL)、本地 CLI 引擎、DeepSeek / Ollama / Claude 自定义 API 与实时配额监控
+                统一纳管本机原版 Antigravity CLI（无头引擎）、Google AI Studio API Key、DeepSeek / Ollama / Claude 自定义 API 与实时配额监控
               </p>
             </div>
           </div>
@@ -1204,8 +1236,8 @@ export function AccountModal({ isOpen, onClose, onRefresh }: AccountModalProps) 
                     </div>
                     <p className="text-xs text-muted-foreground max-w-md mx-auto">
                       {providers.some((p) => p.is_enabled)
-                        ? `系统已检测并接入 ${providers.filter((p) => p.is_enabled).length} 个本地/自定义算力节点（见下方通道列表），已可直接使用；您也可继续添加 Google 账号构建混合多源算力池。`
-                        : '尚未绑定任何 Google 账号。请点击上方「添加 Google 账号 (分步向导)」，选择合适您的通道完成添加。'}
+                        ? `系统已检测并接入 ${providers.filter((p) => p.is_enabled).length} 个本地/自定义算力节点（见下方通道列表），已可直接使用；您也可继续接入本机原版 Antigravity CLI 或 Google API Key。`
+                        : '尚未绑定任何 Google 账号。请点击上方「添加 Google 账号 / 接入大模型 API」，选择合规通道完成添加。'}
                     </p>
                     {(!providers || !providers.some((p) => p.is_enabled)) && (
                       <button
@@ -1240,11 +1272,11 @@ export function AccountModal({ isOpen, onClose, onRefresh }: AccountModalProps) 
                               Priority: {acc.priority}
                             </span>
                             <span className="text-[10px] px-2 py-0.5 rounded bg-purple-500/15 text-purple-700 dark:text-purple-400 border border-purple-500/30">
-                              {acc.auth_type === 'api_key' ? '官方 API Key' : (acc.auth_type || '').startsWith('oauth') ? '非合规 OAuth (已停用)' : '单实例 CLI'}
+                              {acc.auth_type === 'api_key' ? '官方 API Key' : (acc.auth_type || '').startsWith('oauth') ? '不合规 OAuth (已停用)' : '原版 CLI 运行时'}
                             </span>
                             {(acc.auth_type || '').startsWith('oauth') && (
                               <span className="text-[10px] px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-700 dark:text-rose-400 border border-rose-500/30 font-medium">
-                                已按防封号规范停用 · 请删除并改用 API Key
+                                已按服务条款停用 · 请改用原版 CLI / API Key
                               </span>
                             )}
                             {acc.status === 'active' ? (
@@ -1348,16 +1380,16 @@ export function AccountModal({ isOpen, onClose, onRefresh }: AccountModalProps) 
                 ))}
               </div>
 
-              {/* 多源大模型 API 与 PKCE 算力通道列表 (llm_providers) */}
+              {/* 多源大模型 API 算力通道列表 (llm_providers) */}
               <div className="pt-4 border-t border-border space-y-3">
                 <div className="flex items-center justify-between">
                   <div>
                     <h3 className="text-xs font-bold text-foreground flex items-center space-x-2">
                       <Cpu className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-                      <span>多协议大模型 API 与 PKCE 授权通道 ({providers.length})</span>
+                      <span>多协议大模型 API 算力通道 ({providers.length})</span>
                     </h3>
                     <p className="text-[11px] text-muted-foreground mt-0.5">
-                      统一管理 Google OAuth (PKCE)、OpenAI 兼容 (DeepSeek / 硅基流动)、本地 Ollama 与 Anthropic Claude 角色绑定与 429 冷却状态
+                      统一管理 Google AI Studio API Key、OpenAI 兼容 (DeepSeek / 硅基流动)、本地 Ollama / llama-server 与 Anthropic Claude 角色绑定与 429 冷却状态
                     </p>
                   </div>
                   <button
@@ -1520,15 +1552,33 @@ export function AccountModal({ isOpen, onClose, onRefresh }: AccountModalProps) 
           {/* ──────────────────── TAB 2: 添加合规算力通道 / 本地模型 / 官方 API Key ──────────────────── */}
           {activeTab === 'add_account' && (
             <div className="max-w-3xl mx-auto space-y-6 py-2">
-              {/* 防封号安全合规保护横幅 */}
-              <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 space-y-1.5 text-xs">
-                <div className="flex items-center space-x-2 font-semibold text-amber-800 dark:text-amber-300">
-                  <Shield className="w-4 h-4 shrink-0" />
-                  <span>Google 账号防连坐封禁 · 安全合规保护已启用</span>
+              {/* Google Antigravity 2026-12-01 最新条款合规说明横幅 */}
+              <div className="p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 space-y-2 text-xs">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <div className="flex items-center space-x-2 font-semibold text-emerald-800 dark:text-emerald-300">
+                    <Shield className="w-4 h-4 shrink-0" />
+                    <span>Google Antigravity 开放条款合规策略已对齐（2026-12-01 官方新规）</span>
+                  </div>
+                  <a
+                    href="https://antigravity.google/terms"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-[11px] text-emerald-700 dark:text-emerald-400 hover:underline flex items-center space-x-1"
+                  >
+                    <span>查看官方条款</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
                 </div>
-                <p className="text-foreground/85 leading-relaxed">
-                  已严格遵循 Google Antigravity 服务条款第 6 条：① 禁用非官方 OAuth 借壳与内部端点直连；② CLI 锁定本机单实例且全局单并发串行、禁止 429 自动切号；③ 外部 IM 机器人与定时任务物理隔离个人 CLI。推荐使用 <strong>Google AI Studio API Key</strong>（Pro/Ultra 可合规领用附赠 Cloud 额度）或本地 <strong>llama-server / Ollama</strong> 承载高频及自动化任务。
-                </p>
+                <div className="text-foreground/85 leading-relaxed space-y-1">
+                  <div>
+                    <strong className="text-emerald-700 dark:text-emerald-400">✅ 官方明确放行：</strong>
+                    在不修改原版运行时前提下，允许通过 <strong>Headless 无头 CLI（agy）</strong>、第三方 UI / ACP、子智能体调用及个人定时任务/运维调度执行工作流，并支持 MCP / Skills / Hooks；且官方明确<strong>仅暂停 AGY 权限并可申诉，不连坐 Google 主账号</strong>。
+                  </div>
+                  <div>
+                    <strong className="text-rose-700 dark:text-rose-400">🚫 严守三条红线：</strong>
+                    ① 禁抽 OAuth 凭据在官方 Runtime 外直连；② 禁改造为供外部调用的裸模型 API 代理（对外网关已拦截）；③ 禁多号拼池轮询及对外共享/转售额度。高频后台摘要或多人共享场景请配置 <strong>Google AI Studio API Key</strong> 或本地 <strong>llama-server / Ollama</strong>。
+                  </div>
+                </div>
               </div>
 
               {/* 合规子通道选择卡（3 列） */}
@@ -1574,6 +1624,7 @@ export function AccountModal({ isOpen, onClose, onRefresh }: AccountModalProps) 
                   onClick={() => {
                     setAddMode('cli');
                     setFeedbackMsg(null);
+                    fetchAntigravityStatus();
                   }}
                   className={`py-2.5 px-2.5 rounded-xl text-xs font-semibold transition-all flex flex-col items-center space-y-1 ${addMode === 'cli'
                       ? 'bg-emerald-600 text-white shadow-lg shadow-emerald-500/20'
@@ -1582,9 +1633,9 @@ export function AccountModal({ isOpen, onClose, onRefresh }: AccountModalProps) 
                 >
                   <div className="flex items-center space-x-1">
                     <Terminal className="w-3.5 h-3.5" />
-                    <span>本机单实例 CLI</span>
+                    <span>本机原版 CLI 运行时</span>
                   </div>
-                  <span className="text-[10px] font-normal opacity-80">仅限桌面交互 · 禁多号切号</span>
+                  <span className="text-[10px] font-normal opacity-80">Headless 无头调度 · 禁拼池/反代</span>
                 </button>
               </div>
 
@@ -1986,27 +2037,69 @@ export function AccountModal({ isOpen, onClose, onRefresh }: AccountModalProps) 
                 </form>
               )}
 
-              {/* ──────────────────── 模式 1: 本机单实例 CLI 通道 (Antigravity-Local) ──────────────────── */}
+              {/* ──────────────────── 模式 1: 本机原版 CLI 运行时 (Antigravity-Local) ──────────────────── */}
               {addMode === 'cli' && (
                 <div className="space-y-5">
-                  {/* ⚡ 宿主机原生引擎一键秒纳管（单实例） */}
-                  <div className="p-4 rounded-2xl bg-gradient-to-r from-emerald-500/10 via-surface-200 to-emerald-500/10 border border-emerald-500/30 space-y-2.5 animate-fadeIn">
-                    <div className="flex items-center justify-between">
+                  {/* ⚡ 宿主机原生引擎状态检测与一键纳管 */}
+                  <div className="p-4 rounded-2xl bg-gradient-to-r from-emerald-500/10 via-surface-200 to-emerald-500/10 border border-emerald-500/30 space-y-3 animate-fadeIn">
+                    <div className="flex items-center justify-between flex-wrap gap-2">
                       <div className="flex items-center space-x-2 text-xs font-bold text-emerald-700 dark:text-emerald-400">
                         <Sparkles className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-                        <span>纳管本机 Antigravity 官方原生环境（单实例模式）</span>
+                        <span>接入本机原版 Antigravity CLI 无头运行时（官方合规引擎）</span>
                       </div>
-                      <span className="text-[10px] bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 px-2 py-0.5 rounded-full border border-emerald-500/30">
-                        单并发串行 · 禁切号
-                      </span>
+                      <button
+                        type="button"
+                        onClick={fetchAntigravityStatus}
+                        disabled={checkingCliStatus}
+                        className="px-2.5 py-1 rounded-lg bg-surface-100 hover:bg-surface-50 border border-border text-[11px] text-foreground flex items-center space-x-1 transition-colors disabled:opacity-60"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${checkingCliStatus ? 'animate-spin' : ''}`} />
+                        <span>{checkingCliStatus ? '探测中...' : '重新探测本机环境'}</span>
+                      </button>
                     </div>
+
+                    {/* 只读宿主机环境状态栏 */}
+                    {antigravityStatus && (
+                      <div className="p-3 rounded-xl bg-surface-100 border border-border grid grid-cols-1 md:grid-cols-3 gap-2 text-[11px]">
+                        <div>
+                          <span className="text-muted-foreground">CLI 运行时：</span>
+                          <strong className={antigravityStatus.cli_detected ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-400'}>
+                            {antigravityStatus.cli_detected
+                              ? `已就绪 (${antigravityStatus.cli_type || 'agy'})`
+                              : '未检测到 agy / gemini'}
+                          </strong>
+                        </div>
+                        <div className="truncate">
+                          <span className="text-muted-foreground">当前登录账号：</span>
+                          <strong className="text-foreground font-mono">
+                            {antigravityStatus.active_email || '未读取到邮箱（请在官方客户端确认登录）'}
+                          </strong>
+                        </div>
+                        <div>
+                          <span className="text-muted-foreground">算力池状态：</span>
+                          <strong className={antigravityStatus.already_imported ? 'text-emerald-700 dark:text-emerald-400' : 'text-foreground'}>
+                            {antigravityStatus.already_imported
+                              ? `已纳管 (${antigravityStatus.imported_alias || 'Antigravity-Local'})`
+                              : '尚未纳管'}
+                          </strong>
+                        </div>
+                      </div>
+                    )}
+
                     <p className="text-[11px] text-foreground/90 leading-relaxed">
-                      按 Google 服务条款安全规范，已锁定单机唯一默认 CLI 环境（Antigravity-Local）并启用全局单并发串行保护，不支持注册多 CLI 账号池轮询；该通道仅用于本地桌面交互式对话，外部 IM 机器人与后台定时任务不会消耗此通道。
+                      严格使用<strong>未修改的原版官方 CLI</strong> 并由客户端统一做单并发串行保护：支持<strong>桌面主对话、Agent 子智能体调用、本地定时任务 / Runbook 调度与主人本人私用远程交互</strong>；<strong>绝不提取 OAuth Token</strong>，禁止多账号拼池自动切号，也不向外部开放模型网关及多用户群聊共享额度。
                     </p>
+
+                    <div className="p-2.5 rounded-xl bg-surface-100/80 border border-border text-[11px] text-muted-foreground space-y-1">
+                      <div className="font-semibold text-foreground/90">接入前置步骤：</div>
+                      <div>1. 如本机尚未登录，请先打开官方 Antigravity 客户端登录 Google 账号（或在系统终端执行 <code className="px-1 py-0.5 rounded bg-surface-200 font-mono text-foreground">agy</code> 完成官方登录）；</div>
+                      <div>2. 确认状态探测显示「已就绪」后，点击下方按钮一键纳管本机唯一官方运行时即可使用。</div>
+                    </div>
+
                     <button
                       type="button"
                       onClick={handleImportSystemCli}
-                      disabled={importingSystemCli}
+                      disabled={importingSystemCli || antigravityStatus?.cli_detected === false}
                       className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-semibold text-xs transition-all shadow-md shadow-emerald-600/20 flex items-center justify-center space-x-2 disabled:opacity-50"
                     >
                       {importingSystemCli ? (
@@ -2014,10 +2107,15 @@ export function AccountModal({ isOpen, onClose, onRefresh }: AccountModalProps) 
                           <RefreshCw className="w-4 h-4 animate-spin" />
                           <span>正在纳管本机原生引擎...</span>
                         </>
+                      ) : antigravityStatus?.already_imported ? (
+                        <>
+                          <CheckCircle2 className="w-4 h-4 text-white" />
+                          <span>✅ 本机 Antigravity 原生运行时已纳管就绪</span>
+                        </>
                       ) : (
                         <>
                           <Sparkles className="w-4 h-4 text-amber-300" />
-                          <span>⚡ 一键纳管本机 Antigravity 原生引擎（单实例）</span>
+                          <span>⚡ 一键纳管本机 Antigravity 原生运行时（合规接入）</span>
                         </>
                       )}
                     </button>

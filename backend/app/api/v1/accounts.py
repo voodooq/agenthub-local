@@ -189,7 +189,17 @@ async def test_account(account_id: int = Path(...)):
             "message": GOOGLE_OAUTH_COMPLIANCE_BLOCK_MSG,
         }
 
-    # 默认针对 gemini_cli
+    # 默认针对 gemini_cli：校验原版 CLI 可执行文件与本地登录状态（绝不提取 OAuth Token）
+    from ...service.agent_runner import _find_cli_binary
+    cli_bin, cli_type = _find_cli_binary()
+    if not cli_bin:
+        return {
+            "account_id": account_id,
+            "name": target.name,
+            "logged_in": False,
+            "status": target.status,
+            "message": "未检测到宿主机官方 Antigravity (agy) 或 Gemini CLI 可执行文件，请先安装官方客户端",
+        }
     logged_in = is_account_logged_in(target.name)
     current_status = target.status
     if logged_in and current_status != "active":
@@ -201,7 +211,41 @@ async def test_account(account_id: int = Path(...)):
         "name": target.name,
         "logged_in": logged_in,
         "status": current_status,
-        "message": "原生 CLI 引擎凭据就绪，已处于活跃就绪状态！" if logged_in else "未检测到有效认证，请点击重新授权"
+        "message": (
+            f"原生 {cli_type} 运行时 ({cli_bin}) 就绪，已处于活跃状态！"
+            if logged_in
+            else "未检测到有效认证，请先在官方 Antigravity 客户端完成登录"
+        ),
+    }
+
+
+@router.get("/antigravity/status")
+async def get_antigravity_cli_status() -> dict[str, Any]:
+    """只读探测宿主机原版 Antigravity / Gemini CLI 安装与纳管状态（绝不读取或复制 OAuth 凭据）。"""
+    from ...service.agent_runner import _find_cli_binary
+
+    cli_bin, cli_type = _find_cli_binary()
+    env_info = antigravity_service.detect_environment()
+    accounts = await AccountRepository.get_all()
+    imported = next(
+        (
+            acc
+            for acc in accounts
+            if acc.name == "Antigravity-Local"
+            or (acc.auth_type == "gemini_cli" and acc.cli_home_dir == "default")
+        ),
+        None,
+    )
+    return {
+        "cli_detected": bool(cli_bin),
+        "cli_type": cli_type if cli_bin else None,
+        "cli_binary": cli_bin,
+        "ide_detected": env_info.detected,
+        "installed_path": env_info.installed_path,
+        "active_email": env_info.active_email,
+        "already_imported": imported is not None,
+        "imported_account_id": imported.id if imported else None,
+        "imported_alias": imported.name if imported else None,
     }
 
 
