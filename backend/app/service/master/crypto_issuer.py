@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
 import os
 import secrets
@@ -21,12 +22,49 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from ...core.config import settings
 from ...core.logging_config import logger
 from ...repository.master_repository import MasterRepository
 from ...schema.access_control import parse_scope_input
+
+
+def _hkdf_sha256_stdlib(ikm: bytes, *, length: int = 32, salt: bytes = b"", info: bytes = b"") -> bytes:
+    """RFC 5869 HKDF-SHA256 纯标准库兜底实现，兼容缺失 kdf 子模块的旧版 Windows EXE。"""
+    hash_len = 32
+    if length <= 0 or length > 255 * hash_len:
+        raise ValueError(f"非法的 HKDF 输出长度: {length}")
+    effective_salt = salt if salt else (b"\x00" * hash_len)
+    prk = hmac.new(effective_salt, ikm, hashlib.sha256).digest()
+    okm = bytearray()
+    prev = b""
+    counter = 1
+    while len(okm) < length:
+        prev = hmac.new(prk, prev + info + bytes([counter]), hashlib.sha256).digest()
+        okm.extend(prev)
+        counter += 1
+    return bytes(okm[:length])
+
+
+def hkdf_sha256_derive(
+    ikm: bytes,
+    *,
+    length: int = 32,
+    salt: bytes = b"",
+    info: bytes = b"",
+) -> bytes:
+    """优先调用 cryptography HKDF-SHA256；缺失 kdf 子模块时自动降级为等价 RFC 5869 标准库实现。"""
+    try:
+        from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+        return HKDF(
+            algorithm=hashes.SHA256(),
+            length=length,
+            salt=salt or None,
+            info=info,
+        ).derive(ikm)
+    except (ImportError, ModuleNotFoundError):
+        return _hkdf_sha256_stdlib(ikm, length=length, salt=salt, info=info)
 
 
 def canonical_json_bytes(obj: Any) -> bytes:
@@ -167,12 +205,12 @@ class CryptoIssuer:
             format=serialization.PublicFormat.Raw,
         )
         shared = eph_priv.exchange(peer_pub)
-        aes_key = HKDF(
-            algorithm=hashes.SHA256(),
+        aes_key = hkdf_sha256_derive(
+            shared,
             length=32,
             salt=node_id.encode("utf-8"),
             info=b"agenthub-v1.8-sealed-secrets",
-        ).derive(shared)
+        )
 
         nonce = secrets.token_bytes(12)
         aad = node_id.encode("utf-8")

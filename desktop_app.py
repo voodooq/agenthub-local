@@ -39,7 +39,22 @@ if _APP_OVERRIDE_DIR is not None:
 else:
     EFFECTIVE_BASE_DIR = BASE_DIR
 
-from backend.main import app, find_free_port  # noqa: E402
+try:
+    from backend.main import app, find_free_port  # noqa: E402
+except Exception as _override_exc:
+    if _APP_OVERRIDE_DIR is None:
+        raise
+    # 若外部 app_override 热更新包因旧基础 EXE 缺少原生扩展依赖而无法启动，自动回退内置稳定包防闪退
+    _override_paths = {str(_APP_OVERRIDE_DIR), str(_APP_OVERRIDE_DIR / "backend")}
+    sys.path[:] = [p for p in sys.path if p not in _override_paths]
+    for _mod_name in [
+        k for k in list(sys.modules.keys()) if k in ("backend", "app", "main") or k.startswith(("backend.", "app."))
+    ]:
+        sys.modules.pop(_mod_name, None)
+    EFFECTIVE_BASE_DIR = BASE_DIR
+    print(f"[Desktop] app_override 加载失败 ({_override_exc})，已自动回退内置基础包启动", file=sys.stderr)
+    from backend.main import app, find_free_port  # noqa: E402
+
 from backend.app.core.config import settings  # noqa: E402
 from backend.app.core.logging_config import logger  # noqa: E402
 

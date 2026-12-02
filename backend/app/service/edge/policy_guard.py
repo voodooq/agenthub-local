@@ -24,16 +24,15 @@ from typing import Any
 from urllib.parse import quote, unquote, urlparse, urlunparse
 
 from cryptography.exceptions import InvalidSignature, InvalidTag
-from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from ...core.config import settings
 from ...core.logging_config import logger
 from ...repository.edge_repository import EdgeRepository
-from ..master.crypto_issuer import canonical_json_bytes
+from ..master.crypto_issuer import canonical_json_bytes, hkdf_sha256_derive
 
 
 class KeystoreDriftError(RuntimeError):
@@ -240,12 +239,12 @@ class EdgePolicyGuard:
 
     @staticmethod
     def _derive_keystore_key(fingerprint_hash: str, salt: bytes) -> bytes:
-        return HKDF(
-            algorithm=hashes.SHA256(),
+        return hkdf_sha256_derive(
+            fingerprint_hash.encode("utf-8"),
             length=32,
             salt=salt,
             info=b"agenthub-v1.8-edge-keystore",
-        ).derive(fingerprint_hash.encode("utf-8"))
+        )
 
     def load_or_create_keystore(
         self,
@@ -375,12 +374,12 @@ class EdgePolicyGuard:
         enc_priv = X25519PrivateKey.from_private_bytes(base64.b64decode(enc_priv_b64.encode("ascii")))
         eph_pub = X25519PublicKey.from_public_bytes(base64.b64decode(sealed_box["eph_pub"].encode("ascii")))
         shared = enc_priv.exchange(eph_pub)
-        aes_key = HKDF(
-            algorithm=hashes.SHA256(),
+        aes_key = hkdf_sha256_derive(
+            shared,
             length=32,
             salt=node_id.encode("utf-8"),
             info=b"agenthub-v1.8-sealed-secrets",
-        ).derive(shared)
+        )
         nonce = base64.b64decode(sealed_box["nonce"].encode("ascii"))
         ct = base64.b64decode(sealed_box["ciphertext"].encode("ascii"))
         plain = AESGCM(aes_key).decrypt(nonce, ct, node_id.encode("utf-8"))

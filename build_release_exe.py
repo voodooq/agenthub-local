@@ -270,7 +270,7 @@ def build_executable(mode: str, release_version: str) -> Path:
     for mod in EXCLUDED_MODULES:
         pyinstaller_cmd.extend(["--exclude-module", mod])
 
-    # 按平台精准收集原生 WebView 与运行依赖
+    # 按平台精准收集原生 WebView 与运行依赖（含完整 cryptography 子模块如 kdf/aead/ed25519/x25519）
     collect_pkgs = [
         "webview",
         "uvicorn",
@@ -282,6 +282,8 @@ def build_executable(mode: str, release_version: str) -> Path:
         "aiosqlite",
         "httpx",
         "requests",
+        "cryptography",
+        "multipart",
     ]
     if sys.platform == "win32":
         collect_pkgs.extend(["clr_loader", "pythonnet"])
