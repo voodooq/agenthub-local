@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
 
+from ...core.cap_id_utils import resolve_cap_id
 from ...core.config import normalize_agenthub_role, settings
 from ...repository.edge_repository import EdgeRepository
 from ...schema.master_edge_schema import (
@@ -62,6 +63,14 @@ def _format_master_http_error(status_code: int, raw_text: str) -> str:
         )
     if is_html:
         return f"远程主控端返回异常网页响应 (HTTP {status_code})，请确认主控服务状态与版本是否正常。"
+    code_upper = detail.strip().upper()
+    if code_upper == "INVALID_CAP_ID":
+        return (
+            "能力 ID 格式无效 (INVALID_CAP_ID)：仅支持英文字母、数字、点(.)、下划线(_)和连字符(-)，"
+            "不能包含中文、空格或 '..'，且长度不超过 64 字符。"
+        )
+    if code_upper == "INVALID_VERSION":
+        return "版本号格式无效 (INVALID_VERSION)：仅支持英文字母、数字、点(.)、下划线(_)和连字符(-)。"
     return detail
 
 
@@ -466,6 +475,12 @@ async def preview_local_asset_package(payload: LocalPublishPreviewRequest) -> di
     # 绝不向前端明文回传 readonly_conn_secret 明文内容，只提示包含与否
     has_secret = bool(packaged.pop("readonly_conn_secret", None))
     packaged["has_readonly_secret"] = has_secret
+    packaged["suggested_cap_id"] = resolve_cap_id(
+        payload.cap_type,
+        None,
+        name=str(packaged.get("name") or payload.local_id),
+        local_id=payload.local_id,
+    )
     return {"success": True, "data": packaged}
 
 
@@ -498,8 +513,15 @@ async def push_local_asset_to_master(payload: LocalPublishPushRequest) -> dict[s
                     status_code=400,
                     detail=f"关联依赖 [{dep.local_id}] 包含内网地址或 PII 提示，请先确认或开启一键脱敏",
                 )
-            dep_cap_id = (dep.cap_id or "").strip() or f"{dep.cap_type}_{dep.local_id}"[:48].lower()
-            dep_cap_id = "".join(ch if (ch.isalnum() or ch in "_-") else "_" for ch in dep_cap_id).strip("_-")
+            try:
+                dep_cap_id = resolve_cap_id(
+                    dep.cap_type,
+                    dep.cap_id,
+                    name=str(dep_pkg.get("name") or dep.local_id),
+                    local_id=dep.local_id,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
             dep_oss = ""
             dep_sha = ""
             dep_size = 0
@@ -585,9 +607,15 @@ async def push_local_asset_to_master(payload: LocalPublishPushRequest) -> dict[s
         size_bytes = 0
 
     try:
-        resolved_cap_id = (payload.cap_id or "").strip() or (
-            f"{payload.cap_type}_{''.join(c.lower() if (c.isalnum() or c in '_-') else '_' for c in payload.name).strip('_-')[:48]}"
-        )
+        try:
+            resolved_cap_id = resolve_cap_id(
+                payload.cap_type,
+                payload.cap_id,
+                name=payload.name,
+                local_id=payload.local_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         if main_pkg.get("bundle_path"):
             up_res = await _stream_upload_artifact_to_master(
                 cap_id=resolved_cap_id,

@@ -18,6 +18,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
+from ...core.cap_id_utils import _extract_ascii_slug, resolve_cap_id
 from ...core.config import settings
 from ...core.logging_config import logger
 from ...repository.master_repository import MasterRepository
@@ -56,9 +57,16 @@ def _hash_activation_token(raw_token: str) -> str:
 
 
 def _slugify_cap_id(raw: str) -> str:
-    cleaned = "".join(ch.lower() if (ch.isalnum() or ch in "_-") else "_" for ch in (raw or "").strip())
-    cleaned = cleaned.strip("_-")[:48]
-    return cleaned or f"cap_{uuid.uuid4().hex[:8]}"
+    clean_raw = (raw or "").strip()
+    ascii_slug = _extract_ascii_slug(clean_raw)
+    has_non_ascii_word = any(ord(ch) > 127 and ch.isalnum() for ch in clean_raw)
+    if ascii_slug and not has_non_ascii_word:
+        return ascii_slug[:48].strip("._-")
+    seed = clean_raw or uuid.uuid4().hex
+    short_hash = hashlib.sha1(seed.encode("utf-8")).hexdigest()[:10]
+    if ascii_slug:
+        return f"{ascii_slug[:32].strip('._-')}_{short_hash}"
+    return f"cap_{short_hash}"
 
 
 def validate_ssh_ops_secret(secret: dict[str, Any]) -> None:
@@ -394,7 +402,10 @@ class MarketGateService:
         *,
         owner_node_id: str = "",
     ) -> dict[str, Any]:
-        cap_id = payload.cap_id.strip() if payload.cap_id else f"{payload.cap_type}_{_slugify_cap_id(payload.name)}"
+        try:
+            cap_id = resolve_cap_id(payload.cap_type, payload.cap_id, name=payload.name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         vault_id = ""
         if payload.readonly_conn_secret:
             if payload.conn_type == "ssh_ops":
@@ -577,7 +588,10 @@ class MarketGateService:
         self.assert_publisher_permission(node)
         node_id = str(node["node_id"])
         role = str(node.get("bound_role") or "guest")
-        cap_id = (payload.cap_id or "").strip() or f"{payload.cap_type}_{_slugify_cap_id(payload.name)}"
+        try:
+            cap_id = resolve_cap_id(payload.cap_type, payload.cap_id, name=payload.name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         existing = await MasterRepository.get_capability(cap_id)
         if existing:

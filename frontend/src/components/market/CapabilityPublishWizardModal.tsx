@@ -60,6 +60,7 @@ interface PreviewPackageData {
   name: string;
   description: string;
   version: string;
+  suggested_cap_id?: string;
   sanitized_meta: Record<string, unknown>;
   bundle_filename: string;
   artifact_sha256: string;
@@ -267,10 +268,18 @@ export function CapabilityPublishWizardModal({
     setErrorMsg('');
   };
 
+  const trimmedCapId = capIdInput.trim();
+  const isCapIdValid =
+    !trimmedCapId ||
+    (/^[A-Za-z0-9._-]+$/.test(trimmedCapId) &&
+      !trimmedCapId.includes('..') &&
+      trimmedCapId.length <= 64);
+
   const canProceedToStep3 = Boolean(
     selectedAsset &&
       nameInput.trim() &&
       versionInput.trim() &&
+      isCapIdValid &&
       previewData &&
       previewData.lint_report.passed_hard_gate &&
       (previewData.lint_report.warn_count === 0 || confirmWarnLint || autoSanitize)
@@ -519,10 +528,21 @@ export function CapabilityPublishWizardModal({
                   <input
                     value={capIdInput}
                     onChange={(e) => setCapIdInput(e.target.value)}
-                    placeholder={`${selectedAsset.cap_type}_...`}
+                    placeholder={
+                      previewData?.suggested_cap_id
+                        ? `留空自动生成：${previewData.suggested_cap_id}`
+                        : `${selectedAsset.cap_type}_...（仅限英文/数字/_/-）`
+                    }
                     disabled={Boolean(initialAsset?.cap_id)}
-                    className="w-full px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] font-mono disabled:opacity-60"
+                    className={`w-full px-3 py-1.5 rounded-xl border bg-[var(--bg-primary)] font-mono disabled:opacity-60 ${
+                      isCapIdValid ? 'border-[var(--border-subtle)]' : 'border-rose-500 text-rose-500'
+                    }`}
                   />
+                  {!isCapIdValid && (
+                    <p className="text-[10px] text-rose-500">
+                      能力 ID 仅支持英文字母、数字、点(.)、下划线(_)和连字符(-)，不可包含中文、空格或 ..（长度 ≤ 64）
+                    </p>
+                  )}
                 </div>
                 <div className="space-y-1">
                   <label className="text-[11px] font-medium text-[var(--fg-secondary)]">业务领域 (domain)</label>
@@ -683,6 +703,9 @@ export function CapabilityPublishWizardModal({
                 <div className="grid grid-cols-2 gap-2 text-[11px] text-[var(--fg-secondary)]">
                   <div>类型：{CAP_TYPE_LABELS[selectedAsset.cap_type] || selectedAsset.cap_type}</div>
                   <div>名称：{nameInput}</div>
+                  <div className="font-mono">
+                    能力 ID：{trimmedCapId || previewData?.suggested_cap_id || '自动生成'}
+                  </div>
                   <div>领域：{domainInput}</div>
                   <div>版本：v{versionInput}</div>
                 </div>
