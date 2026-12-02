@@ -22,6 +22,7 @@ from ...schema.master_edge_schema import (
     EdgeCapabilityFeedbackRequest,
     LocalCapSubscribeRequest,
     LocalConnectMasterRequest,
+    LocalDistillDescriptionRequest,
     LocalMarketApplyRequest,
     LocalPublishPreviewRequest,
     LocalPublishPushRequest,
@@ -538,7 +539,33 @@ async def preview_local_asset_package(payload: LocalPublishPreviewRequest) -> di
         name=str(packaged.get("name") or payload.local_id),
         local_id=payload.local_id,
     )
+
+    from ...service.master.description_distiller import distill_description_with_llm
+
+    distilled_desc, distill_source = await distill_description_with_llm(
+        str(packaged.get("description") or ""),
+        cap_type=payload.cap_type,
+        name=str(packaged.get("name") or payload.local_id),
+        meta=packaged.get("sanitized_meta") if isinstance(packaged.get("sanitized_meta"), dict) else {},
+    )
+    packaged["distilled_description"] = distilled_desc
+    packaged["distill_source"] = distill_source
     return {"success": True, "data": packaged}
+
+
+@router.post("/publisher/distill-description")
+async def distill_local_asset_description(payload: LocalDistillDescriptionRequest) -> dict[str, Any]:
+    """将能力介绍、System Prompt 或口径 Markdown 提炼为简洁可读的市场自然语言描述。"""
+    from ...service.master.description_distiller import distill_description_with_llm
+
+    summary, source = await distill_description_with_llm(
+        payload.raw_description,
+        cap_type=payload.cap_type,
+        name=payload.name or payload.local_id,
+        domain=payload.domain,
+        meta=payload.sanitized_meta,
+    )
+    return {"success": True, "data": {"distilled_description": summary, "source": source}}
 
 
 async def _execute_publish_push(

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import {
   ShieldCheck,
   Lock,
@@ -12,6 +12,10 @@ import {
   Upload,
   ThumbsUp,
   ThumbsDown,
+  Search,
+  X,
+  Info,
+  RotateCcw,
 } from 'lucide-react';
 import { apiFetch } from '@/utils/apiClient';
 import { useAgentHubRole } from '@/utils/roleAccess';
@@ -36,14 +40,48 @@ interface EdgeStatusData {
   agenthub_role: string;
 }
 
+interface CatalogDependencyItem {
+  cap_id?: string;
+  cap_type?: string;
+  version?: string;
+}
+
 interface CatalogItem {
   cap_id: string;
   cap_type: string;
   name: string;
   domain: string;
   description: string;
+  summary?: string;
+  full_description?: string;
+  dependencies?: CatalogDependencyItem[];
   published_version: string;
   entitlement_status: string;
+}
+
+const CAP_TYPE_LABELS: Record<string, string> = {
+  all: '全部类型',
+  expert: '数字专家',
+  skill: '技能包',
+  schema: '数据结构',
+  kb: '知识库',
+  wiki: 'Wiki',
+  mcp: 'MCP',
+  runbook: '运维剧本',
+};
+
+function cleanPlainCardSummary(item: CatalogItem): string {
+  const preferred = (item.summary || '').trim();
+  if (preferred) return preferred;
+  const raw = (item.description || '').trim();
+  if (!raw) return '已通过主控 Test Gate 合规校验，可用于工作区按需挂载。';
+  const cleaned = raw
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`([^`\n]{1,80})`/g, '$1')
+    .replace(/[`*#>_]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned.length > 160 ? `${cleaned.slice(0, 157)}...` : cleaned;
 }
 
 /**
@@ -65,6 +103,59 @@ export function CapabilityMarketView() {
   const [feedbackComment, setFeedbackComment] = useState('');
   const [feedbackRating, setFeedbackRating] = useState<1 | -1>(1);
   const [busy, setBusy] = useState(false);
+
+  // 市场搜索与多维筛选状态
+  const [searchQuery, setSearchQuery] = useState('');
+  const [typeFilter, setTypeFilter] = useState<string>('all');
+  const [domainFilter, setDomainFilter] = useState<string>('all');
+  const [authFilter, setAuthFilter] = useState<string>('all');
+  const [detailTargetCap, setDetailTargetCap] = useState<CatalogItem | null>(null);
+
+  const availableDomains = useMemo(() => {
+    const set = new Set<string>();
+    catalog.forEach((item) => {
+      const d = (item.domain || 'general').trim();
+      if (d) set.add(d);
+    });
+    return Array.from(set).sort();
+  }, [catalog]);
+
+  const typeCounts = useMemo(() => {
+    const counts: Record<string, number> = { all: catalog.length };
+    catalog.forEach((item) => {
+      const t = item.cap_type || 'other';
+      counts[t] = (counts[t] || 0) + 1;
+    });
+    return counts;
+  }, [catalog]);
+
+  const filteredCatalog = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return catalog.filter((item) => {
+      if (typeFilter !== 'all' && item.cap_type !== typeFilter) return false;
+      if (domainFilter !== 'all' && (item.domain || 'general') !== domainFilter) return false;
+      if (authFilter !== 'all' && item.entitlement_status !== authFilter) return false;
+      if (!q) return true;
+      const haystack = [
+        item.name,
+        item.cap_id,
+        item.domain,
+        item.cap_type,
+        item.summary || '',
+        item.description || '',
+        item.full_description || '',
+      ]
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(q);
+    });
+  }, [catalog, searchQuery, typeFilter, domainFilter, authFilter]);
+
+  const hasActiveFilter =
+    searchQuery.trim() !== '' ||
+    typeFilter !== 'all' ||
+    domainFilter !== 'all' ||
+    authFilter !== 'all';
 
   useEffect(() => {
     if (!roleLoaded) return;
@@ -405,67 +496,197 @@ export function CapabilityMarketView() {
                 )}
               </form>
             ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                {catalog.length === 0 ? (
-                  <div className="col-span-2 p-6 rounded-2xl border border-[var(--border-subtle)] bg-[var(--card-bg)] text-xs text-center text-[var(--fg-secondary)]">
-                    当前可见域内暂无已通过测试发布的能力
-                  </div>
-                ) : (
-                  catalog.map((item) => (
-                    <div
-                      key={item.cap_id}
-                      className="p-4 rounded-2xl border border-[var(--border-subtle)] bg-[var(--card-bg)] flex flex-col justify-between gap-3 text-xs"
-                    >
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-semibold text-sm">{item.name}</span>
-                          <span className="px-2 py-0.5 rounded border border-[var(--border-subtle)] font-mono text-[10px]">
-                            {item.cap_type} · v{item.published_version}
-                          </span>
-                        </div>
-                        <div className="text-[11px] text-[var(--fg-secondary)]">
-                          领域：{item.domain} · {item.description || '已通过主控 Test Gate 校验'}
-                        </div>
-                      </div>
-                      <div className="flex items-center justify-between pt-2 border-t border-[var(--border-subtle)]">
-                        <span className="text-[11px] text-[var(--fg-secondary)]">
-                          授权状态：{item.entitlement_status}
-                        </span>
-                        {item.entitlement_status === 'ACTIVE' ? (
-                          <div className="flex items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setFeedbackTargetCap(item);
-                                setFeedbackRating(1);
-                                setFeedbackComment('');
-                              }}
-                              className="px-2 py-0.5 rounded-lg border border-[var(--border-subtle)] text-[11px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] flex items-center gap-1"
-                              title="向主控与能力开发者发送使用评价"
-                            >
-                              <ThumbsUp className="w-3 h-3" />
-                              <span>评价</span>
-                            </button>
-                            <span className="text-emerald-500 font-medium flex items-center gap-1">
-                              <CheckCircle2 className="w-3.5 h-3.5" />
-                              <span>已授权</span>
-                            </span>
-                          </div>
-                        ) : item.entitlement_status === 'PENDING' ? (
-                          <span className="text-amber-500 font-medium">审批中</span>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => handleSubscribeCap(item.cap_id)}
-                            className="px-3 py-1 rounded-lg bg-[var(--fg-primary)] text-[var(--bg-primary)] font-medium"
-                          >
-                            申请使用
-                          </button>
-                        )}
-                      </div>
+              <div className="space-y-3">
+                {/* 市场搜索与多维筛选工具栏 */}
+                <div className="p-3.5 rounded-2xl border border-[var(--border-subtle)] bg-[var(--card-bg)] space-y-2.5 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="relative flex-1 min-w-[220px]">
+                      <Search className="w-3.5 h-3.5 text-[var(--fg-secondary)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        value={searchQuery}
+                        onChange={(e) => setSearchQuery(e.target.value)}
+                        placeholder="搜索能力名称、ID、业务领域或用途关键词..."
+                        className="w-full pl-8 pr-7 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] text-[var(--fg-primary)]"
+                      />
+                      {searchQuery && (
+                        <button
+                          type="button"
+                          onClick={() => setSearchQuery('')}
+                          aria-label="清空搜索"
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
-                  ))
-                )}
+
+                    <select
+                      value={domainFilter}
+                      onChange={(e) => setDomainFilter(e.target.value)}
+                      className="px-2.5 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] text-[var(--fg-primary)]"
+                    >
+                      <option value="all">全部领域 ({catalog.length})</option>
+                      {availableDomains.map((d) => (
+                        <option key={d} value={d}>
+                          领域：{d}
+                        </option>
+                      ))}
+                    </select>
+
+                    <select
+                      value={authFilter}
+                      onChange={(e) => setAuthFilter(e.target.value)}
+                      className="px-2.5 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] text-[var(--fg-primary)]"
+                    >
+                      <option value="all">全部授权状态</option>
+                      <option value="ACTIVE">已授权</option>
+                      <option value="PENDING">审批中</option>
+                      <option value="NONE">未申请</option>
+                    </select>
+
+                    {hasActiveFilter && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSearchQuery('');
+                          setTypeFilter('all');
+                          setDomainFilter('all');
+                          setAuthFilter('all');
+                        }}
+                        className="px-2.5 py-1.5 rounded-xl border border-[var(--border-subtle)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] flex items-center gap-1"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        <span>重置</span>
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {Object.entries(CAP_TYPE_LABELS).map(([tKey, tLabel]) => {
+                        const cnt = typeCounts[tKey] || 0;
+                        if (tKey !== 'all' && cnt === 0) return null;
+                        const active = typeFilter === tKey;
+                        return (
+                          <button
+                            key={tKey}
+                            type="button"
+                            onClick={() => setTypeFilter(tKey)}
+                            className={`px-2.5 py-1 rounded-lg border text-[11px] transition-colors ${
+                              active
+                                ? 'bg-[var(--fg-primary)] text-[var(--bg-primary)] border-transparent font-medium'
+                                : 'border-[var(--border-subtle)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]'
+                            }`}
+                          >
+                            {tLabel} ({cnt})
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <span className="text-[11px] text-[var(--fg-secondary)] font-mono">
+                      显示 {filteredCatalog.length} / {catalog.length} 项
+                    </span>
+                  </div>
+                </div>
+
+                {/* 能力卡片网格 */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {catalog.length === 0 ? (
+                    <div className="col-span-2 p-6 rounded-2xl border border-[var(--border-subtle)] bg-[var(--card-bg)] text-xs text-center text-[var(--fg-secondary)]">
+                      当前可见域内暂无已通过测试发布的能力
+                    </div>
+                  ) : filteredCatalog.length === 0 ? (
+                    <div className="col-span-2 p-6 rounded-2xl border border-dashed border-[var(--border-subtle)] bg-[var(--card-bg)] text-xs text-center space-y-2 text-[var(--fg-secondary)]">
+                      <div>未找到符合当前搜索或筛选条件的能力</div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSearchQuery('');
+                          setTypeFilter('all');
+                          setDomainFilter('all');
+                          setAuthFilter('all');
+                        }}
+                        className="px-3 py-1 rounded-lg border border-[var(--border-subtle)] text-[var(--fg-primary)] hover:bg-[var(--surface-hover)]"
+                      >
+                        清空全部筛选条件
+                      </button>
+                    </div>
+                  ) : (
+                    filteredCatalog.map((item) => {
+                      const summaryText = cleanPlainCardSummary(item);
+                      return (
+                        <div
+                          key={item.cap_id}
+                          className="p-4 rounded-2xl border border-[var(--border-subtle)] bg-[var(--card-bg)] flex flex-col justify-between gap-3 text-xs hover:border-[var(--fg-secondary)]/50 transition-colors"
+                        >
+                          <div className="space-y-2">
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="space-y-0.5 min-w-0">
+                                <div className="font-semibold text-sm truncate">{item.name}</div>
+                                <div className="text-[11px] text-[var(--fg-secondary)] font-mono truncate">
+                                  领域：{item.domain || 'general'} · {item.cap_id}
+                                </div>
+                              </div>
+                              <span className="px-2 py-0.5 rounded border border-[var(--border-subtle)] font-mono text-[10px] shrink-0">
+                                {CAP_TYPE_LABELS[item.cap_type] || item.cap_type} · v{item.published_version}
+                              </span>
+                            </div>
+                            <p className="text-xs leading-relaxed text-[var(--fg-secondary)] line-clamp-3">
+                              {summaryText}
+                            </p>
+                          </div>
+                          <div className="flex items-center justify-between pt-2 border-t border-[var(--border-subtle)]">
+                            <div className="flex items-center gap-2">
+                              <span className="text-[11px] text-[var(--fg-secondary)]">
+                                授权：{item.entitlement_status}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setDetailTargetCap(item)}
+                                className="px-2 py-0.5 rounded-lg border border-[var(--border-subtle)] text-[11px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] flex items-center gap-1"
+                              >
+                                <Info className="w-3 h-3" />
+                                <span>详情</span>
+                              </button>
+                            </div>
+                            {item.entitlement_status === 'ACTIVE' ? (
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setFeedbackTargetCap(item);
+                                    setFeedbackRating(1);
+                                    setFeedbackComment('');
+                                  }}
+                                  className="px-2 py-0.5 rounded-lg border border-[var(--border-subtle)] text-[11px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] flex items-center gap-1"
+                                  title="向主控与能力开发者发送使用评价"
+                                >
+                                  <ThumbsUp className="w-3 h-3" />
+                                  <span>评价</span>
+                                </button>
+                                <span className="text-emerald-500 font-medium flex items-center gap-1">
+                                  <CheckCircle2 className="w-3.5 h-3.5" />
+                                  <span>已授权</span>
+                                </span>
+                              </div>
+                            ) : item.entitlement_status === 'PENDING' ? (
+                              <span className="text-amber-500 font-medium">审批中</span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => handleSubscribeCap(item.cap_id)}
+                                className="px-3 py-1 rounded-lg bg-[var(--fg-primary)] text-[var(--bg-primary)] font-medium"
+                              >
+                                申请使用
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
               </div>
             )}
 
@@ -552,6 +773,95 @@ export function CapabilityMarketView() {
               setViewMode('publisher');
             }}
           />
+
+          {detailTargetCap && (
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+              <div
+                className="w-full max-w-2xl max-h-[84vh] flex flex-col rounded-2xl border border-[var(--border-subtle)] bg-[var(--card-bg)] text-[var(--fg-primary)] shadow-2xl overflow-hidden"
+                style={{ opacity: 1 }}
+              >
+                <div className="flex items-start justify-between gap-3 px-5 py-3.5 border-b border-[var(--border-subtle)]">
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-sm font-semibold">{detailTargetCap.name}</h3>
+                      <span className="px-2 py-0.5 rounded border border-[var(--border-subtle)] font-mono text-[10px]">
+                        {CAP_TYPE_LABELS[detailTargetCap.cap_type] || detailTargetCap.cap_type} · v
+                        {detailTargetCap.published_version}
+                      </span>
+                    </div>
+                    <div className="text-[11px] font-mono text-[var(--fg-secondary)]">
+                      {detailTargetCap.cap_id} · 领域：{detailTargetCap.domain || 'general'} · 授权状态：
+                      {detailTargetCap.entitlement_status}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setDetailTargetCap(null)}
+                    className="p-1 rounded-lg hover:bg-[var(--surface-hover)] text-[var(--fg-secondary)]"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
+                  <div className="p-3 rounded-xl border border-emerald-500/30 bg-emerald-500/10 space-y-1">
+                    <div className="text-[11px] font-semibold text-emerald-500">核心摘要（自然语言简介）</div>
+                    <p className="leading-relaxed text-[var(--fg-primary)]">
+                      {cleanPlainCardSummary(detailTargetCap)}
+                    </p>
+                  </div>
+
+                  {detailTargetCap.dependencies && detailTargetCap.dependencies.length > 0 && (
+                    <div className="space-y-1.5">
+                      <div className="text-[11px] font-semibold text-[var(--fg-secondary)]">联动关联依赖</div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {detailTargetCap.dependencies.map((dep, idx) => (
+                          <span
+                            key={`${dep.cap_id || idx}`}
+                            className="px-2 py-0.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-primary)] font-mono text-[11px]"
+                          >
+                            {dep.cap_type || 'cap'}:{dep.cap_id}
+                            {dep.version ? `@v${dep.version}` : ''}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-semibold text-[var(--fg-secondary)]">完整业务规范与详细说明</div>
+                    <pre className="p-3.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] text-[11px] whitespace-pre-wrap break-words leading-relaxed font-sans max-h-72 overflow-y-auto">
+                      {detailTargetCap.full_description || detailTargetCap.description || '暂无更多详细说明'}
+                    </pre>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-end gap-2 px-5 py-3 border-t border-[var(--border-subtle)]">
+                  <button
+                    type="button"
+                    onClick={() => setDetailTargetCap(null)}
+                    className="px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] hover:bg-[var(--surface-hover)] text-xs"
+                  >
+                    关闭
+                  </button>
+                  {detailTargetCap.entitlement_status !== 'ACTIVE' &&
+                    detailTargetCap.entitlement_status !== 'PENDING' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const targetId = detailTargetCap.cap_id;
+                          setDetailTargetCap(null);
+                          handleSubscribeCap(targetId);
+                        }}
+                        className="px-4 py-1.5 rounded-xl bg-[var(--fg-primary)] text-[var(--bg-primary)] font-semibold text-xs"
+                      >
+                        立即申请使用
+                      </button>
+                    )}
+                </div>
+              </div>
+            </div>
+          )}
         </>
       )}
     </div>

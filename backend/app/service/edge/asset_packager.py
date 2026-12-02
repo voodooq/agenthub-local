@@ -449,6 +449,16 @@ class EdgeAssetPackager:
         except Exception as exc:
             logger.debug(f"[AssetPackager] 扫描 MCP 服务跳过: {exc}")
 
+        from ..master.description_distiller import distill_natural_description
+
+        for item in assets:
+            item["distilled_description"] = distill_natural_description(
+                str(item.get("description") or ""),
+                cap_type=str(item.get("cap_type") or ""),
+                name=str(item.get("name") or ""),
+                domain=str(item.get("domain") or "general"),
+            )
+
         return assets
 
     @classmethod
@@ -512,11 +522,21 @@ class EdgeAssetPackager:
             artifact_sha256 = _sha256_file(bundle_path)
             artifact_size_bytes = bundle_path.stat().st_size
 
+        from ..master.description_distiller import distill_natural_description
+
+        distilled_desc = distill_natural_description(
+            default_desc,
+            cap_type=cap_type,
+            name=default_name,
+            meta=sanitized_meta,
+        )
+
         return {
             "cap_type": cap_type,
             "local_id": local_id,
             "name": default_name,
             "description": default_desc,
+            "distilled_description": distilled_desc,
             "version": clean_ver,
             "sanitized_meta": sanitized_meta,
             "readonly_conn_secret": readonly_conn_secret,

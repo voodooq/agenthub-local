@@ -841,6 +841,8 @@ class MarketGateService:
         )
 
     async def list_visible_catalog(self, node: dict[str, Any]) -> list[dict[str, Any]]:
+        from .description_distiller import distill_natural_description
+
         await self.assert_market_approved(node)
         try:
             scope_domains = json.loads(node.get("catalog_scope_json") or "[]")
@@ -854,6 +856,25 @@ class MarketGateService:
             ent = ent_map.get(str(it["cap_id"]))
             it["entitlement_status"] = ent["status"] if ent else "NONE"
             it["granted_version"] = ent["granted_version"] if ent else ""
+            try:
+                meta = json.loads(it.get("sanitized_meta_json") or "{}")
+            except (json.JSONDecodeError, TypeError):
+                meta = {}
+            raw_desc = str(it.get("description") or "").strip()
+            full_desc = str(
+                meta.get("full_description") or meta.get("description") or raw_desc
+            ).strip()
+            it["full_description"] = full_desc
+            it["summary"] = distill_natural_description(
+                raw_desc or full_desc,
+                cap_type=str(it.get("cap_type") or ""),
+                name=str(it.get("name") or ""),
+                domain=str(it.get("domain") or "general"),
+                meta=meta if isinstance(meta, dict) else {},
+            )
+            deps = meta.get("dependencies") if isinstance(meta, dict) else None
+            if isinstance(deps, list):
+                it["dependencies"] = deps
         return items
 
     async def apply_capability(self, node: dict[str, Any], cap_id: str, reason: str) -> dict[str, Any]:

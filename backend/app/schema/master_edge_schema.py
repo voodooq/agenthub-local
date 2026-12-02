@@ -275,3 +275,15 @@ class RunbookSpec(BaseModel):
     ssh_ops_spec: RunbookSshOpsSpec | None = None
 
 
+class LocalDistillDescriptionRequest(BaseModel):
+    """本地能力介绍自然语言提炼请求。"""
+
+    cap_type: str = Field(..., min_length=1, max_length=32)
+    local_id: str = Field(default="", max_length=128)
+    name: str = Field(default="", max_length=120)
+    domain: str = Field(default="general", max_length=64)
+    raw_description: str = Field(default="", max_length=32000)
+    sanitized_meta: dict[str, Any] = Field(default_factory=dict)
+
+
+

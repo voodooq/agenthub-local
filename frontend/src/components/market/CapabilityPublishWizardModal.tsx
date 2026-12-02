@@ -30,6 +30,7 @@ export interface LocalPublishableAsset {
   name: string;
   domain: string;
   description: string;
+  distilled_description?: string;
   ownership?: string;
   current_version?: string;
   has_secret: boolean;
@@ -60,6 +61,8 @@ interface PreviewPackageData {
   local_id: string;
   name: string;
   description: string;
+  distilled_description?: string;
+  distill_source?: 'llm' | 'rule';
   version: string;
   suggested_cap_id?: string;
   sanitized_meta: Record<string, unknown>;
@@ -146,6 +149,9 @@ export function CapabilityPublishWizardModal({
   const [previewing, setPreviewing] = useState(false);
   const [previewData, setPreviewData] = useState<PreviewPackageData | null>(null);
   const [showMetaJson, setShowMetaJson] = useState(false);
+  const [distillingDesc, setDistillingDesc] = useState(false);
+  const [descSourceTag, setDescSourceTag] = useState<'llm' | 'rule' | ''>('');
+  const descEditedRef = React.useRef(false);
 
   const [runTestGate, setRunTestGate] = useState(true);
   const [publishImmediately, setPublishImmediately] = useState(false);
@@ -181,13 +187,19 @@ export function CapabilityPublishWizardModal({
             setCapIdInput(initialAsset.cap_id || '');
             setNameInput(initialAsset.name || matched.name);
             setDomainInput(initialAsset.domain || matched.domain || 'general');
-            setDescInput(initialAsset.description || matched.description || '');
+            descEditedRef.current = false;
+            setDescSourceTag('');
+            setDescInput(
+              matched.distilled_description || initialAsset.description || matched.description || ''
+            );
             setVersionInput(initialAsset.version || suggestNextVersion(matched.current_version));
             setStep(2);
           } else if (initialAsset.cap_id) {
             setCapIdInput(initialAsset.cap_id);
             setNameInput(initialAsset.name || initialAsset.cap_id);
             setDomainInput(initialAsset.domain || 'general');
+            descEditedRef.current = false;
+            setDescSourceTag('');
             setDescInput(initialAsset.description || '');
             setVersionInput(initialAsset.version || '1.0.1');
           }
@@ -216,6 +228,8 @@ export function CapabilityPublishWizardModal({
     setConfirmWarnLint(false);
     setIncludeSecret(false);
     setPublishImmediately(autoPublishAllowed);
+    descEditedRef.current = false;
+    setDescSourceTag('');
     loadAssets();
   }, [open, autoPublishAllowed, loadAssets]);
 
@@ -249,6 +263,12 @@ export function CapabilityPublishWizardModal({
         const json = await res.json().catch(() => ({}));
         if (res.ok && json.success) {
           setPreviewData(json.data);
+          if (!descEditedRef.current && json.data?.distilled_description) {
+            setDescInput(String(json.data.distilled_description));
+            if (json.data?.distill_source === 'llm' || json.data?.distill_source === 'rule') {
+              setDescSourceTag(json.data.distill_source);
+            }
+          }
         } else {
           setErrorMsg(String(json?.detail || '打包预览与静态扫描失败'));
         }
@@ -260,6 +280,38 @@ export function CapabilityPublishWizardModal({
     },
     [selectedAsset, selectedDeps, domainInput, versionInput, autoSanitize, includeSecret]
   );
+
+  const handleDistillDescription = async () => {
+    if (!selectedAsset) return;
+    setDistillingDesc(true);
+    setErrorMsg('');
+    try {
+      const res = await apiFetch('/api/v1/edge/publisher/distill-description', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          cap_type: selectedAsset.cap_type,
+          local_id: selectedAsset.local_id,
+          name: nameInput.trim() || selectedAsset.name,
+          domain: domainInput.trim() || 'general',
+          raw_description: selectedAsset.description || descInput,
+          sanitized_meta: previewData?.sanitized_meta || {},
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (res.ok && json.success && json.data?.distilled_description) {
+        descEditedRef.current = false;
+        setDescInput(String(json.data.distilled_description));
+        setDescSourceTag(json.data.source === 'llm' ? 'llm' : 'rule');
+      } else {
+        setErrorMsg(String(json?.detail || '自然语言简介提炼失败'));
+      }
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : '简介提炼请求失败');
+    } finally {
+      setDistillingDesc(false);
+    }
+  };
 
   useEffect(() => {
     if (open && step === 2 && selectedAsset) {
@@ -281,7 +333,9 @@ export function CapabilityPublishWizardModal({
     }
     setNameInput(asset.name);
     setDomainInput(asset.domain || 'general');
-    setDescInput(asset.description || '');
+    descEditedRef.current = false;
+    setDescSourceTag('');
+    setDescInput(asset.distilled_description || asset.description || '');
     setVersionInput(
       initialAsset?.version || (asset.current_version ? asset.current_version : '1.0.0')
     );
@@ -554,7 +608,7 @@ export function CapabilityPublishWizardModal({
                           </span>
                         </div>
                         <p className="text-[11px] text-[var(--fg-secondary)] line-clamp-2">
-                          {asset.description || asset.local_id}
+                          {asset.distilled_description || asset.description || asset.local_id}
                         </p>
                         {asset.dependencies.length > 0 && (
                           <div className="text-[10px] text-emerald-600 dark:text-emerald-400">
@@ -657,19 +711,43 @@ export function CapabilityPublishWizardModal({
               </div>
 
               <div className="space-y-1">
-                <div className="flex items-center justify-between">
-                  <label className="text-[11px] font-medium text-[var(--fg-secondary)]">能力介绍与变更日志</label>
-                  {descInput.trim().length > 980 && (
-                    <span className="text-[10px] text-amber-500">
-                      当前介绍 {descInput.trim().length} 字，将自动摘要至市场卡片并在元数据中保留全文
-                    </span>
-                  )}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <label className="text-[11px] font-medium text-[var(--fg-secondary)]">
+                      市场展示简介（自然语言）与变更日志
+                    </label>
+                    {descSourceTag && (
+                      <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-500 text-[10px]">
+                        {descSourceTag === 'llm' ? 'AI 已提炼自然语言' : '已自动清洗摘要'}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {descInput.trim().length > 980 && (
+                      <span className="text-[10px] text-amber-500">
+                        当前介绍 {descInput.trim().length} 字，将自动摘要至市场卡片并在元数据中保留全文
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      disabled={distillingDesc || previewing}
+                      onClick={handleDistillDescription}
+                      className="px-2 py-0.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-emerald-500 hover:bg-emerald-500/15 text-[11px] flex items-center gap-1 disabled:opacity-50"
+                    >
+                      <Sparkles className={`w-3 h-3 ${distillingDesc ? 'animate-spin' : ''}`} />
+                      <span>{distillingDesc ? '提炼中...' : 'AI 提炼自然语言简介'}</span>
+                    </button>
+                  </div>
                 </div>
                 <textarea
                   rows={3}
                   value={descInput}
-                  onChange={(e) => setDescInput(e.target.value)}
-                  placeholder="简要描述能力适用场景（支持多行，长文本将自动摘要至卡片并保留完整元数据）"
+                  onChange={(e) => {
+                    descEditedRef.current = true;
+                    setDescSourceTag('');
+                    setDescInput(e.target.value);
+                  }}
+                  placeholder="简要描述能力适用场景（将作为能力市场卡片介绍，建议保持通顺简洁的自然语言）"
                   className="w-full px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] mb-1.5 resize-y"
                 />
                 <input
