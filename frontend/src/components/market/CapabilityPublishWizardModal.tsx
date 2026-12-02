@@ -428,7 +428,7 @@ export function CapabilityPublishWizardModal({
                   ))}
                 </div>
                 <span className="text-[11px] text-[var(--fg-secondary)]">
-                  共发现 {filteredAssets.length} 项非托管本地资产
+                  共发现 {filteredAssets.length} 项自建可发布资产（已自动过滤系统自带与托管资产）
                 </span>
               </div>
 
@@ -436,7 +436,7 @@ export function CapabilityPublishWizardModal({
                 <div className="py-10 text-center text-[var(--fg-secondary)]">正在扫描本地工作区与资产库...</div>
               ) : filteredAssets.length === 0 ? (
                 <div className="py-10 text-center rounded-xl border border-dashed border-[var(--border-subtle)] text-[var(--fg-secondary)]">
-                  暂无符合条件的本地非托管资产（主控下发的托管只读资产不可反向重发）
+                  暂无符合条件的自建本地资产（系统默认内置专家/技能/MCP 及主控下发只读托管资产无需上传）
                 </div>
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">

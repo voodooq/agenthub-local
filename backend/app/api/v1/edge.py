@@ -487,20 +487,33 @@ async def preview_local_asset_package(payload: LocalPublishPreviewRequest) -> di
 @router.post("/publisher/push")
 async def push_local_asset_to_master(payload: LocalPublishPushRequest) -> dict[str, Any]:
     """一键打包、静扫描校验、上传二进制包并推送草稿/版本至远程主控市场。"""
-    from ...service.edge.asset_packager import edge_asset_packager
+    from ...service.edge.asset_packager import (
+        _is_builtin_mcp,
+        _is_builtin_skill,
+        edge_asset_packager,
+    )
 
     pushed_deps: list[dict[str, Any]] = []
-    # 若连带勾选了专家关联依赖，先按非 expert 类型逐个推送，确保线上具备依赖记录
+    # 若连带勾选了专家关联依赖，先按非 expert 类型逐个推送，确保线上具备依赖记录（跳过系统内置默认技能与 MCP）
     for dep in payload.dependencies:
         if dep.cap_type == "expert":
             continue
-        dep_pkg = await edge_asset_packager.package_local_asset(
-            cap_type=dep.cap_type,
-            local_id=dep.local_id,
-            version=dep.version,
-            auto_sanitize=payload.auto_sanitize,
-            include_secret=payload.include_secret,
-        )
+        if dep.cap_type == "skill" and _is_builtin_skill(dep.local_id):
+            continue
+        if dep.cap_type == "mcp" and _is_builtin_mcp(dep.local_id):
+            continue
+        try:
+            dep_pkg = await edge_asset_packager.package_local_asset(
+                cap_type=dep.cap_type,
+                local_id=dep.local_id,
+                version=dep.version,
+                auto_sanitize=payload.auto_sanitize,
+                include_secret=payload.include_secret,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         try:
             dep_lint = dep_pkg["lint_report"]
             if not dep_lint["passed_hard_gate"]:
@@ -576,14 +589,19 @@ async def push_local_asset_to_master(payload: LocalPublishPushRequest) -> dict[s
         main_pkg: dict[str, Any] = {}
     else:
         local_id = payload.local_id.strip() or (payload.cap_id or "").strip()
-        main_pkg = await edge_asset_packager.package_local_asset(
-            cap_type=payload.cap_type,
-            local_id=local_id,
-            version=payload.version,
-            auto_sanitize=payload.auto_sanitize,
-            include_secret=payload.include_secret,
-            dependencies_override=pushed_deps or [d.model_dump() for d in payload.dependencies],
-        )
+        try:
+            main_pkg = await edge_asset_packager.package_local_asset(
+                cap_type=payload.cap_type,
+                local_id=local_id,
+                version=payload.version,
+                auto_sanitize=payload.auto_sanitize,
+                include_secret=payload.include_secret,
+                dependencies_override=pushed_deps or [d.model_dump() for d in payload.dependencies],
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         lint = main_pkg["lint_report"]
         if not lint["passed_hard_gate"]:
             _cleanup_staging_file(str(main_pkg.get("bundle_path") or ""))

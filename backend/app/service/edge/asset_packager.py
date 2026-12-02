@@ -82,6 +82,98 @@ _SKILL_SKIP_FILES: frozenset[str] = frozenset({".env", ".env.local", ".DS_Store"
 _TEXT_EXTENSIONS: frozenset[str] = frozenset({".md", ".txt", ".py", ".ts", ".js", ".json", ".yaml", ".yml", ".sql"})
 _SENSITIVE_ENV_KEYS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "AUTH")
 
+# 系统默认预置内置技能与 MCP 兜底黑名单（无需作为个人资产上传至主控能力市场）
+_BUILTIN_DEFAULT_SKILL_NAMES: frozenset[str] = frozenset(
+    {
+        "brand-visual-design",
+        "code-architecture-review",
+        "deep-research",
+        "diagnosing-bugs",
+        "excel-data-suite",
+        "extension-creator",
+        "generative-ui",
+        "interactive-slides",
+        "knowledge-base-master",
+        "mail-assistant",
+        "office-ppt",
+        "regulation-biz-reconciliation",
+        "spec-architect",
+        "tdd",
+        "ui-ux-design-pro",
+        "windows-system-operator",
+    }
+)
+_BUILTIN_DEFAULT_MCP_NAMES: frozenset[str] = frozenset(
+    {
+        "playwright-cdp",
+        "filesystem-example",
+        "fencing-gantt-mcp",
+        "nvidia-app",
+    }
+)
+
+
+def _get_builtin_skill_names() -> set[str]:
+    """收集全部系统默认预置技能 ID（结合 Bundle 内置目录与静态兜底集合）。"""
+    names: set[str] = set(_BUILTIN_DEFAULT_SKILL_NAMES)
+    try:
+        from ...core.runtime_paths import get_bundle_root
+        from ...extensions.skill_loader import DEPRECATED_OLD_SKILL_IDS, SkillLoader
+
+        names.update(SkillLoader.BUILTIN_IDS)
+        names.update(DEPRECATED_OLD_SKILL_IDS)
+        bundle_skills = get_bundle_root() / "skills"
+        if bundle_skills.is_dir():
+            for child in bundle_skills.iterdir():
+                if child.is_dir():
+                    names.add(child.name)
+    except Exception:
+        pass
+    return names
+
+
+def _is_builtin_skill(skill_name: str, *, skill_record: dict[str, Any] | None = None) -> bool:
+    """判断技能是否为系统默认自带或主控托管技能（仅工作区重写 is_override 时允许例外）。"""
+    clean_name = (skill_name or "").strip()
+    if not clean_name:
+        return True
+    if skill_record:
+        if skill_record.get("managed_by_master") or ".managed_skills" in str(skill_record.get("file_path") or ""):
+            return True
+        if skill_record.get("is_builtin") and not skill_record.get("is_override"):
+            return True
+        if clean_name in _get_builtin_skill_names() and not skill_record.get("is_override"):
+            return True
+        return False
+    return clean_name in _get_builtin_skill_names()
+
+
+def _get_builtin_mcp_names() -> set[str]:
+    """收集系统默认预置/示例 MCP 服务名称（结合 Bundle 默认模板与静态兜底集合）。"""
+    names: set[str] = set(_BUILTIN_DEFAULT_MCP_NAMES)
+    try:
+        from ...core.runtime_paths import get_bundle_root
+        from ...extensions.mcp_manager import extract_mcp_servers_map
+
+        tpl_path = get_bundle_root() / "mcp_servers.json"
+        if tpl_path.is_file():
+            raw = json.loads(tpl_path.read_text(encoding="utf-8"))
+            names.update(extract_mcp_servers_map(raw).keys())
+    except Exception:
+        pass
+    return names
+
+
+def _is_builtin_mcp(srv_name: str, srv_cfg: dict[str, Any] | None = None) -> bool:
+    """判断 MCP 服务是否为系统默认预置示例或主控下发托管服务。"""
+    clean_name = (srv_name or "").strip()
+    if not clean_name:
+        return True
+    if isinstance(srv_cfg, dict):
+        if any(srv_cfg.get(flag) for flag in ("managed_by_master", "is_builtin", "builtin", "is_system")):
+            return True
+    return clean_name in _get_builtin_mcp_names()
+
 
 def _mask_finding_sample(raw: str) -> str:
     s = raw.strip()
@@ -175,11 +267,27 @@ class EdgeAssetPackager:
         """列出本机非托管的可发布资产，自动识别专家关联的技能/知识库/Schema 依赖。"""
         assets: list[dict[str, Any]] = []
 
+        # 先索引可发布的自定义技能（提前排除内置与托管技能，避免作为专家默认联动依赖被一并上传）
+        publishable_skills_by_name: dict[str, dict[str, Any]] = {}
+        try:
+            from ...skills.skill_service import SkillService
+
+            svc = SkillService()
+            for sk in svc.list_all_skills(include_content=False):
+                sk_name = str(sk.get("name") or "").strip()
+                if not sk_name or _is_builtin_skill(sk_name, skill_record=sk):
+                    continue
+                publishable_skills_by_name[sk_name] = sk
+        except Exception as exc:
+            logger.debug(f"[AssetPackager] 扫描技能列表跳过: {exc}")
+
         async with db_manager.get_connection() as conn:
-            # 1. 数字专家（过滤掉主控下发的只读托管专家）
+            # 1. 数字专家（过滤掉主控下发的只读托管专家及系统默认内置 official 专家）
             cur = await conn.execute(
                 "SELECT id, name, description, ownership, skill_ids_json, COALESCE(managed_by_master, 0) AS managed "
-                "FROM agent_profiles WHERE COALESCE(managed_by_master, 0) = 0 ORDER BY updated_at DESC"
+                "FROM agent_profiles "
+                "WHERE COALESCE(managed_by_master, 0) = 0 AND COALESCE(ownership, 'custom') != 'official' "
+                "ORDER BY updated_at DESC"
             )
             experts = [dict(r) for r in await cur.fetchall()]
             for exp in experts:
@@ -190,8 +298,13 @@ class EdgeAssetPackager:
                 except json.JSONDecodeError:
                     skill_ids = []
                 for sid in skill_ids:
-                    if str(sid).strip():
-                        deps.append({"cap_type": "skill", "local_id": str(sid).strip(), "name": str(sid).strip()})
+                    clean_sid = str(sid).strip()
+                    if not clean_sid:
+                        continue
+                    sk_info = publishable_skills_by_name.get(clean_sid)
+                    if _is_builtin_skill(clean_sid, skill_record=sk_info):
+                        continue
+                    deps.append({"cap_type": "skill", "local_id": clean_sid, "name": clean_sid})
 
                 kb_cur = await conn.execute(
                     """
@@ -298,36 +411,28 @@ class EdgeAssetPackager:
                     }
                 )
 
-        # 5. Skills 技能目录（排除主控托管目录）
-        try:
-            from ...skills.skill_service import SkillService
+        # 5. Skills 技能目录（排除主控托管目录及系统默认内置技能）
+        for sk in publishable_skills_by_name.values():
+            assets.append(
+                {
+                    "cap_type": "skill",
+                    "local_id": str(sk["name"]),
+                    "name": str(sk.get("name") or ""),
+                    "domain": "general",
+                    "description": str(sk.get("description") or ""),
+                    "has_secret": False,
+                    "dependencies": [],
+                }
+            )
 
-            svc = SkillService()
-            for sk in svc.list_all_skills(include_content=False):
-                if sk.get("managed_by_master") or ".managed_skills" in str(sk.get("file_path") or ""):
-                    continue
-                assets.append(
-                    {
-                        "cap_type": "skill",
-                        "local_id": str(sk["name"]),
-                        "name": str(sk.get("name") or ""),
-                        "domain": "general",
-                        "description": str(sk.get("description") or ""),
-                        "has_secret": False,
-                        "dependencies": [],
-                    }
-                )
-        except Exception as exc:
-            logger.debug(f"[AssetPackager] 扫描技能列表跳过: {exc}")
-
-        # 6. MCP 工具服务
+        # 6. MCP 工具服务（排除主控托管服务及系统默认内置/示例 MCP）
         try:
             from ...extensions.mcp_manager import extract_mcp_servers_map, mcp_manager
 
             cfg = mcp_manager.load_config()
             srv_map = extract_mcp_servers_map(cfg)
             for srv_name, srv_cfg in srv_map.items():
-                if mcp_manager.is_managed_server(srv_name) or srv_cfg.get("managed_by_master"):
+                if mcp_manager.is_managed_server(srv_name) or _is_builtin_mcp(srv_name, srv_cfg):
                     continue
                 has_sec = bool(srv_cfg.get("headers") or srv_cfg.get("env"))
                 assets.append(
@@ -444,6 +549,8 @@ class EdgeAssetPackager:
         profile = await AgentProfileRepository.get_agent(expert_id)
         if not profile:
             raise FileNotFoundError(f"数字专家不存在: {expert_id}")
+        if str(profile.get("ownership") or "custom") == "official" or int(profile.get("managed_by_master") or 0) == 1:
+            raise ValueError(f"系统默认内置或托管数字专家 [{profile.get('name') or expert_id}] 无需上传至能力市场")
 
         name = str(profile.get("name") or expert_id)
         desc = str(profile.get("description") or "")
@@ -484,6 +591,8 @@ class EdgeAssetPackager:
         skill_dir = svc.resolve_skill_dir(skill_name)
         if not detail or not skill_dir or not skill_dir.is_dir():
             raise FileNotFoundError(f"技能目录不存在: {skill_name}")
+        if _is_builtin_skill(skill_name, skill_record=detail):
+            raise ValueError(f"系统默认内置或托管技能 [{skill_name}] 无需上传至能力市场")
 
         text_map: dict[str, str] = {}
         staging = _get_staging_dir()
@@ -701,6 +810,8 @@ class EdgeAssetPackager:
         cfg = srv_map.get(srv_name)
         if not isinstance(cfg, dict):
             raise FileNotFoundError(f"MCP 服务不存在: {srv_name}")
+        if mcp_manager.is_managed_server(srv_name) or _is_builtin_mcp(srv_name, cfg):
+            raise ValueError(f"系统默认内置或托管 MCP 服务 [{srv_name}] 无需上传至能力市场")
 
         desc = str(cfg.get("description") or "")
         raw_env = dict(cfg.get("env") or {}) if isinstance(cfg.get("env"), dict) else {}
