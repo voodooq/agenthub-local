@@ -117,38 +117,25 @@ class GeminiClient:
         "gpt-oss-120b-medium": "gpt-oss-120b-medium",
     }
 
-    # 模型映射字典：前端展示名映射至官方真实 REST 模型标识
+    # 模型映射字典：仅将前端旧别名映射到真实模型标识，不再把新一代官方模型倒挂降级为已退市旧版
     MODEL_MAP = {
-        "4 Argon": "gemini-2.5-pro",
-        "4 Hydrogen": "gemini-2.5-pro",
-        "Orchestrator (Argon)": "gemini-2.5-pro",
-        "3.1 Pro": "gemini-2.5-pro",
-        "3.8 Flash": "gemini-2.5-flash",
-        "3.5 Flash-Lite": "gemini-2.0-flash-lite",
-        "gemini-4-argon": "gemini-2.5-pro",
-        "gemini-4-argon-high": "gemini-2.5-pro",
-        "gemini-4-argon-medium": "gemini-2.5-pro",
-        "gemini-4-argon-low": "gemini-2.5-pro",
-        "gemini-4-hydrogen": "gemini-2.5-pro",
-        "gemini-4-hydrogen-low": "gemini-2.5-pro",
-        "gemini-4-hydrogen-medium": "gemini-2.5-pro",
-        "gemini-4-hydrogen-high": "gemini-2.5-pro",
-        "gemini-4-hydrogen-xhigh": "gemini-2.5-pro",
-        "gemini-pro-orchestrator-g1-pro": "gemini-2.5-pro",
-        "gemini-4-carbon": "gemini-2.5-flash",
-        "gemini-3.1-pro-preview": "gemini-2.5-pro",
-        "gemini-3.8-flash": "gemini-2.5-flash",
-        "gemini-3.8-flash-high": "gemini-2.5-flash",
-        "gemini-3.8-flash-medium": "gemini-2.5-flash",
-        "gemini-3.8-flash-low": "gemini-2.5-flash",
-        "gemini-3.5-flash-lite": "gemini-2.0-flash-lite",
-        "gemini-flash-latest": "gemini-2.5-flash",
-        "gemini-pro-latest": "gemini-2.5-pro",
-        "gemini-2.5-pro": "gemini-2.5-pro",
-        "gemini-2.5-flash": "gemini-2.5-flash",
-        "gemini-2.0-flash": "gemini-2.0-flash",
-        "gemini-2.0-flash-thinking-exp-01-21": "gemini-2.0-flash-thinking-exp-01-21",
-        "gemini-2.0-flash-lite": "gemini-2.0-flash-lite",
+        "4 Argon": "gemini-4-argon",
+        "4 Hydrogen": "gemini-4-hydrogen",
+        "Orchestrator (Argon)": "gemini-4-argon",
+        "3.1 Pro": "gemini-3.1-pro-preview",
+        "3.8 Flash": "gemini-3.8-flash",
+        "3.5 Flash-Lite": "gemini-3.5-flash-lite",
+        "gemini-4-argon-high": "gemini-4-argon",
+        "gemini-4-argon-medium": "gemini-4-argon",
+        "gemini-4-argon-low": "gemini-4-argon",
+        "gemini-4-hydrogen-low": "gemini-4-hydrogen",
+        "gemini-4-hydrogen-medium": "gemini-4-hydrogen",
+        "gemini-4-hydrogen-high": "gemini-4-hydrogen",
+        "gemini-4-hydrogen-xhigh": "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-g1-pro": "gemini-4-argon",
+        "gemini-3.8-flash-high": "gemini-3.8-flash",
+        "gemini-3.8-flash-medium": "gemini-3.8-flash",
+        "gemini-3.8-flash-low": "gemini-3.8-flash",
         # 网页端专属标识映射
         "Gemini 2.0 Pro (网页免额度)": "gemini-2.0-pro-web",
         "Gemini 2.0 Flash (网页免额度)": "gemini-2.0-flash-web",
@@ -521,7 +508,7 @@ class GeminiClient:
 
         from ..core.proxy_helper import get_system_proxy_url
         proxy = get_system_proxy_url()
-        client_kwargs: dict[str, Any] = {"timeout": 15.0}
+        client_kwargs: dict[str, Any] = {"timeout": httpx.Timeout(30.0, connect=10.0)}
         if proxy:
             client_kwargs["proxy"] = proxy
 
@@ -535,8 +522,12 @@ class GeminiClient:
                 "error": GOOGLE_OAUTH_COMPLIANCE_BLOCK_MSG,
             }
 
-        # 官方 AI Studio API Key 探测
-        test_models = [model_name] if strict_model else [model_name, "gemini-2.0-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash"]
+        # 官方 AI Studio API Key 探测（优先新一代实时可用模型）
+        test_models = (
+            [model_name]
+            if strict_model
+            else [model_name, "gemini-flash-latest", "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemma-4-26b-a4b-it"]
+        )
 
         for m in test_models:
             api_model_id = cls.resolve_model_id(m) if not strict_model else m

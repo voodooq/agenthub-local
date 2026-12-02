@@ -4,11 +4,14 @@
 并提供一键可用性实测与自动保留可用模型持久化能力。
 """
 import asyncio
+import hashlib
 import json
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import httpx
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
@@ -160,40 +163,198 @@ CLI_MODELS: List[ModelMeta] = [
 ]
 
 # =====================================================================
-# 2. Google 官方 REST API / Cloud Code OAuth 账号专属真实模型库
+# 2. Google 官方 REST API 兜底模型库（优先实时拉取 /v1beta/models，离线或无实时结果时使用）
 # =====================================================================
 OFFICIAL_API_MODELS: List[ModelMeta] = [
     ModelMeta(
-        id="gemini-4-argon",
-        name="Gemini 4 Argon",
+        id="gemini-flash-latest",
+        name="Gemini Flash (Latest)",
         provider="Google Official",
-        description="Google 最新第 4 代 Argon 旗舰深度推理引擎 · 超深思维链与复杂架构推演",
-        badge="最新旗舰 · 4.0 Argon",
+        description="Google AI Studio 最新通用 Flash 对话与推理模型（官方自动指向最新稳定 Flash）",
+        badge="官方最新 · Flash",
         has_thinking=True,
         is_default=True,
+        supported_auth_types=["api_key"],
+    ),
+    ModelMeta(
+        id="gemini-3.8-flash",
+        name="Gemini 3.8 Flash",
+        provider="Google Official",
+        description="Google AI Studio 轻量极速旗舰模型 · 兼顾高性价比与多步推理",
+        badge="官方推荐 · 3.8 Flash",
+        has_thinking=True,
+        is_default=False,
+        supported_auth_types=["api_key"],
+    ),
+    ModelMeta(
+        id="gemini-3.5-flash-lite",
+        name="Gemini 3.5 Flash-Lite",
+        provider="Google Official",
+        description="超轻量高并发 Flash-Lite 模型，适合日常问答与高吞吐检索",
+        badge="高配额 · Flash-Lite",
+        has_thinking=False,
+        is_default=False,
         supported_auth_types=["api_key"],
     ),
     ModelMeta(
         id="gemini-4-hydrogen",
         name="Gemini 4 Hydrogen",
         provider="Google Official",
-        description="Google 最新第 4 代 Hydrogen 均衡旗舰推理模型 · 兼顾高智商推理与工程响应速度",
+        description="Google 第 4 代 Hydrogen 均衡旗舰推理模型",
         badge="最新旗舰 · 4.0 Hydrogen",
         has_thinking=True,
         is_default=False,
         supported_auth_types=["api_key"],
     ),
     ModelMeta(
-        id="gemini-pro-orchestrator-g1-pro",
-        name="Orchestrator (Argon)",
+        id="gemini-4-argon",
+        name="Gemini 4 Argon",
         provider="Google Official",
-        description="Google 编排调度专用 Pro 引擎 · 复杂工具链与多阶段任务编排首选",
-        badge="编排引擎 · Orchestrator",
+        description="Google 第 4 代 Argon 深度推理引擎（注意：部分免费版 Key 可能无此模型配额）",
+        badge="最新旗舰 · 4.0 Argon",
+        has_thinking=True,
+        is_default=False,
+        supported_auth_types=["api_key"],
+    ),
+    ModelMeta(
+        id="gemma-4-26b-a4b-it",
+        name="Gemma 4 26B IT",
+        provider="Google Official",
+        description="Google 开放权重 Gemma 4 指令微调模型，免费层级可用率高",
+        badge="免费高可用 · Gemma 4",
         has_thinking=False,
         is_default=False,
         supported_auth_types=["api_key"],
     ),
 ]
+
+_OFFICIAL_API_CACHE: Dict[str, tuple[float, List[ModelMeta]]] = {}
+_OFFICIAL_CACHE_TTL_SECONDS = 300.0
+_EXCLUDED_OFFICIAL_MODEL_MARKERS = (
+    "-tts",
+    "-image",
+    "nano-banana",
+    "lyria-",
+    "transcribe",
+    "robotics",
+    "computer-use",
+    "embedding",
+    "aqa",
+    "deep-research-",
+)
+
+
+def _official_model_sort_key(model_id: str) -> tuple[int, str]:
+    """按官方日常对话可用性排序：Flash Latest / 3.8 Flash / 4.x / Gemma 优先，已退市 2.0/2.5 置后。"""
+    low = model_id.lower()
+    priority_order = (
+        "gemini-flash-latest",
+        "gemini-flash-lite-latest",
+        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3-flash-preview",
+        "gemini-4-hydrogen",
+        "gemini-4-carbon",
+        "gemini-4-neon",
+        "gemini-4-argon",
+        "gemma-4-26b-a4b-it",
+        "gemma-4-31b-it",
+        "gemini-pro-latest",
+    )
+    if low in priority_order:
+        return (priority_order.index(low), low)
+    if any(old_ver in low for old_ver in ("gemini-2.0-", "gemini-2.5-", "gemini-1.")):
+        return (90, low)
+    if low.startswith("antigravity-preview-"):
+        return (80, low)
+    return (40, low)
+
+
+def _parse_official_api_models_payload(payload: Dict[str, Any]) -> List[ModelMeta]:
+    """将 Google /v1beta/models 返回 JSON 解析为适合文本/智能体对话的 ModelMeta 列表。"""
+    raw_models = payload.get("models") or []
+    parsed: List[ModelMeta] = []
+    seen: set[str] = set()
+
+    for item in raw_models:
+        if not isinstance(item, dict):
+            continue
+        methods = item.get("supportedGenerationMethods") or []
+        if "generateContent" not in methods:
+            continue
+        raw_name = str(item.get("name") or "").strip()
+        mid = raw_name.removeprefix("models/").strip()
+        low = mid.lower()
+        if not mid or mid in seen:
+            continue
+        if any(marker in low for marker in _EXCLUDED_OFFICIAL_MODEL_MARKERS):
+            continue
+        seen.add(mid)
+
+        display_name = str(item.get("displayName") or mid).strip() or mid
+        desc = str(item.get("description") or f"Google AI Studio 官方模型 ({mid})").strip()
+        has_thinking = bool(item.get("thinking")) or any(
+            k in low for k in ("argon", "hydrogen", "pro", "thinking", "3.8", "3-flash", "3.1")
+        )
+        badge = "Google 官方 · 思考" if has_thinking else "Google 官方 · 对话"
+        parsed.append(
+            ModelMeta(
+                id=mid,
+                name=display_name,
+                provider="Google Official",
+                description=desc[:140],
+                badge=badge,
+                has_thinking=has_thinking,
+                is_default=False,
+                supported_auth_types=["api_key"],
+            )
+        )
+
+    parsed.sort(key=lambda m: _official_model_sort_key(m.id))
+    if parsed:
+        parsed[0].is_default = True
+    return parsed
+
+
+async def _discover_official_api_models(api_key: str, force_refresh: bool = False) -> List[ModelMeta]:
+    """动态调用 Google 官方 /v1beta/models 获取该 API Key 实时可用对话模型列表。"""
+    clean_key = (api_key or "").strip()
+    if not clean_key:
+        return []
+
+    cache_key = hashlib.sha256(clean_key.encode("utf-8")).hexdigest()[:16]
+    now = time.time()
+    if not force_refresh and cache_key in _OFFICIAL_API_CACHE:
+        cached_at, cached_models = _OFFICIAL_API_CACHE[cache_key]
+        if now - cached_at < _OFFICIAL_CACHE_TTL_SECONDS and cached_models:
+            return [m.model_copy(deep=True) for m in cached_models]
+
+    from ...core.proxy_helper import get_system_proxy_url
+
+    proxy = get_system_proxy_url()
+    client_kwargs: Dict[str, Any] = {"timeout": httpx.Timeout(12.0, connect=6.0)}
+    if proxy:
+        client_kwargs["proxy"] = proxy
+
+    try:
+        async with httpx.AsyncClient(**client_kwargs) as client:
+            resp = await client.get(
+                "https://generativelanguage.googleapis.com/v1beta/models",
+                params={"pageSize": 200},
+                headers={"x-goog-api-key": clean_key},
+            )
+        if resp.status_code == 200:
+            discovered = _parse_official_api_models_payload(resp.json())
+            if discovered:
+                _OFFICIAL_API_CACHE[cache_key] = (now, discovered)
+                logger.info(f"[ModelDiscovery] 从 Google /v1beta/models 动态拉取到 {len(discovered)} 个官方对话模型")
+                return [m.model_copy(deep=True) for m in discovered]
+        else:
+            logger.warning(f"[ModelDiscovery] 拉取官方 /v1beta/models 返回 HTTP {resp.status_code}: {resp.text[:160]}")
+    except Exception as exc:
+        logger.warning(f"[ModelDiscovery] 动态拉取 Google 官方模型异常，将回退内置基准列表: {exc}")
+
+    return []
 
 
 def _get_verified_store_path() -> Path:
@@ -245,14 +406,19 @@ async def _get_candidates_for_account(
     auth_type: str,
     cli_home_dir: Optional[str] = None,
     force_refresh: bool = False,
+    api_key: Optional[str] = None,
 ) -> List[ModelMeta]:
-    """根据账号认证属性获取候选模型列表；CLI 账号优先动态调用 `agy models` 嗅探最新解锁模型。
-    
-    当 force_refresh=False 时，若缓存为空或 CLI 账号首次使用（即 known_candidate_ids 为空），
-    自动触发一次 force_refresh 以确保模型列表不落后于实际已解锁的权限。
+    """根据账号认证属性获取候选模型列表。
+
+    - API Key 账号：优先向 Google /v1beta/models 动态拉取当前实际可用对话模型，失败时回退官方基准列表；
+    - CLI 账号：优先动态调用 `agy models` 嗅探最新解锁模型。
     """
     norm_type = (auth_type or "").strip().lower()
     if norm_type in ("api_key", "oauth_google_one", "oauth_personal") and not cli_home_dir:
+        if norm_type == "api_key" and (api_key or "").strip():
+            live_models = await _discover_official_api_models(str(api_key), force_refresh=force_refresh)
+            if live_models:
+                return live_models
         return [m.model_copy(deep=True) for m in OFFICIAL_API_MODELS]
 
     discovered = await discover_cli_models(cli_home_dir, force_refresh=force_refresh)
@@ -320,7 +486,12 @@ async def _build_active_models_response(force_refresh: bool = False) -> ActiveMo
             force_refresh = True
             logger.info(f"[ModelDiscovery] 账号 [{account_name}] 首次加载，自动触发 CLI 模型重新发现")
 
-        candidates = await _get_candidates_for_account(auth_type, cli_home_dir, force_refresh=force_refresh)
+        candidates = await _get_candidates_for_account(
+            auth_type,
+            cli_home_dir,
+            force_refresh=force_refresh,
+            api_key=getattr(account, "credentials", None),
+        )
 
         test_results_map = acc_record.get("test_results", {})
         saved_verified_ids: List[str] = acc_record.get("verified_model_ids", [])
@@ -720,9 +891,19 @@ async def test_models_for_active_account(req: ModelTestRequest):
             for m in models_to_test
         ]
     else:
+        # 对官方 API Key 限制小并发并缓速，防止一次性并发探测数十个模型瞬间打爆 Free Tier RPM 返回 429
+        probe_sem = asyncio.Semaphore(2 if (getattr(account, "auth_type", "") == "api_key" and len(models_to_test) > 3) else 8)
+
+        async def _throttled_probe(model_item: ModelMeta) -> Dict[str, Any]:
+            async with probe_sem:
+                res_item = await _probe_single_model(account, model_item)
+                if getattr(account, "auth_type", "") == "api_key" and len(models_to_test) > 3:
+                    await asyncio.sleep(0.25)
+                return res_item
+
         probe_results = list(
             await asyncio.gather(
-                *(_probe_single_model(account, m) for m in models_to_test)
+                *(_throttled_probe(m) for m in models_to_test)
             )
         )
 
