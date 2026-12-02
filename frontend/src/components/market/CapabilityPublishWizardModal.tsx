@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   ChevronRight,
+  Loader2,
   Lock,
   PackageCheck,
   Rocket,
@@ -150,6 +151,8 @@ export function CapabilityPublishWizardModal({
   const [publishImmediately, setPublishImmediately] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
+  const [pushPercent, setPushPercent] = useState(0);
+  const [pushStage, setPushStage] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
   const [pushResult, setPushResult] = useState<Record<string, unknown> | null>(null);
 
@@ -206,6 +209,8 @@ export function CapabilityPublishWizardModal({
     setSelectedDeps({});
     setPreviewData(null);
     setPushResult(null);
+    setPushPercent(0);
+    setPushStage('');
     setErrorMsg('');
     setAutoSanitize(false);
     setConfirmWarnLint(false);
@@ -305,6 +310,8 @@ export function CapabilityPublishWizardModal({
   const handlePush = async () => {
     if (!selectedAsset) return;
     setSubmitting(true);
+    setPushPercent(2);
+    setPushStage('准备打包...');
     setErrorMsg('');
     const deps = selectedAsset.dependencies
       .filter((d) => selectedDeps[`${d.cap_type}:${d.local_id}`])
@@ -316,7 +323,7 @@ export function CapabilityPublishWizardModal({
       }));
 
     try {
-      const res = await apiFetch('/api/v1/edge/publisher/push', {
+      const res = await apiFetch('/api/v1/edge/publisher/push-stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -337,15 +344,83 @@ export function CapabilityPublishWizardModal({
           dependencies: deps,
         }),
       });
-      const json = await res.json().catch(() => ({}));
-      if (!res.ok || !json.success) {
+
+      const contentType = res.headers.get('content-type') || '';
+      if (!res.ok || !contentType.includes('text/event-stream') || !res.body) {
+        const json = await res.json().catch(() => ({}));
         setErrorMsg(formatApiErrorDetail(json?.detail, '推送主控市场失败'));
         return;
       }
-      const data = json.data || {};
-      setPushResult(data);
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+      let finalResult: Record<string, unknown> | null = null;
+      let streamError = '';
+
+      const processLine = (rawLine: string) => {
+        const trimmed = rawLine.trim();
+        if (!trimmed.startsWith('data:')) return;
+        const jsonStr = trimmed.slice(5).trim();
+        if (!jsonStr) return;
+        try {
+          const evt = JSON.parse(jsonStr) as {
+            type?: string;
+            percent?: number;
+            stage?: string;
+            detail?: unknown;
+            result?: { success?: boolean; data?: Record<string, unknown>; detail?: unknown };
+          };
+          if (typeof evt.percent === 'number') {
+            setPushPercent((prev) => Math.max(prev, Math.min(100, evt.percent ?? 0)));
+          }
+          if (evt.stage) {
+            setPushStage(evt.stage);
+          }
+          if (evt.type === 'done' && evt.result) {
+            if (evt.result.success === false) {
+              streamError = formatApiErrorDetail(evt.result.detail, '推送主控市场失败');
+            } else {
+              finalResult = evt.result.data || {};
+            }
+          } else if (evt.type === 'error') {
+            streamError = formatApiErrorDetail(evt.detail, '推送主控市场失败');
+          }
+        } catch {
+          // 忽略非 JSON 心跳注释或残片
+        }
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop() ?? '';
+        for (const line of lines) {
+          processLine(line);
+        }
+      }
+      if (buffer.trim()) {
+        processLine(buffer);
+      }
+
+      if (streamError) {
+        setErrorMsg(streamError);
+        return;
+      }
+      if (!finalResult) {
+        setErrorMsg('上传连接意外中断，未收到主控回执，请检查主控状态后重试');
+        return;
+      }
+
+      setPushPercent(100);
+      setPushResult(finalResult);
       setStep(4);
-      onPublished?.(String(data.cap_id || ''), String(data.version || versionInput));
+      onPublished?.(
+        String((finalResult as Record<string, unknown>).cap_id || ''),
+        String((finalResult as Record<string, unknown>).version || versionInput)
+      );
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : '网络上传异常');
     } finally {
@@ -799,8 +874,9 @@ export function CapabilityPublishWizardModal({
             {step > 1 && step < 4 && (
               <button
                 type="button"
+                disabled={submitting}
                 onClick={() => setStep((prev) => (prev === 3 ? 2 : 1))}
-                className="px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] hover:bg-[var(--surface-hover)]"
+                className="px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] hover:bg-[var(--surface-hover)] disabled:opacity-40"
               >
                 上一步
               </button>
@@ -839,10 +915,38 @@ export function CapabilityPublishWizardModal({
                 type="button"
                 disabled={submitting}
                 onClick={handlePush}
-                className="px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-semibold disabled:opacity-50 flex items-center gap-1.5"
+                title={submitting && pushStage ? `${pushStage} (${pushPercent}%)` : '打包并推送能力至主控市场'}
+                className={`relative overflow-hidden px-4 py-1.5 rounded-xl font-semibold text-white flex items-center justify-center gap-1.5 min-w-[184px] transition-colors ${
+                  submitting
+                    ? 'bg-emerald-900/90 border border-emerald-500/40 cursor-wait'
+                    : 'bg-emerald-600 hover:bg-emerald-500'
+                }`}
               >
-                <Rocket className="w-3.5 h-3.5" />
-                <span>{submitting ? '正在流式打包上传...' : '立即推送至主控市场'}</span>
+                {submitting && (
+                  <span
+                    className="absolute inset-y-0 left-0 bg-emerald-500/85 transition-all duration-200 ease-out"
+                    style={{ width: `${Math.max(4, Math.min(100, pushPercent))}%` }}
+                  />
+                )}
+                <span className="relative z-10 flex items-center gap-1.5 tabular-nums">
+                  {submitting ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>
+                        {pushPercent < 20
+                          ? `打包扫描 ${pushPercent}%`
+                          : pushPercent < 88
+                            ? `上传中 ${pushPercent}%`
+                            : `合规校验 ${pushPercent}%`}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <Rocket className="w-3.5 h-3.5" />
+                      <span>立即推送至主控市场</span>
+                    </>
+                  )}
+                </span>
               </button>
             )}
           </div>

@@ -4,13 +4,15 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import asdict
-from typing import Any
+from typing import Any, Awaitable, Callable
 from urllib.parse import urlparse
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import StreamingResponse
 
 from ...core.cap_id_utils import resolve_cap_id
 from ...core.config import normalize_agenthub_role, settings
@@ -420,6 +422,7 @@ async def _stream_upload_artifact_to_master(
     version: str,
     bundle_path_str: str,
     artifact_sha256: str,
+    on_bytes_progress: Callable[[int, int], Awaitable[None]] | None = None,
 ) -> dict[str, Any]:
     """将本地打包好的归档包流式上传至主控资产仓库（Ed25519 + X-Content-SHA256 签名，零内存堆积）。"""
     from pathlib import Path
@@ -428,6 +431,9 @@ async def _stream_upload_artifact_to_master(
     bundle_path = Path(bundle_path_str)
     if not bundle_path.is_file():
         raise HTTPException(status_code=400, detail="待上传资产包文件不存在")
+
+    total_bytes = max(1, int(bundle_path.stat().st_size))
+    chunk_size = min(256 * 1024, max(32 * 1024, total_bytes // 30))
 
     state = await EdgeRepository.get_edge_state()
     if not state or not state.get("master_base_url") or not state.get("node_id"):
@@ -447,11 +453,15 @@ async def _stream_upload_artifact_to_master(
     headers["Content-Type"] = "application/octet-stream"
 
     async def _file_chunks():
+        sent_bytes = 0
         with bundle_path.open("rb") as fh:
             while True:
-                chunk = fh.read(1024 * 1024)
+                chunk = fh.read(chunk_size)
                 if not chunk:
                     break
+                sent_bytes += len(chunk)
+                if on_bytes_progress is not None:
+                    await on_bytes_progress(sent_bytes, total_bytes)
                 yield chunk
 
     try:
@@ -531,24 +541,44 @@ async def preview_local_asset_package(payload: LocalPublishPreviewRequest) -> di
     return {"success": True, "data": packaged}
 
 
-@router.post("/publisher/push")
-async def push_local_asset_to_master(payload: LocalPublishPushRequest) -> dict[str, Any]:
-    """一键打包、静扫描校验、上传二进制包并推送草稿/版本至远程主控市场。"""
+async def _execute_publish_push(
+    payload: LocalPublishPushRequest,
+    *,
+    progress_cb: Callable[[int, str], Awaitable[None]] | None = None,
+) -> dict[str, Any]:
+    """执行本地打包、静态扫检、流式上传及主控版本提交核心流程（支持实时进度回调）。"""
     from ...service.edge.asset_packager import (
         _is_builtin_mcp,
         _is_builtin_skill,
         edge_asset_packager,
     )
 
+    last_pct = 0
+
+    async def _emit(pct: int, stage: str) -> None:
+        nonlocal last_pct
+        bounded = max(last_pct, min(100, int(pct)))
+        last_pct = bounded
+        if progress_cb is not None:
+            await progress_cb(bounded, stage)
+
+    await _emit(5, "准备打包本地资产...")
+    eligible_deps = [
+        dep for dep in payload.dependencies
+        if not (
+            dep.cap_type == "expert"
+            or (dep.cap_type == "skill" and _is_builtin_skill(dep.local_id))
+            or (dep.cap_type == "mcp" and _is_builtin_mcp(dep.local_id))
+        )
+    ]
+
     pushed_deps: list[dict[str, Any]] = []
     # 若连带勾选了专家关联依赖，先按非 expert 类型逐个推送，确保线上具备依赖记录（跳过系统内置默认技能与 MCP）
-    for dep in payload.dependencies:
-        if dep.cap_type == "expert":
-            continue
-        if dep.cap_type == "skill" and _is_builtin_skill(dep.local_id):
-            continue
-        if dep.cap_type == "mcp" and _is_builtin_mcp(dep.local_id):
-            continue
+    dep_total = max(1, len(eligible_deps))
+    for idx, dep in enumerate(eligible_deps):
+        dep_base = 8 + int(27 * idx / dep_total)
+        dep_span = max(2, int(27 / dep_total))
+        await _emit(dep_base, f"正在打包联动依赖 [{dep.local_id}]...")
         try:
             dep_pkg = await edge_asset_packager.package_local_asset(
                 cap_type=dep.cap_type,
@@ -586,11 +616,16 @@ async def push_local_asset_to_master(payload: LocalPublishPushRequest) -> dict[s
             dep_sha = ""
             dep_size = 0
             if dep_pkg.get("bundle_path"):
+                async def _on_dep_bytes(sent: int, total: int) -> None:
+                    sub_pct = dep_base + int(dep_span * 0.75 * sent / max(1, total))
+                    await _emit(sub_pct, f"上传依赖 [{dep.local_id}]...")
+
                 up_dep = await _stream_upload_artifact_to_master(
                     cap_id=dep_cap_id,
                     version=dep.version,
                     bundle_path_str=str(dep_pkg["bundle_path"]),
                     artifact_sha256=str(dep_pkg["artifact_sha256"]),
+                    on_bytes_progress=_on_dep_bytes,
                 )
                 dep_oss = str(up_dep.get("oss_object_key") or "")
                 dep_sha = str(up_dep.get("artifact_sha256") or "")
@@ -627,6 +662,9 @@ async def push_local_asset_to_master(payload: LocalPublishPushRequest) -> dict[s
             )
         finally:
             _cleanup_staging_file(str(dep_pkg.get("bundle_path") or ""))
+
+    main_pack_pct = 38 if eligible_deps else 15
+    await _emit(main_pack_pct, "正在打包主能力并执行安全扫描...")
 
     if payload.cap_type == "runbook":
         main_meta = dict(payload.sanitized_meta_override or {})
@@ -684,16 +722,28 @@ async def push_local_asset_to_master(payload: LocalPublishPushRequest) -> dict[s
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if main_pkg.get("bundle_path"):
+            upload_start_pct = max(main_pack_pct + 4, 22 if not eligible_deps else 42)
+            upload_span = 86 - upload_start_pct
+            await _emit(upload_start_pct, "正在流式上传能力包至主控...")
+
+            async def _on_main_bytes(sent: int, total: int) -> None:
+                pct = upload_start_pct + int(upload_span * sent / max(1, total))
+                await _emit(pct, "正在流式上传能力包至主控...")
+
             up_res = await _stream_upload_artifact_to_master(
                 cap_id=resolved_cap_id,
                 version=payload.version,
                 bundle_path_str=str(main_pkg["bundle_path"]),
                 artifact_sha256=str(main_pkg["artifact_sha256"]),
+                on_bytes_progress=_on_main_bytes,
             )
             oss_key = str(up_res.get("oss_object_key") or "")
             sha256 = str(up_res.get("artifact_sha256") or "")
             size_bytes = int(up_res.get("artifact_size_bytes") or 0)
+        else:
+            await _emit(72, "打包校验完成，准备提交主控...")
 
+        await _emit(88, "正在主控注册能力并执行 Test Gate...")
         main_card_desc = _build_master_card_description(payload.description, main_meta)
         push_res = await _post_or_get_master(
             method="POST",
@@ -719,9 +769,70 @@ async def push_local_asset_to_master(payload: LocalPublishPushRequest) -> dict[s
         )
         if isinstance(push_res, dict) and isinstance(push_res.get("data"), dict):
             push_res["data"]["pushed_dependencies"] = pushed_deps
+        await _emit(100, "上传与发布完成")
         return push_res
     finally:
         _cleanup_staging_file(str(main_pkg.get("bundle_path") or ""))
+
+
+@router.post("/publisher/push")
+async def push_local_asset_to_master(payload: LocalPublishPushRequest) -> dict[str, Any]:
+    """一键打包、静扫描校验、上传二进制包并推送草稿/版本至远程主控市场。"""
+    return await _execute_publish_push(payload)
+
+
+@router.post("/publisher/push-stream")
+async def push_local_asset_to_master_stream(payload: LocalPublishPushRequest) -> StreamingResponse:
+    """流式返回打包、安全扫检、分片上传与 Test Gate 实时百分比进度事件（SSE）。"""
+    queue: asyncio.Queue[str | None] = asyncio.Queue()
+
+    async def _on_progress(percent: int, stage: str) -> None:
+        event = json.dumps({"type": "progress", "percent": percent, "stage": stage}, ensure_ascii=False)
+        await queue.put(f"data: {event}\n\n")
+
+    async def _worker() -> None:
+        try:
+            res = await _execute_publish_push(payload, progress_cb=_on_progress)
+            done_ev = json.dumps(
+                {"type": "done", "percent": 100, "stage": "完成", "result": res},
+                ensure_ascii=False,
+            )
+            await queue.put(f"data: {done_ev}\n\n")
+        except HTTPException as exc:
+            err_ev = json.dumps(
+                {"type": "error", "status_code": exc.status_code, "detail": exc.detail},
+                ensure_ascii=False,
+            )
+            await queue.put(f"data: {err_ev}\n\n")
+        except Exception as exc:
+            err_ev = json.dumps(
+                {"type": "error", "status_code": 500, "detail": str(exc)},
+                ensure_ascii=False,
+            )
+            await queue.put(f"data: {err_ev}\n\n")
+        finally:
+            await queue.put(None)
+
+    async def _sse_gen():
+        task = asyncio.create_task(_worker())
+        try:
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                yield item
+        finally:
+            if not task.done():
+                task.cancel()
+
+    return StreamingResponse(
+        _sse_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.get("/publisher/capabilities")
