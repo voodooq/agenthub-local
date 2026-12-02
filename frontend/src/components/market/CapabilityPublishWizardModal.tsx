@@ -486,9 +486,9 @@ export function CapabilityPublishWizardModal({
     filterType === 'all' ? assets : assets.filter((a) => a.cap_type === filterType);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 dark:bg-black/75 p-4">
       <div
-        className="w-full max-w-3xl max-h-[88vh] flex flex-col rounded-2xl border border-[var(--border-subtle)] bg-[var(--card-bg)] text-[var(--fg-primary)] shadow-2xl overflow-hidden"
+        className="w-full max-w-3xl max-h-[88vh] flex flex-col rounded-2xl border border-[var(--border-subtle)] bg-[var(--card-bg)] bg-surface-modal text-[var(--fg-primary)] shadow-2xl overflow-hidden"
         style={{ opacity: 1 }}
       >
         {/* 顶栏 */}

@@ -89,9 +89,9 @@ export function EdgeActivationModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
+    <div className="fixed inset-0 z-50 bg-black/45 dark:bg-black/75 flex items-center justify-center p-4">
       <div
-        className="w-full max-w-md rounded-2xl border border-[var(--border-subtle)] bg-[var(--card-bg)] text-[var(--fg-primary)] shadow-2xl p-5 space-y-4"
+        className="w-full max-w-md rounded-2xl border border-[var(--border-subtle)] bg-[var(--card-bg)] bg-surface-modal text-[var(--fg-primary)] shadow-2xl p-5 space-y-4"
         style={{ opacity: 1 }}
       >
         <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-3">
@@ -135,7 +135,7 @@ export function EdgeActivationModal({
               value={masterBaseUrl}
               onChange={(e) => setMasterBaseUrl(e.target.value)}
               placeholder="http://127.0.0.1:8686"
-              className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] text-[var(--fg-primary)] font-mono"
+              className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] text-[var(--fg-primary)] font-mono focus:outline-none focus:border-[var(--color-primary)]"
             />
           </div>
 
@@ -149,7 +149,7 @@ export function EdgeActivationModal({
                 value={activationToken}
                 onChange={(e) => setActivationToken(e.target.value)}
                 placeholder="ah_act_..."
-                className="w-full pl-8 pr-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] text-[var(--fg-primary)] font-mono"
+                className="w-full pl-8 pr-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] text-[var(--fg-primary)] font-mono focus:outline-none focus:border-[var(--color-primary)]"
               />
             </div>
           </div>
@@ -168,7 +168,7 @@ export function EdgeActivationModal({
             <button
               type="button"
               onClick={() => setShowGatewayAuth((v) => !v)}
-              className="text-[11px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] underline"
+              className="text-[11px] text-[var(--color-primary)] hover:text-[var(--color-primary-hover)] underline font-medium"
             >
               {showGatewayAuth ? '收起反代网关认证' : '反代网关 Basic Auth 认证（可选 · 遇 Nginx 401 时填写）'}
             </button>

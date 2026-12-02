@@ -14,6 +14,14 @@
   --bg-surface-200: #18191b;
   --bg-surface-300: #131314;
 
+  /* 能力市场与主控中枢语义别名 Token (深色) */
+  --bg-primary: var(--bg-main);
+  --card-bg: var(--bg-card);
+  --fg-primary: var(--color-foreground);
+  --fg-secondary: var(--color-foreground-muted);
+  --border-subtle: rgba(255, 255, 255, 0.12);
+  --surface-hover: var(--bg-surface-50);
+
   --color-foreground: #e6ece9;
   --color-foreground-muted: #8c9b95;
   --color-border: rgba(255, 255, 255, 0.06);
@@ -72,6 +80,14 @@ html.light {
   --bg-surface-100: #ffffff;
   --bg-surface-200: #f8fafc;
   --bg-surface-300: #e2e8f0;
+
+  /* 能力市场与主控中枢语义别名 Token (浅色) */
+  --bg-primary: var(--bg-main);
+  --card-bg: var(--bg-card);
+  --fg-primary: var(--color-foreground);
+  --fg-secondary: var(--color-foreground-muted);
+  --border-subtle: rgba(15, 23, 42, 0.12);
+  --surface-hover: var(--bg-surface-50);
 
   --color-foreground: #1f2421;
   --color-foreground-muted: #64748b;
