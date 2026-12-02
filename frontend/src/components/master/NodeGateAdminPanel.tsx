@@ -60,7 +60,21 @@ interface CapabilityVersionItem {
   version: string;
   status: string;
   test_passed: number;
+  test_report_json?: string;
+  oss_object_key?: string;
   change_log: string;
+}
+
+function parseTestReportIssues(raw?: string): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as { issues?: unknown };
+    return Array.isArray(parsed?.issues)
+      ? parsed.issues.map((item) => String(item)).filter(Boolean)
+      : [];
+  } catch {
+    return [];
+  }
 }
 
 interface CapabilityStatsSummary {
@@ -127,6 +141,8 @@ export function NodeGateAdminPanel() {
   const [capType, setCapType] = useState('schema');
   const [capDomain, setCapDomain] = useState('general');
   const [capVersion, setCapVersion] = useState('1.0.0');
+  const [confirmDeleteCapId, setConfirmDeleteCapId] = useState<string | null>(null);
+  const [confirmDeleteCapVerKey, setConfirmDeleteCapVerKey] = useState<string | null>(null);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -332,7 +348,7 @@ export function NodeGateAdminPanel() {
         name: capName.trim(),
         domain: capDomain.trim() || 'general',
         version: capVersion.trim() || '1.0.0',
-        oss_object_key: capType === 'wiki' || capType === 'kb' ? `releases/${capType}_${capVersion}.ahkb` : '',
+        oss_object_key: '',
         sanitized_meta: defaultMeta,
       }),
     });
@@ -344,13 +360,23 @@ export function NodeGateAdminPanel() {
   };
 
   const handleTestVersion = async (capId: string, version: string) => {
-    const res = await apiFetch(`/api/v1/master/admin/capabilities/${capId}/versions/${version}/test`, {
-      method: 'POST',
-    });
+    const res = await apiFetch(
+      `/api/v1/master/admin/capabilities/${capId}/versions/${encodeURIComponent(version)}/test`,
+      { method: 'POST' }
+    );
     const json = await res.json().catch(() => ({}));
     if (res.ok) {
-      setStatusBanner(json.data?.passed ? `版本 ${version} 测试通过` : `版本 ${version} 测试未通过`);
+      const issues: string[] = Array.isArray(json.data?.report?.issues)
+        ? json.data.report.issues.map((x: unknown) => String(x)).filter(Boolean)
+        : [];
+      setStatusBanner(
+        json.data?.passed
+          ? `版本 ${version} 测试通过`
+          : `版本 ${version} 测试未通过${issues.length > 0 ? `：${issues.join('；')}` : ''}`
+      );
       loadAll();
+    } else {
+      setStatusBanner(String(json?.detail || `版本 ${version} 测试请求失败`));
     }
   };
 
@@ -360,9 +386,46 @@ export function NodeGateAdminPanel() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ version }),
     });
+    const json = await res.json().catch(() => ({}));
     if (res.ok) {
       setStatusBanner(`能力 ${capId} 已切换发布版本为 ${version}`);
       loadAll();
+    } else {
+      setStatusBanner(String(json?.detail || `发布版本 ${version} 失败`));
+    }
+  };
+
+  const handleDeleteCapability = async (capId: string, name: string) => {
+    const res = await apiFetch(`/api/v1/master/admin/capabilities/${capId}`, {
+      method: 'DELETE',
+    });
+    const json = await res.json().catch(() => ({}));
+    if (res.ok) {
+      setConfirmDeleteCapId(null);
+      setConfirmDeleteCapVerKey(null);
+      setStatusBanner(`已彻底删除能力「${name}」(${capId}) 及其全部版本与资产包，客户端现在可重新上传`);
+      loadAll();
+    } else {
+      setStatusBanner(String(json?.detail || `删除能力 ${capId} 失败`));
+    }
+  };
+
+  const handleDeleteCapabilityVersion = async (capId: string, version: string, wasPublished: boolean) => {
+    const res = await apiFetch(
+      `/api/v1/master/admin/capabilities/${capId}/versions/${encodeURIComponent(version)}`,
+      { method: 'DELETE' }
+    );
+    const json = await res.json().catch(() => ({}));
+    if (res.ok) {
+      setConfirmDeleteCapVerKey(null);
+      setStatusBanner(
+        wasPublished
+          ? `已下架并删除版本 v${version}，客户端现在可按 v${version} 重新上传`
+          : `已删除版本 v${version}，客户端可重新上传该版本`
+      );
+      loadAll();
+    } else {
+      setStatusBanner(String(json?.detail || `删除版本 v${version} 失败`));
     }
   };
 
@@ -880,41 +943,130 @@ export function NodeGateAdminPanel() {
                     <span>
                       线上：{cap.published_version ? `v${cap.published_version}` : '未发布'}
                     </span>
+                    {confirmDeleteCapId === cap.cap_id ? (
+                      <span className="inline-flex items-center gap-1 font-sans">
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteCapability(cap.cap_id, cap.name)}
+                          className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-medium text-[11px]"
+                        >
+                          确认彻底删除
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteCapId(null)}
+                          className="px-2 py-0.5 rounded border border-[var(--border-subtle)] hover:bg-[var(--surface-hover)] text-[11px]"
+                        >
+                          取消
+                        </button>
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteCapId(cap.cap_id)}
+                        title="删除整个能力及其全部版本、授权与磁盘包（任意状态均可删除，删后客户端可重新上传）"
+                        className="px-2 py-0.5 rounded border border-rose-500/40 text-rose-500 hover:bg-rose-500/10 flex items-center gap-1 font-sans text-[11px]"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        <span>删除能力</span>
+                      </button>
+                    )}
                   </div>
                 </div>
 
                 <div className="space-y-1.5 pt-1 border-t border-[var(--border-subtle)]">
-                  {(cap.versions || []).map((v) => (
-                    <div key={v.version_id} className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                      <div className="font-mono flex items-center gap-2">
-                        <span>v{v.version}</span>
-                        <span className="px-1.5 py-0.5 rounded bg-[var(--bg-primary)] border border-[var(--border-subtle)]">
-                          {v.status}
-                        </span>
-                        <span>{v.test_passed ? '✓ Test Passed' : '待测试'}</span>
-                      </div>
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => handleTestVersion(cap.cap_id, v.version)}
-                          className="px-2 py-0.5 rounded border border-[var(--border-subtle)] hover:bg-[var(--surface-hover)] flex items-center gap-1"
-                        >
-                          <Play className="w-3 h-3" />
-                          <span>Test Gate</span>
-                        </button>
-                        {v.test_passed === 1 && v.version !== cap.published_version && (
-                          <button
-                            type="button"
-                            onClick={() => handlePublishVersion(cap.cap_id, v.version)}
-                            className="px-2 py-0.5 rounded bg-[var(--fg-primary)] text-[var(--bg-primary)] font-medium flex items-center gap-1"
-                          >
-                            <Rocket className="w-3 h-3" />
-                            <span>{cap.published_version ? '切换/回滚此版' : '发布上线'}</span>
-                          </button>
+                  {(cap.versions || []).map((v) => {
+                    const issues = parseTestReportIssues(v.test_report_json);
+                    const verKey = `${cap.cap_id}:::${v.version}`;
+                    const isPublishedVer =
+                      v.status === 'PUBLISHED' || v.version === cap.published_version;
+                    return (
+                      <div key={v.version_id} className="space-y-1">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                          <div className="font-mono flex items-center gap-2">
+                            <span>v{v.version}</span>
+                            <span className="px-1.5 py-0.5 rounded bg-[var(--bg-primary)] border border-[var(--border-subtle)]">
+                              {v.status}
+                            </span>
+                            <span
+                              className={
+                                v.test_passed
+                                  ? 'text-emerald-500'
+                                  : issues.length > 0
+                                    ? 'text-rose-500'
+                                    : ''
+                              }
+                            >
+                              {v.test_passed
+                                ? '✓ Test Passed'
+                                : issues.length > 0
+                                  ? '✗ Test Failed'
+                                  : '待测试'}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleTestVersion(cap.cap_id, v.version)}
+                              className="px-2 py-0.5 rounded border border-[var(--border-subtle)] hover:bg-[var(--surface-hover)] flex items-center gap-1"
+                            >
+                              <Play className="w-3 h-3" />
+                              <span>Test Gate</span>
+                            </button>
+                            {v.test_passed === 1 && v.version !== cap.published_version && (
+                              <button
+                                type="button"
+                                onClick={() => handlePublishVersion(cap.cap_id, v.version)}
+                                className="px-2 py-0.5 rounded bg-[var(--fg-primary)] text-[var(--bg-primary)] font-medium flex items-center gap-1"
+                              >
+                                <Rocket className="w-3 h-3" />
+                                <span>{cap.published_version ? '切换/回滚此版' : '发布上线'}</span>
+                              </button>
+                            )}
+                            {confirmDeleteCapVerKey === verKey ? (
+                              <span className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleDeleteCapabilityVersion(cap.cap_id, v.version, isPublishedVer)
+                                  }
+                                  className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-medium"
+                                >
+                                  {isPublishedVer ? '确认下架并删除' : '确认删除'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteCapVerKey(null)}
+                                  className="px-1.5 py-0.5 rounded border border-[var(--border-subtle)] hover:bg-[var(--surface-hover)]"
+                                >
+                                  取消
+                                </button>
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteCapVerKey(verKey)}
+                                title={
+                                  isPublishedVer
+                                    ? '下架并删除此线上版本，以便客户端重传'
+                                    : '删除此版本草稿，以便客户端重传'
+                                }
+                                className="px-2 py-0.5 rounded border border-rose-500/40 text-rose-500 hover:bg-rose-500/10 flex items-center gap-1"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                                <span>{isPublishedVer ? '下架删除' : '删除'}</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                        {!v.test_passed && issues.length > 0 && (
+                          <div className="px-2.5 py-1 rounded-lg border border-rose-500/30 bg-rose-500/10 text-[10px] text-rose-500 font-mono break-all">
+                            未通过原因：{issues.join('；')}
+                          </div>
                         )}
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             ))}

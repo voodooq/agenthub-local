@@ -158,6 +158,27 @@ async def publish_master_capability_version(
     return {"success": True, "data": res}
 
 
+@router.delete("/capabilities/{cap_id}")
+async def delete_master_capability(
+    cap_id: str,
+    admin_actor: str = Depends(verify_master_admin_role_and_access),
+) -> dict[str, Any]:
+    """主控管理员强制删除任意状态能力及其全部版本、授权与磁盘资产包。"""
+    res = await market_gate_service.delete_capability(cap_id, actor=admin_actor)
+    return {"success": True, "data": res}
+
+
+@router.delete("/capabilities/{cap_id}/versions/{version}")
+async def delete_master_capability_version(
+    cap_id: str,
+    version: str,
+    admin_actor: str = Depends(verify_master_admin_role_and_access),
+) -> dict[str, Any]:
+    """主控管理员删除能力指定版本（含线上异常版本下架删除，便于客户端重传）。"""
+    res = await market_gate_service.delete_capability_version(cap_id, version, actor=admin_actor)
+    return {"success": True, "data": res}
+
+
 @router.post("/capabilities/artifacts/upload")
 async def upload_master_capability_artifact(
     cap_id: str = Form(...),

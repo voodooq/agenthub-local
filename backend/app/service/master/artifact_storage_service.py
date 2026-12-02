@@ -301,6 +301,28 @@ class ArtifactStorageService:
             logger.info(f"[MasterArtifact] 已按配额清理 {cap_id} 历史包: {pruned_versions}")
         return pruned_versions
 
+    @staticmethod
+    def delete_capability_artifacts(cap_id: str) -> None:
+        """删除指定能力在主控磁盘仓库中的全部归档包目录。"""
+        root = get_artifacts_root_dir()
+        safe_cap = _sanitize_segment(cap_id, field_name="cap_id")
+        cap_dir = (root / safe_cap).resolve()
+        if cap_dir.is_relative_to(root) and cap_dir != root and cap_dir.exists():
+            shutil.rmtree(cap_dir, ignore_errors=True)
+            logger.info(f"[MasterArtifact] 已删除能力磁盘资产目录: {cap_id}")
+
+    @staticmethod
+    def delete_version_artifact(cap_id: str, version: str) -> None:
+        """删除指定能力版本在主控磁盘仓库中的归档包目录。"""
+        root = get_artifacts_root_dir()
+        safe_cap = _sanitize_segment(cap_id, field_name="cap_id")
+        safe_ver = _sanitize_segment(version, field_name="version")
+        cap_dir = (root / safe_cap).resolve()
+        ver_dir = (cap_dir / safe_ver).resolve()
+        if ver_dir.is_relative_to(cap_dir) and ver_dir != cap_dir and ver_dir.exists():
+            shutil.rmtree(ver_dir, ignore_errors=True)
+            logger.info(f"[MasterArtifact] 已删除版本磁盘资产包: {cap_id}@{version}")
+
 
 artifact_storage_service = ArtifactStorageService()
 

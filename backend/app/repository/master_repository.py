@@ -1116,6 +1116,121 @@ class MasterRepository:
         return await MasterRepository.get_capability(cap_id) or {}
 
     @staticmethod
+    async def delete_capability_cascade(cap_id: str) -> dict[str, Any] | None:
+        """彻底删除能力主记录及其全部版本、授权、托管凭据、统计指标与反馈。"""
+        now = time.time()
+        async with db_manager.get_connection() as conn:
+            await MasterRepository.ensure_tables(conn)
+            cur = await conn.execute(
+                "SELECT cap_id, name, cap_type, published_version FROM master_capabilities WHERE cap_id = ? LIMIT 1",
+                (cap_id,),
+            )
+            cap_row = await cur.fetchone()
+            if not cap_row:
+                return None
+            cap_info = dict(cap_row)
+
+            ent_cur = await conn.execute(
+                "SELECT DISTINCT node_id FROM master_node_entitlements WHERE cap_id = ? AND status = 'ACTIVE'",
+                (cap_id,),
+            )
+            affected_nodes = [str(r["node_id"]) for r in await ent_cur.fetchall()]
+
+            await conn.execute("DELETE FROM master_node_entitlements WHERE cap_id = ?", (cap_id,))
+            await conn.execute("DELETE FROM master_readonly_vault WHERE cap_id = ?", (cap_id,))
+            await conn.execute("DELETE FROM master_capability_metrics WHERE cap_id = ?", (cap_id,))
+            await conn.execute("DELETE FROM master_capability_feedbacks WHERE cap_id = ?", (cap_id,))
+            await conn.execute("DELETE FROM master_capability_versions WHERE cap_id = ?", (cap_id,))
+            await conn.execute("DELETE FROM master_capabilities WHERE cap_id = ?", (cap_id,))
+
+            for nid in affected_nodes:
+                await conn.execute(
+                    "UPDATE master_client_nodes SET policy_version = policy_version + 1, updated_at = ? WHERE node_id = ?",
+                    (now, nid),
+                )
+            await conn.commit()
+        cap_info["affected_nodes"] = affected_nodes
+        return cap_info
+
+    @staticmethod
+    async def delete_capability_version(cap_id: str, version: str) -> dict[str, Any] | None:
+        """删除能力指定版本快照（若删掉的是线上版本则自动下架回到 DRAFT 状态以便重传）。"""
+        now = time.time()
+        clean_ver = version.strip()
+        async with db_manager.get_connection() as conn:
+            await MasterRepository.ensure_tables(conn)
+            cap_cur = await conn.execute(
+                "SELECT * FROM master_capabilities WHERE cap_id = ? LIMIT 1",
+                (cap_id,),
+            )
+            cap_row = await cap_cur.fetchone()
+            if not cap_row:
+                return None
+            cap_dict = dict(cap_row)
+
+            ver_cur = await conn.execute(
+                "SELECT * FROM master_capability_versions WHERE cap_id = ? AND version = ? LIMIT 1",
+                (cap_id, clean_ver),
+            )
+            ver_row = await ver_cur.fetchone()
+            if not ver_row:
+                return None
+            ver_dict = dict(ver_row)
+
+            await conn.execute(
+                "DELETE FROM master_capability_versions WHERE cap_id = ? AND version = ?",
+                (cap_id, clean_ver),
+            )
+            await conn.execute(
+                "DELETE FROM master_capability_metrics WHERE cap_id = ? AND version = ?",
+                (cap_id, clean_ver),
+            )
+
+            rem_cur = await conn.execute(
+                "SELECT version, status FROM master_capability_versions WHERE cap_id = ? ORDER BY created_at DESC",
+                (cap_id,),
+            )
+            remaining = [dict(r) for r in await rem_cur.fetchall()]
+            next_latest = str(remaining[0]["version"]) if remaining else ""
+            was_published = str(cap_dict.get("published_version") or "") == clean_ver or str(ver_dict.get("status") or "") == "PUBLISHED"
+
+            next_published = "" if was_published else str(cap_dict.get("published_version") or "")
+            next_cap_status = "PUBLISHED" if next_published else "DRAFT"
+
+            await conn.execute(
+                """
+                UPDATE master_capabilities
+                SET published_version = ?, latest_draft_version = ?, status = ?, updated_at = ?
+                WHERE cap_id = ?
+                """,
+                (next_published, next_latest, next_cap_status, now, cap_id),
+            )
+
+            affected_nodes: list[str] = []
+            if was_published:
+                ent_cur = await conn.execute(
+                    "SELECT DISTINCT node_id FROM master_node_entitlements WHERE cap_id = ? AND status = 'ACTIVE'",
+                    (cap_id,),
+                )
+                affected_nodes = [str(r["node_id"]) for r in await ent_cur.fetchall()]
+                for nid in affected_nodes:
+                    await conn.execute(
+                        "UPDATE master_client_nodes SET policy_version = policy_version + 1, updated_at = ? WHERE node_id = ?",
+                        (now, nid),
+                    )
+            await conn.commit()
+
+        cap_after = await MasterRepository.get_capability(cap_id)
+        return {
+            "cap_id": cap_id,
+            "deleted_version": clean_ver,
+            "was_published": was_published,
+            "remaining_versions_count": len(remaining),
+            "affected_nodes": affected_nodes,
+            "capability": cap_after,
+        }
+
+    @staticmethod
     async def list_published_catalog_for_domains(domains: list[str]) -> list[dict[str, Any]]:
         async with db_manager.get_connection() as conn:
             await MasterRepository.ensure_tables(conn)

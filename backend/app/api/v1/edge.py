@@ -860,6 +860,15 @@ async def trigger_my_published_test_gate(cap_id: str, version: str) -> dict[str,
     )
 
 
+@router.delete("/publisher/capabilities/{cap_id}/versions/{version}")
+async def withdraw_my_published_capability_version(cap_id: str, version: str) -> dict[str, Any]:
+    """开发端主动撤回等待测试/待主控审核的能力版本，便于修改后重新上传。"""
+    return await _post_or_get_master(
+        method="DELETE",
+        path=f"/api/v1/master/edge/publisher/capabilities/{cap_id}/versions/{version}",
+    )
+
+
 @router.get("/installed")
 async def list_edge_installed_capabilities() -> dict[str, Any]:
     """查询本机已从主控下载安装的托管能力列表与版本状态。"""

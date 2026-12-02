@@ -8,7 +8,9 @@ import {
   Download,
   MessageSquareWarning,
   Package,
+  Play,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   ThumbsDown,
   ThumbsUp,
@@ -35,10 +37,23 @@ interface PublishedCapVersion {
   version: string;
   status: string;
   test_passed: number;
+  test_report_json?: string;
   artifact_size_bytes?: number;
   artifact_pruned?: number;
   change_log: string;
   created_at: number;
+}
+
+function parseVersionTestIssues(raw?: string): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as { issues?: unknown };
+    return Array.isArray(parsed?.issues)
+      ? parsed.issues.map((item) => String(item)).filter(Boolean)
+      : [];
+  } catch {
+    return [];
+  }
 }
 
 interface PublishedCapItem {
@@ -127,6 +142,10 @@ export function MyPublishedCapabilitiesPanel({
   const [loadingInsights, setLoadingInsights] = useState(false);
   const [insightTab, setInsightTab] = useState<InsightTab>('versions');
   const [logEventFilter, setLogEventFilter] = useState<string>('ALL');
+  const [actionBanner, setActionBanner] = useState('');
+  const [confirmWithdrawKey, setConfirmWithdrawKey] = useState<string | null>(null);
+  const [withdrawingKey, setWithdrawingKey] = useState<string | null>(null);
+  const [retestingKey, setRetestingKey] = useState<string | null>(null);
 
   const loadList = useCallback(async () => {
     setLoading(true);
@@ -156,6 +175,7 @@ export function MyPublishedCapabilitiesPanel({
           );
         }
         setItems([]);
+        setInsights(null);
         return;
       }
       const data = json.data || {};
@@ -164,7 +184,10 @@ export function MyPublishedCapabilitiesPanel({
       setAutoPublishAllowed(canAuto);
       onPermissionDetected?.(canAuto);
       setItems(list);
-      if (list.length > 0 && !selectedCapId) {
+      if (list.length === 0) {
+        setSelectedCapId('');
+        setInsights(null);
+      } else if (!selectedCapId || !list.some((it) => it.cap_id === selectedCapId)) {
         setSelectedCapId(list[0].cap_id);
       }
     } finally {
@@ -211,6 +234,76 @@ export function MyPublishedCapabilitiesPanel({
       description: cap.description,
       version: nextVer,
       source_feedback_ids: fb ? [fb.feedback_id] : [],
+    });
+  };
+
+  const handleWithdrawVersion = async (cap: PublishedCapItem, version: string) => {
+    const key = `${cap.cap_id}:::${version}`;
+    setWithdrawingKey(key);
+    setActionBanner('');
+    try {
+      const res = await apiFetch(
+        `/api/v1/edge/publisher/capabilities/${cap.cap_id}/versions/${encodeURIComponent(version)}`,
+        { method: 'DELETE' }
+      );
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setActionBanner(String(json?.detail || `撤回版本 v${version} 失败`));
+        return;
+      }
+      setConfirmWithdrawKey(null);
+      setActionBanner(
+        `已撤回「${cap.name}」待审核/测试版本 v${version} 并清理主控草稿包，您现在可以直接重新打包上传`
+      );
+      await loadList();
+      if (!json?.data?.capability_removed && selectedCapId === cap.cap_id) {
+        await loadInsights(cap.cap_id);
+      }
+    } finally {
+      setWithdrawingKey(null);
+    }
+  };
+
+  const handleRetestVersion = async (cap: PublishedCapItem, version: string) => {
+    const key = `${cap.cap_id}:::${version}`;
+    setRetestingKey(key);
+    setActionBanner('');
+    try {
+      const res = await apiFetch(
+        `/api/v1/edge/publisher/capabilities/${cap.cap_id}/versions/${encodeURIComponent(version)}/test`,
+        { method: 'POST' }
+      );
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setActionBanner(String(json?.detail || `版本 v${version} 触发 Test Gate 失败`));
+        return;
+      }
+      const passed = Boolean(json?.data?.passed);
+      const issues: string[] = Array.isArray(json?.data?.report?.issues)
+        ? json.data.report.issues.map((x: unknown) => String(x)).filter(Boolean)
+        : [];
+      setActionBanner(
+        passed
+          ? `版本 v${version} Test Gate 校验通过`
+          : `版本 v${version} 测试未通过${issues.length > 0 ? `：${issues.join('；')}` : ''}`
+      );
+      await loadList();
+      if (selectedCapId === cap.cap_id) {
+        await loadInsights(cap.cap_id);
+      }
+    } finally {
+      setRetestingKey(null);
+    }
+  };
+
+  const handleReuploadVersion = (cap: PublishedCapItem, version: string) => {
+    onOpenWizard({
+      cap_type: cap.cap_type as PublishWizardInitialAsset['cap_type'],
+      cap_id: cap.cap_id,
+      name: cap.name,
+      domain: cap.domain,
+      description: cap.description,
+      version,
     });
   };
 
@@ -274,6 +367,19 @@ export function MyPublishedCapabilitiesPanel({
           </button>
         </div>
       </div>
+
+      {actionBanner && (
+        <div className="p-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--card-bg)] flex items-center justify-between gap-2 text-xs">
+          <span>{actionBanner}</span>
+          <button
+            type="button"
+            onClick={() => setActionBanner('')}
+            className="text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+          >
+            关闭
+          </button>
+        </div>
+      )}
 
       {/* 主区域：左列表 + 右洞察 */}
       {items.length === 0 ? (
@@ -424,24 +530,105 @@ export function MyPublishedCapabilitiesPanel({
                   <div className="space-y-3">
                     <div className="space-y-1.5">
                       <div className="font-semibold text-[11px] text-[var(--fg-secondary)]">多版本记录</div>
-                      {(insights.capability.versions || []).map((v) => (
-                        <div
-                          key={v.version_id}
-                          className="p-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] flex flex-wrap items-center justify-between gap-2 text-[11px]"
-                        >
-                          <div className="font-mono flex items-center gap-2">
-                            <span>v{v.version}</span>
-                            <span className="px-1.5 py-0.5 rounded border border-[var(--border-subtle)]">
-                              {v.status}
-                            </span>
-                            <span>{v.test_passed ? '✓ Test Passed' : '待测试'}</span>
-                            {v.artifact_pruned === 1 && (
-                              <span className="text-[10px] text-[var(--fg-secondary)]">(旧大包已按配额清理)</span>
+                      {(insights.capability.versions || []).map((v) => {
+                        const issues = parseVersionTestIssues(v.test_report_json);
+                        const verKey = `${insights.capability.cap_id}:::${v.version}`;
+                        const isPublished =
+                          v.status === 'PUBLISHED' ||
+                          v.version === insights.capability.published_version;
+                        return (
+                          <div
+                            key={v.version_id}
+                            className="p-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] space-y-1.5 text-[11px]"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="font-mono flex flex-wrap items-center gap-2">
+                                <span>v{v.version}</span>
+                                <span className="px-1.5 py-0.5 rounded border border-[var(--border-subtle)]">
+                                  {v.status}
+                                </span>
+                                <span
+                                  className={
+                                    v.test_passed
+                                      ? 'text-emerald-500'
+                                      : issues.length > 0
+                                        ? 'text-rose-500'
+                                        : ''
+                                  }
+                                >
+                                  {v.test_passed
+                                    ? '✓ Test Passed'
+                                    : issues.length > 0
+                                      ? '✗ Test Failed'
+                                      : '待测试/审核'}
+                                </span>
+                                {v.artifact_pruned === 1 && (
+                                  <span className="text-[10px] text-[var(--fg-secondary)]">(旧大包已按配额清理)</span>
+                                )}
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="text-[var(--fg-secondary)] mr-1">{v.change_log || '无变更备注'}</span>
+                                {!isPublished && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      disabled={retestingKey === verKey}
+                                      onClick={() => handleRetestVersion(insights.capability, v.version)}
+                                      className="px-2 py-0.5 rounded border border-[var(--border-subtle)] hover:bg-[var(--surface-hover)] flex items-center gap-1 disabled:opacity-50"
+                                    >
+                                      <Play className="w-3 h-3" />
+                                      <span>{retestingKey === verKey ? '测试中...' : '重测'}</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleReuploadVersion(insights.capability, v.version)}
+                                      title="使用当前版本号重新打包并覆盖上传此待审草稿"
+                                      className="px-2 py-0.5 rounded border border-emerald-500/40 text-emerald-500 hover:bg-emerald-500/10 flex items-center gap-1"
+                                    >
+                                      <Upload className="w-3 h-3" />
+                                      <span>重传</span>
+                                    </button>
+                                    {confirmWithdrawKey === verKey ? (
+                                      <span className="inline-flex items-center gap-1">
+                                        <button
+                                          type="button"
+                                          disabled={withdrawingKey === verKey}
+                                          onClick={() => handleWithdrawVersion(insights.capability, v.version)}
+                                          className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-medium disabled:opacity-50"
+                                        >
+                                          {withdrawingKey === verKey ? '撤回中...' : '确认撤回'}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => setConfirmWithdrawKey(null)}
+                                          className="px-1.5 py-0.5 rounded border border-[var(--border-subtle)] hover:bg-[var(--surface-hover)]"
+                                        >
+                                          取消
+                                        </button>
+                                      </span>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        onClick={() => setConfirmWithdrawKey(verKey)}
+                                        title="主动撤回等待审核/测试的版本，撤回后可直接重新上传"
+                                        className="px-2 py-0.5 rounded border border-rose-500/40 text-rose-500 hover:bg-rose-500/10 flex items-center gap-1"
+                                      >
+                                        <RotateCcw className="w-3 h-3" />
+                                        <span>撤回</span>
+                                      </button>
+                                    )}
+                                  </>
+                                )}
+                              </div>
+                            </div>
+                            {!v.test_passed && issues.length > 0 && (
+                              <div className="px-2.5 py-1 rounded-lg border border-rose-500/30 bg-rose-500/10 text-[10px] text-rose-500 font-mono break-all">
+                                未通过原因：{issues.join('；')}
+                              </div>
                             )}
                           </div>
-                          <span className="text-[var(--fg-secondary)]">{v.change_log || '无变更备注'}</span>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
 
                     <div className="space-y-1.5">

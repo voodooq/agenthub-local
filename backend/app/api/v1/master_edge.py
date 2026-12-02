@@ -241,6 +241,17 @@ async def publisher_run_test_gate(
     return {"success": True, "data": res}
 
 
+@router.delete("/publisher/capabilities/{cap_id}/versions/{version}")
+async def publisher_withdraw_capability_version(
+    cap_id: str,
+    version: str,
+    node: dict[str, Any] = Depends(verify_edge_node_request),
+) -> dict[str, Any]:
+    """开发端主动撤回等待测试或等待审核的非正式发布版本，便于修改后重传。"""
+    res = await market_gate_service.withdraw_publisher_capability_version(node, cap_id, version)
+    return {"success": True, "data": res}
+
+
 @router.get("/artifacts/{cap_id}/{version}")
 async def edge_download_capability_artifact(
     cap_id: str,

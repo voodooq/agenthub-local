@@ -585,6 +585,135 @@ class MarketGateService:
             logger.warning(f"[MarketGate] 清理历史废弃大包跳过 cap={cap_id}: {exc}")
         return res
 
+    async def delete_capability(self, cap_id: str, *, actor: str = "master_admin") -> dict[str, Any]:
+        """主控端管理员级联删除任意状态的能力及其全部版本、授权与磁盘资产包。"""
+        from .artifact_storage_service import artifact_storage_service
+
+        deleted = await MasterRepository.delete_capability_cascade(cap_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="能力不存在或已被删除")
+
+        try:
+            artifact_storage_service.delete_capability_artifacts(cap_id)
+        except Exception as exc:
+            logger.warning(f"[MarketGate] 清理已删除能力磁盘资产目录失败 cap={cap_id}: {exc}")
+
+        await MasterRepository.record_security_audit_event(
+            node_id="master_admin",
+            level="L2",
+            event_type="CAPABILITY_DELETED",
+            summary={
+                "cap_id": cap_id,
+                "name": deleted.get("name"),
+                "cap_type": deleted.get("cap_type"),
+                "prev_published_version": deleted.get("published_version"),
+                "actor": actor,
+            },
+        )
+        return {"deleted": True, **deleted}
+
+    async def delete_capability_version(
+        self,
+        cap_id: str,
+        version: str,
+        *,
+        actor: str = "master_admin",
+    ) -> dict[str, Any]:
+        """主控端管理员删除能力的指定版本（支持删除线上版本并自动下架以便重传）。"""
+        from .artifact_storage_service import artifact_storage_service
+
+        res = await MasterRepository.delete_capability_version(cap_id, version)
+        if not res:
+            raise HTTPException(status_code=404, detail="能力或指定版本不存在")
+
+        try:
+            artifact_storage_service.delete_version_artifact(cap_id, version.strip())
+        except Exception as exc:
+            logger.warning(f"[MarketGate] 清理已删除版本磁盘包失败 {cap_id}@{version}: {exc}")
+
+        await MasterRepository.record_security_audit_event(
+            node_id="master_admin",
+            level="L2",
+            event_type="CAPABILITY_VERSION_DELETED",
+            summary={
+                "cap_id": cap_id,
+                "version": version.strip(),
+                "was_published": res.get("was_published"),
+                "actor": actor,
+            },
+        )
+        return {"deleted": True, **res}
+
+    async def withdraw_publisher_capability_version(
+        self,
+        node: dict[str, Any],
+        cap_id: str,
+        version: str,
+    ) -> dict[str, Any]:
+        """开发端主动撤回等待测试或等待主控审核的非线上版本，方便修改后重新上传。"""
+        from .artifact_storage_service import artifact_storage_service
+
+        self.assert_publisher_permission(node)
+        node_id = str(node["node_id"])
+        role = str(node.get("bound_role") or "guest")
+        cap = await MasterRepository.get_capability(cap_id)
+        if not cap:
+            raise HTTPException(status_code=404, detail="CAPABILITY_NOT_FOUND")
+
+        owner = str(cap.get("owner_node_id") or "")
+        if owner and owner != node_id and role != "hq_admin":
+            raise HTTPException(status_code=403, detail="NOT_CAPABILITY_OWNER")
+
+        clean_ver = version.strip()
+        ver_row = await MasterRepository.get_capability_version(cap_id, clean_ver)
+        if not ver_row:
+            raise HTTPException(status_code=404, detail="CAPABILITY_VERSION_NOT_FOUND")
+
+        if (
+            str(ver_row.get("status") or "") == "PUBLISHED"
+            or str(cap.get("published_version") or "") == clean_ver
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="已正式上架发布的版本不可由客户端直接撤回，请联系主控管理员下架或删除",
+            )
+
+        res = await MasterRepository.delete_capability_version(cap_id, clean_ver)
+        if not res:
+            raise HTTPException(status_code=404, detail="CAPABILITY_VERSION_NOT_FOUND")
+
+        try:
+            artifact_storage_service.delete_version_artifact(cap_id, clean_ver)
+        except Exception as exc:
+            logger.warning(f"[MarketGate] 撤回清理版本磁盘包跳过 {cap_id}@{clean_ver}: {exc}")
+
+        capability_removed = False
+        if int(res.get("remaining_versions_count") or 0) == 0:
+            await MasterRepository.delete_capability_cascade(cap_id)
+            try:
+                artifact_storage_service.delete_capability_artifacts(cap_id)
+            except Exception as exc:
+                logger.warning(f"[MarketGate] 撤回清理空能力磁盘目录跳过 {cap_id}: {exc}")
+            capability_removed = True
+
+        await MasterRepository.record_security_audit_event(
+            node_id=node_id,
+            level="L1",
+            event_type="CAPABILITY_VERSION_WITHDRAWN",
+            summary={
+                "cap_id": cap_id,
+                "version": clean_ver,
+                "capability_removed": capability_removed,
+            },
+        )
+        return {
+            "withdrawn": True,
+            "cap_id": cap_id,
+            "version": clean_ver,
+            "capability_removed": capability_removed,
+            "capability": None if capability_removed else res.get("capability"),
+        }
+
     async def publisher_push_capability(
         self,
         node: dict[str, Any],
