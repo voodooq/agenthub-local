@@ -9,6 +9,8 @@ const MASTER_ADMIN_TOKEN_STORAGE_KEY = 'agenthub_master_admin_token';
 
 let cachedToken: string | null = null;
 let cachedMasterAdminToken: string | null = null;
+let tokenHandshakePromise: Promise<string> | null = null;
+let localTokenRejected = false;
 
 /**
  * 判断当前浏览器是否通过本机回环地址访问
@@ -58,46 +60,63 @@ export function clearMasterAdminToken(): void {
 }
 
 /**
- * 获取当前的访问令牌
+ * 获取当前的访问令牌（支持本机回环以及经过 Nginx Basic Auth 改写 Host=127.0.0.1 的远程反代访问）
  */
-export async function getAccessToken(): Promise<string> {
+export async function getAccessToken(forceRefresh = false): Promise<string> {
   if (typeof window === 'undefined') {
     return '';
   }
 
-  // 非本机域名访问远程主控时，跳过本机回环令牌握手
-  if (!isLoopbackHostname()) {
-    return '';
-  }
-
-  // 1. 优先从内存缓存中读取
-  if (cachedToken) {
-    return cachedToken;
-  }
-
-  // 2. 从本地 localStorage 中读取 (兼容旧 key)
-  const stored = localStorage.getItem(TOKEN_STORAGE_KEY) || localStorage.getItem(LEGACY_TOKEN_STORAGE_KEY);
-  if (stored) {
-    cachedToken = stored;
-    return stored;
-  }
-
-  // 3. 首次加载时尝试向本地后端握手自动获取令牌（仅限本机 127.0.0.1）
-  try {
-    const res = await fetch('/api/v1/auth/local-token');
-    if (res.ok) {
-      const data = await res.json();
-      if (data.token) {
-        cachedToken = data.token;
-        localStorage.setItem(TOKEN_STORAGE_KEY, data.token);
-        return data.token;
-      }
+  if (forceRefresh) {
+    cachedToken = null;
+    localTokenRejected = false;
+    localStorage.removeItem(TOKEN_STORAGE_KEY);
+    localStorage.removeItem(LEGACY_TOKEN_STORAGE_KEY);
+  } else {
+    // 1. 优先从内存缓存中读取
+    if (cachedToken) {
+      return cachedToken;
     }
-  } catch (err) {
-    console.warn('[apiClient] 本机自动握手令牌失败:', err);
+
+    // 2. 从本地 localStorage 中读取 (兼容旧 key)
+    const stored = localStorage.getItem(TOKEN_STORAGE_KEY) || localStorage.getItem(LEGACY_TOKEN_STORAGE_KEY);
+    if (stored) {
+      cachedToken = stored;
+      return stored;
+    }
+
+    // 若非信任域名且后端已明确拒绝本机握手，则本次会话不再重复探测
+    if (localTokenRejected) {
+      return '';
+    }
   }
 
-  return '';
+  // 3. 单飞并发去重握手（后端 LocalOnlyMiddleware 仅对 Host=127.0.0.1/localhost 放行下发）
+  if (!tokenHandshakePromise) {
+    tokenHandshakePromise = (async () => {
+      try {
+        const res = await fetch('/api/v1/auth/local-token');
+        if (res.ok) {
+          const data = await res.json();
+          if (data?.token) {
+            cachedToken = data.token;
+            localTokenRejected = false;
+            localStorage.setItem(TOKEN_STORAGE_KEY, data.token);
+            return String(data.token);
+          }
+        } else if (res.status === 403) {
+          localTokenRejected = true;
+        }
+      } catch (err) {
+        console.warn('[apiClient] 访问令牌握手失败:', err);
+      } finally {
+        tokenHandshakePromise = null;
+      }
+      return '';
+    })();
+  }
+
+  return tokenHandshakePromise;
 }
 
 /**
@@ -130,10 +149,27 @@ export async function apiFetch(input: RequestInfo | URL, init?: RequestInit): Pr
     headers.set('X-Access-Token', token);
   }
 
-  return fetch(input, {
+  const res = await fetch(input, {
     ...init,
     headers,
   });
+
+  // 若本地/反代环境下持有旧实例残留的过期 X-Access-Token，自动刷新握手一次并重试
+  if (res.status === 403 && !urlStr.includes('/api/v1/auth/local-token')) {
+    const errText = await res.clone().text().catch(() => '');
+    if (errText.includes('X-Access-Token')) {
+      const freshToken = await getAccessToken(true);
+      if (freshToken && freshToken !== token) {
+        headers.set('X-Access-Token', freshToken);
+        return fetch(input, {
+          ...init,
+          headers,
+        });
+      }
+    }
+  }
+
+  return res;
 }
 
 /**
