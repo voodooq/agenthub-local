@@ -93,6 +93,7 @@ import { EditedFilesCard } from '@/components/EditedFilesCard';
 import { DeliverablesCard } from '@/components/DeliverablesCard';
 import { useVerifiedWorkspacePaths } from '@/hooks/useVerifiedWorkspacePaths';
 import { buildActiveSystemOverride } from '@/utils/personalityHelper';
+import { fetchAgentHubRoleSnapshot } from '@/utils/roleAccess';
 import {
   MAX_AUTO_RETRY_ROUNDS,
   getRetryDelaySeconds,
@@ -1109,12 +1110,9 @@ function DesktopWorkbench() {
   };
 
   useEffect(() => {
-    fetch('/api/v1/health')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((h) => {
-        if (!h) return;
-        const role = String(h.agenthub_role || 'standalone');
-        if (role === 'master' || (!isLoopbackHostname() && role === 'hybrid')) {
+    fetchAgentHubRoleSnapshot()
+      .then((snap) => {
+        if (snap.role === 'master' || (!isLoopbackHostname() && snap.role === 'hybrid')) {
           setActiveNavHub('market');
         }
       })

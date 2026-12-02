@@ -34,7 +34,7 @@ async function parseResponseSafely(res: Response): Promise<{ json: any; rawText:
 function formatUpdateHttpError(res: Response, parsedJson: any, rawText: string, defaultMsg: string): string {
   if (res.status === 401 || res.status === 403) {
     if (!isLoopbackHostname()) {
-      return '远程域名下执行系统检测与更新，请先在「能力与主控 → 主控审批与发布台」输入 MASTER_ADMIN_TOKEN 登录后再操作（或请于本机 127.0.0.1 使用）。';
+      return '远程域名下执行系统检测与更新，请先在主控控制台输入 MASTER_ADMIN_TOKEN 登录后再操作（或请于本机 127.0.0.1 使用）。';
     }
     return String(parsedJson?.detail || rawText || '本机访问令牌校验未通过，请刷新页面重连');
   }

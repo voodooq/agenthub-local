@@ -159,6 +159,8 @@ class Settings(BaseSettings):
         if not self.secret_key:
             self.secret_key = secrets.token_hex(32)
 
+        self.agenthub_role = normalize_agenthub_role(self.agenthub_role)
+
         if not self.db_path:
             data_dir = get_writable_app_root() / "data"
             data_dir.mkdir(parents=True, exist_ok=True)
@@ -167,6 +169,29 @@ class Settings(BaseSettings):
         if not self.profile_path:
             profile_dir = Path(self.db_path).parent
             self.profile_path = str(profile_dir / "profile.md")
+
+
+VALID_AGENTHUB_ROLES: tuple[str, ...] = ("standalone", "edge", "master", "hybrid")
+
+
+def normalize_agenthub_role(raw_role: str | None) -> str:
+    """将运行角色标准化为四态之一，未识别配置安全回退为 standalone。"""
+    candidate = str(raw_role or "").strip().lower()
+    if candidate in VALID_AGENTHUB_ROLES:
+        return candidate
+    return "standalone"
+
+
+def is_master_control_enabled(role: str | None = None) -> bool:
+    """判断当前角色是否具备主控端管理与入站服务权限（master 或 hybrid）。"""
+    effective = normalize_agenthub_role(settings.agenthub_role if role is None else role)
+    return effective in ("master", "hybrid")
+
+
+def is_edge_client_enabled(role: str | None = None) -> bool:
+    """判断当前角色是否具备边缘客户端接入与能力发布权限（standalone / edge / hybrid）。"""
+    effective = normalize_agenthub_role(settings.agenthub_role if role is None else role)
+    return effective in ("standalone", "edge", "hybrid")
 
 
 settings = Settings()

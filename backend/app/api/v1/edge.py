@@ -10,9 +10,9 @@ from typing import Any
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 
-from ...core.config import settings
+from ...core.config import normalize_agenthub_role, settings
 from ...repository.edge_repository import EdgeRepository
 from ...schema.master_edge_schema import (
     EdgeCapabilityFeedbackRequest,
@@ -22,6 +22,7 @@ from ...schema.master_edge_schema import (
     LocalPublishPreviewRequest,
     LocalPublishPushRequest,
 )
+from ...service.master.edge_auth_guard import require_edge_role_enabled
 from ...service.edge.policy_guard import (
     KeystoreDriftError,
     compose_master_url_with_auth,
@@ -31,7 +32,11 @@ from ...service.edge.policy_guard import (
     strip_url_credentials,
 )
 
-router = APIRouter(prefix="/edge", tags=["EdgeClient"])
+router = APIRouter(
+    prefix="/edge",
+    tags=["EdgeClient"],
+    dependencies=[Depends(require_edge_role_enabled)],
+)
 
 
 def _format_master_http_error(status_code: int, raw_text: str) -> str:
@@ -115,7 +120,7 @@ async def get_edge_status() -> dict[str, Any]:
     state = await EdgeRepository.get_edge_state()
     data = asdict(eval_res)
     data["master_base_url"] = strip_url_credentials(str(state.get("master_base_url") or "")) if state else ""
-    data["agenthub_role"] = settings.agenthub_role
+    data["agenthub_role"] = normalize_agenthub_role(settings.agenthub_role)
     return {"success": True, "data": data}
 
 

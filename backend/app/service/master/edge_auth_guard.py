@@ -19,7 +19,12 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from fastapi import HTTPException, Request
 
-from ...core.config import settings
+from ...core.config import (
+    is_edge_client_enabled,
+    is_master_control_enabled,
+    normalize_agenthub_role,
+    settings,
+)
 from ...repository.master_repository import MasterRepository
 
 
@@ -216,4 +221,32 @@ async def verify_master_admin_access(request: Request) -> str:
     if settings.access_token and local_tok and secrets.compare_digest(local_tok, settings.access_token):
         return "local_master_admin"
     raise HTTPException(status_code=403, detail="MASTER_ADMIN_FORBIDDEN")
+
+
+async def require_master_role_enabled() -> str:
+    """校验当前实例角色是否启用主控端服务（仅 master / hybrid 放行）。"""
+    role = normalize_agenthub_role(settings.agenthub_role)
+    if not is_master_control_enabled(role):
+        raise HTTPException(
+            status_code=403,
+            detail=f"MASTER_ROLE_DISABLED: 当前节点运行角色为 {role}，未启用主控管理与控制面服务。",
+        )
+    return role
+
+
+async def verify_master_admin_role_and_access(request: Request) -> str:
+    """先验证实例角色支持主控管理，再校验管理员访问令牌。"""
+    await require_master_role_enabled()
+    return await verify_master_admin_access(request)
+
+
+async def require_edge_role_enabled() -> str:
+    """校验当前实例角色是否具备边缘客户端能力（纯 master 禁止作为边缘端接入）。"""
+    role = normalize_agenthub_role(settings.agenthub_role)
+    if not is_edge_client_enabled(role):
+        raise HTTPException(
+            status_code=403,
+            detail="EDGE_ROLE_DISABLED_ON_MASTER: 当前节点处于纯主控模式（master），不可作为边缘客户端接入或推送。",
+        )
+    return role
 

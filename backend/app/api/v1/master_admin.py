@@ -19,21 +19,22 @@ from ...schema.master_edge_schema import (
     ReviewMarketRequest,
     UpdateNodePublisherRoleRequest,
 )
+from ...core.config import normalize_agenthub_role
 from ...service.master.artifact_storage_service import artifact_storage_service
-from ...service.master.edge_auth_guard import verify_master_admin_access
+from ...service.master.edge_auth_guard import verify_master_admin_role_and_access
 from ...service.master.market_gate_service import market_gate_service
 from ...service.master.retro_inbox_service import retro_inbox_service
 
 router = APIRouter(
     prefix="/master/admin",
     tags=["MasterAdmin"],
-    dependencies=[Depends(verify_master_admin_access)],
+    dependencies=[Depends(verify_master_admin_role_and_access)],
 )
 
 
 @router.get("/auth/session")
 async def get_master_admin_session(
-    admin_actor: str = Depends(verify_master_admin_access),
+    admin_actor: str = Depends(verify_master_admin_role_and_access),
 ) -> dict[str, Any]:
     """校验当前主控管理端访问凭证是否有效（供远程域名浏览器登录框验证使用）。"""
     from ...core.config import settings
@@ -42,7 +43,7 @@ async def get_master_admin_session(
         "success": True,
         "data": {
             "actor": admin_actor,
-            "agenthub_role": settings.agenthub_role,
+            "agenthub_role": normalize_agenthub_role(settings.agenthub_role),
             "remote_auth_enabled": bool((settings.master_admin_token or "").strip()),
         },
     }
@@ -108,7 +109,7 @@ async def list_market_access_requests(status: str | None = Query(default=None)) 
 async def review_market_access_request(
     request_id: str,
     payload: ReviewMarketRequest,
-    admin_actor: str = Depends(verify_master_admin_access),
+    admin_actor: str = Depends(verify_master_admin_role_and_access),
 ) -> dict[str, Any]:
     """审批节点市场准入申请。"""
     res = await market_gate_service.review_market_request(request_id, payload, reviewed_by=admin_actor)
@@ -196,7 +197,7 @@ async def list_master_entitlements(
 async def review_master_entitlement(
     entitlement_id: int,
     payload: ReviewEntitlementRequest,
-    admin_actor: str = Depends(verify_master_admin_access),
+    admin_actor: str = Depends(verify_master_admin_role_and_access),
 ) -> dict[str, Any]:
     """审批节点单项能力调用申请。"""
     res = await market_gate_service.review_entitlement(

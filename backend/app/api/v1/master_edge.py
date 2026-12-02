@@ -27,6 +27,7 @@ from ...service.master.artifact_storage_service import (
 )
 from ...service.master.audit_risk_service import audit_risk_service
 from ...service.master.edge_auth_guard import (
+    require_master_role_enabled,
     verify_activate_pop_signature,
     verify_edge_node_request,
     verify_edge_stream_request,
@@ -34,7 +35,11 @@ from ...service.master.edge_auth_guard import (
 from ...service.master.market_gate_service import market_gate_service
 from ...service.master.retro_inbox_service import retro_inbox_service
 
-router = APIRouter(prefix="/master/edge", tags=["MasterEdgeGateway"])
+router = APIRouter(
+    prefix="/master/edge",
+    tags=["MasterEdgeGateway"],
+    dependencies=[Depends(require_master_role_enabled)],
+)
 
 
 @router.post("/activate")

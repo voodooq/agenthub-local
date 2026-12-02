@@ -38,6 +38,7 @@ import { MountedEntitiesSelector } from './agents/MountedEntitiesSelector';
 import { ExpertKnowledgeAndApiPanel, BoundKBItem } from './ExpertKnowledgeAndApiPanel';
 import { ModelOption } from '@/components/ModelSelector';
 import { apiFetch } from '@/utils/apiClient';
+import { useAgentHubRole } from '@/utils/roleAccess';
 import {
   fetchWorkspaceSkills,
   getCachedWorkspaceSkills,
@@ -178,6 +179,7 @@ export function AgentsView({
   const [apiError, setApiError] = useState<string | null>(null);
   const [nlPrompt, setNlPrompt] = useState('');
   const [nlGenerating, setNlGenerating] = useState(false);
+  const { canEdgeClient } = useAgentHubRole();
   const [publishWizardAsset, setPublishWizardAsset] = useState<PublishWizardInitialAsset | null>(null);
   const [scheduleEnabled, setScheduleEnabled] = useState(false);
   const [scheduleCron, setScheduleCron] = useState('0 18 * * *');
@@ -1014,23 +1016,25 @@ export function AgentsView({
                         </div>
                       ) : (
                         <div className="flex items-center space-x-1">
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setPublishWizardAsset({
-                                cap_type: 'expert',
-                                local_id: agent.id,
-                                name: agent.name,
-                                description: agent.description || '',
-                              });
-                            }}
-                            className="flex items-center space-x-1 px-2 py-1 rounded-lg text-muted-foreground hover:text-emerald-500 hover:bg-emerald-500/10 transition-colors text-xs font-medium"
-                            title="一键打包并推送此专家及其关联依赖至主控能力市场"
-                          >
-                            <Upload className="w-3.5 h-3.5" />
-                            <span className="text-[11px]">上架</span>
-                          </button>
+                          {canEdgeClient && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setPublishWizardAsset({
+                                  cap_type: 'expert',
+                                  local_id: agent.id,
+                                  name: agent.name,
+                                  description: agent.description || '',
+                                });
+                              }}
+                              className="flex items-center space-x-1 px-2 py-1 rounded-lg text-muted-foreground hover:text-emerald-500 hover:bg-emerald-500/10 transition-colors text-xs font-medium"
+                              title="一键打包并推送此专家及其关联依赖至主控能力市场"
+                            >
+                              <Upload className="w-3.5 h-3.5" />
+                              <span className="text-[11px]">上架</span>
+                            </button>
+                          )}
                           <button
                             onClick={(e) => handleOpenEditModal(agent, e)}
                             className="flex items-center space-x-1 px-2 py-1 rounded-lg text-muted-foreground hover:text-emerald-500 hover:bg-emerald-500/10 transition-colors text-xs font-medium"
@@ -2029,11 +2033,13 @@ export function AgentsView({
         </div>
       )}
 
-      <CapabilityPublishWizardModal
-        open={Boolean(publishWizardAsset)}
-        initialAsset={publishWizardAsset}
-        onClose={() => setPublishWizardAsset(null)}
-      />
+      {canEdgeClient && (
+        <CapabilityPublishWizardModal
+          open={Boolean(publishWizardAsset)}
+          initialAsset={publishWizardAsset}
+          onClose={() => setPublishWizardAsset(null)}
+        />
+      )}
     </div>
   );
 }

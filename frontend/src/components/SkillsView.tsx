@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { Workspace, SkillItem } from '@/types';
 import { apiFetch } from '@/utils/apiClient';
+import { useAgentHubRole } from '@/utils/roleAccess';
 import { useLanguage } from '@/context/LanguageContext';
 import {
   fetchWorkspaceSkills,
@@ -37,6 +38,7 @@ interface SkillsViewProps {
 
 export function SkillsView({ workspace }: SkillsViewProps) {
   const { t } = useLanguage();
+  const { canEdgeClient } = useAgentHubRole();
   const [activeTab, setActiveTab] = useState<'explore' | 'mcp' | 'skills'>('skills');
   const [searchQuery, setSearchQuery] = useState('');
   const [activeCategory, setActiveCategory] = useState(ALL_CATEGORY);
@@ -421,7 +423,7 @@ export function SkillsView({ workspace }: SkillsViewProps) {
                         </span>
 
                         <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition">
-                          {!sk.managed_by_master && (
+                          {canEdgeClient && !sk.managed_by_master && (
                             <button
                               type="button"
                               onClick={(e) => {
@@ -504,11 +506,13 @@ export function SkillsView({ workspace }: SkillsViewProps) {
         }}
       />
 
-      <CapabilityPublishWizardModal
-        open={Boolean(publishWizardAsset)}
-        initialAsset={publishWizardAsset}
-        onClose={() => setPublishWizardAsset(null)}
-      />
+      {canEdgeClient && (
+        <CapabilityPublishWizardModal
+          open={Boolean(publishWizardAsset)}
+          initialAsset={publishWizardAsset}
+          onClose={() => setPublishWizardAsset(null)}
+        />
+      )}
     </div>
   );
 }

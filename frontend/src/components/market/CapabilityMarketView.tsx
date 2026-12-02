@@ -13,7 +13,8 @@ import {
   ThumbsUp,
   ThumbsDown,
 } from 'lucide-react';
-import { apiFetch, isLoopbackHostname } from '@/utils/apiClient';
+import { apiFetch } from '@/utils/apiClient';
+import { useAgentHubRole } from '@/utils/roleAccess';
 import { EdgeActivationModal } from './EdgeActivationModal';
 import { NodeGateAdminPanel } from '../master/NodeGateAdminPanel';
 import {
@@ -46,12 +47,11 @@ interface CatalogItem {
 }
 
 /**
- * 能力发布市场与零信任主控中枢视图（v1.9.0）
+ * 能力发布市场与零信任主控中枢视图（v1.8.9+ / v1.8.10 按角色垂直隔离）
  */
 export function CapabilityMarketView() {
-  const [viewMode, setViewMode] = useState<'edge' | 'publisher' | 'master'>(() =>
-    !isLoopbackHostname() ? 'master' : 'edge'
-  );
+  const { loaded: roleLoaded, canMasterControl, canEdgeClient } = useAgentHubRole();
+  const [viewMode, setViewMode] = useState<'edge' | 'publisher' | 'master'>('edge');
   const [edgeStatus, setEdgeStatus] = useState<EdgeStatusData | null>(null);
   const [catalog, setCatalog] = useState<CatalogItem[]>([]);
   const [applyReason, setApplyReason] = useState('');
@@ -66,20 +66,21 @@ export function CapabilityMarketView() {
   const [feedbackRating, setFeedbackRating] = useState<1 | -1>(1);
   const [busy, setBusy] = useState(false);
 
+  useEffect(() => {
+    if (!roleLoaded) return;
+    if (canMasterControl && !canEdgeClient) {
+      setViewMode('master');
+    } else if (!canMasterControl && viewMode === 'master') {
+      setViewMode('edge');
+    }
+  }, [roleLoaded, canMasterControl, canEdgeClient, viewMode]);
+
   const loadEdgeStatusAndCatalog = useCallback(async () => {
+    if (!roleLoaded || !canEdgeClient) {
+      return;
+    }
     setBusy(true);
     try {
-      const hRes = await fetch('/api/v1/health').catch(() => null);
-      if (hRes && hRes.ok) {
-        const hJson = await hRes.json().catch(() => null);
-        const role = String(hJson?.agenthub_role || '');
-        if (role === 'master' || !isLoopbackHostname()) {
-          setViewMode('master');
-          if (!isLoopbackHostname()) {
-            return;
-          }
-        }
-      }
       const stRes = await apiFetch('/api/v1/edge/status');
       if (stRes.ok) {
         const stJson = await stRes.json();
@@ -97,7 +98,7 @@ export function CapabilityMarketView() {
     } finally {
       setBusy(false);
     }
-  }, []);
+  }, [roleLoaded, canEdgeClient]);
 
   useEffect(() => {
     loadEdgeStatusAndCatalog();
@@ -184,6 +185,27 @@ export function CapabilityMarketView() {
     }
   };
 
+  const effectiveViewMode: 'edge' | 'publisher' | 'master' =
+    !roleLoaded
+      ? 'edge'
+      : canMasterControl && !canEdgeClient
+        ? 'master'
+        : !canMasterControl && viewMode === 'master'
+          ? 'edge'
+          : viewMode;
+
+  const isMasterOnly = canMasterControl && !canEdgeClient;
+  const headerTitle = isMasterOnly
+    ? '零信任主控审批与发布台'
+    : canMasterControl
+      ? '能力发布市场与零信任主控中枢'
+      : '能力发布市场与远程协作';
+  const headerSubtitle = isMasterOnly
+    ? '纯控制面签名许可 · 节点准入审批 · 全网能力分发治理'
+    : canMasterControl
+      ? '混合一体机模式 · 主控审批治理与边缘市场双域协同'
+      : '端云零信任对接 · 本地能力上架推送与跨端遥测观测';
+
   const leaseHours = edgeStatus ? Math.floor((edgeStatus.lease_remaining_seconds || 0) / 3600) : 0;
 
   return (
@@ -194,63 +216,67 @@ export function CapabilityMarketView() {
           <div className="flex items-center gap-2.5">
             <ShieldCheck className="w-5 h-5" />
             <div>
-              <h1 className="text-base font-semibold">能力发布市场与零信任主控中枢</h1>
-              <p className="text-xs text-[var(--fg-secondary)]">
-                纯控制面签名许可 · 双阶段门禁 · 零业务流量中转
-              </p>
+              <h1 className="text-base font-semibold">{headerTitle}</h1>
+              <p className="text-xs text-[var(--fg-secondary)]">{headerSubtitle}</p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
-            {edgeStatus?.connected && edgeStatus.valid && (
-              <button
-                type="button"
-                onClick={() => {
-                  setWizardInitialAsset(null);
-                  setShowPublishWizard(true);
-                }}
-                className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5"
-              >
-                <Upload className="w-3.5 h-3.5" />
-                <span>推送能力上架</span>
-              </button>
-            )}
-            <div className="inline-flex rounded-xl border border-[var(--border-subtle)] p-0.5 bg-[var(--card-bg)] text-xs">
-              <button
-                type="button"
-                onClick={() => setViewMode('edge')}
-                className={`px-3 py-1 rounded-lg font-medium ${
-                  viewMode === 'edge'
-                    ? 'bg-[var(--fg-primary)] text-[var(--bg-primary)]'
-                    : 'text-[var(--fg-secondary)]'
-                }`}
-              >
-                边缘能力市场
-              </button>
-              <button
-                type="button"
-                onClick={() => setViewMode('publisher')}
-                className={`px-3 py-1 rounded-lg font-medium ${
-                  viewMode === 'publisher'
-                    ? 'bg-[var(--fg-primary)] text-[var(--bg-primary)]'
-                    : 'text-[var(--fg-secondary)]'
-                }`}
-              >
-                我的发布与观测
-              </button>
-              <button
-                type="button"
-                onClick={() => setViewMode('master')}
-                className={`px-3 py-1 rounded-lg font-medium ${
-                  viewMode === 'master'
-                    ? 'bg-[var(--fg-primary)] text-[var(--bg-primary)]'
-                    : 'text-[var(--fg-secondary)]'
-                }`}
-              >
-                主控审批与发布台
-              </button>
+          {roleLoaded && (
+            <div className="flex items-center gap-2">
+              {canEdgeClient && edgeStatus?.connected && edgeStatus.valid && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWizardInitialAsset(null);
+                    setShowPublishWizard(true);
+                  }}
+                  className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>推送能力上架</span>
+                </button>
+              )}
+              {canEdgeClient && (
+                <div className="inline-flex rounded-xl border border-[var(--border-subtle)] p-0.5 bg-[var(--card-bg)] text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('edge')}
+                    className={`px-3 py-1 rounded-lg font-medium ${
+                      effectiveViewMode === 'edge'
+                        ? 'bg-[var(--fg-primary)] text-[var(--bg-primary)]'
+                        : 'text-[var(--fg-secondary)]'
+                    }`}
+                  >
+                    边缘能力市场
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('publisher')}
+                    className={`px-3 py-1 rounded-lg font-medium ${
+                      effectiveViewMode === 'publisher'
+                        ? 'bg-[var(--fg-primary)] text-[var(--bg-primary)]'
+                        : 'text-[var(--fg-secondary)]'
+                    }`}
+                  >
+                    我的发布与观测
+                  </button>
+                  {canMasterControl && (
+                    <button
+                      type="button"
+                      onClick={() => setViewMode('master')}
+                      className={`px-3 py-1 rounded-lg font-medium ${
+                        effectiveViewMode === 'master'
+                          ? 'bg-[var(--fg-primary)] text-[var(--bg-primary)]'
+                          : 'text-[var(--fg-secondary)]'
+                      }`}
+                    >
+                      主控审批与发布台
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
-          </div>
+          )}
         </div>
 
         {banner && (
@@ -259,9 +285,13 @@ export function CapabilityMarketView() {
           </div>
         )}
 
-        {viewMode === 'master' ? (
+        {!roleLoaded ? (
+          <div className="p-8 rounded-2xl border border-[var(--border-subtle)] bg-[var(--card-bg)] text-center text-xs text-[var(--fg-secondary)]">
+            正在验证当前节点运行角色与权限边界...
+          </div>
+        ) : canMasterControl && effectiveViewMode === 'master' ? (
           <NodeGateAdminPanel />
-        ) : viewMode === 'publisher' ? (
+        ) : canEdgeClient && effectiveViewMode === 'publisher' ? (
           !edgeStatus?.connected ? (
             <div className="p-8 rounded-2xl border border-[var(--border-subtle)] bg-[var(--card-bg)] text-center space-y-2 text-xs">
               <Lock className="w-7 h-7 mx-auto text-[var(--fg-secondary)]" />
@@ -502,24 +532,28 @@ export function CapabilityMarketView() {
         )}
       </div>
 
-      <EdgeActivationModal
-        isOpen={showActivateModal}
-        initialMasterUrl={edgeStatus?.master_base_url || ''}
-        lockReason={edgeStatus?.lock_reason || ''}
-        onClose={() => setShowActivateModal(false)}
-        onActivated={loadEdgeStatusAndCatalog}
-      />
+      {canEdgeClient && (
+        <>
+          <EdgeActivationModal
+            isOpen={showActivateModal}
+            initialMasterUrl={edgeStatus?.master_base_url || ''}
+            lockReason={edgeStatus?.lock_reason || ''}
+            onClose={() => setShowActivateModal(false)}
+            onActivated={loadEdgeStatusAndCatalog}
+          />
 
-      <CapabilityPublishWizardModal
-        open={showPublishWizard}
-        initialAsset={wizardInitialAsset}
-        autoPublishAllowed={autoPublishAllowed}
-        onClose={() => setShowPublishWizard(false)}
-        onPublished={() => {
-          setPublisherRefreshSig((n) => n + 1);
-          setViewMode('publisher');
-        }}
-      />
+          <CapabilityPublishWizardModal
+            open={showPublishWizard}
+            initialAsset={wizardInitialAsset}
+            autoPublishAllowed={autoPublishAllowed}
+            onClose={() => setShowPublishWizard(false)}
+            onPublished={() => {
+              setPublisherRefreshSig((n) => n + 1);
+              setViewMode('publisher');
+            }}
+          />
+        </>
+      )}
     </div>
   );
 }

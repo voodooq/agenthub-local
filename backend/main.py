@@ -24,7 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
 import psutil
 
-from app.core.config import settings
+from app.core.config import is_edge_client_enabled, settings
 from app.core.logging_config import setup_logging, logger
 from app.core.runtime_paths import get_bundle_root, get_effective_app_root, get_writable_app_root
 from app.repository.db import db_manager
@@ -280,14 +280,15 @@ async def lifespan(app: FastAPI):
 
     clawbot_keepalive_task = asyncio.create_task(_clawbot_keepalive_loop())
 
-    try:
-        from app.service.edge.heartbeat_agent import edge_heartbeat_agent
-        from app.service.edge.policy_guard import edge_policy_guard
+    if is_edge_client_enabled():
+        try:
+            from app.service.edge.heartbeat_agent import edge_heartbeat_agent
+            from app.service.edge.policy_guard import edge_policy_guard
 
-        await edge_policy_guard.evaluate_edge_runtime_gate()
-        edge_heartbeat_agent.start_background_loop(interval_seconds=60.0)
-    except Exception as hb_err:
-        logger.debug(f"[EdgeHeartbeat] 启动后台心跳调度跳过: {hb_err}")
+            await edge_policy_guard.evaluate_edge_runtime_gate()
+            edge_heartbeat_agent.start_background_loop(interval_seconds=60.0)
+        except Exception as hb_err:
+            logger.debug(f"[EdgeHeartbeat] 启动后台心跳调度跳过: {hb_err}")
 
     try:
         yield

@@ -40,6 +40,7 @@ import {
 import { Conversation, StatusPillData, Workspace } from '@/types';
 import { useAppVersion } from '@/config/version';
 import { apiFetch } from '@/utils/apiClient';
+import { useAgentHubRole } from '@/utils/roleAccess';
 import { ServerFolderBrowser } from './ServerFolderBrowser';
 import { ShareConversationModal } from './ShareConversationModal';
 
@@ -144,6 +145,7 @@ export function Sidebar({
   collapseSignal = 0,
 }: SidebarProps) {
   const { tag: appVersionTag } = useAppVersion();
+  const { canMasterControl, canEdgeClient } = useAgentHubRole();
   const [isCollapsed, setIsCollapsed] = useState(false);
   const [isSystemMenuOpen, setIsSystemMenuOpen] = useState(false);
 
@@ -434,8 +436,13 @@ export function Sidebar({
     },
     {
       id: 'market',
-      label: '能力与主控',
-      title: '能力发布市场与零信任主控中枢 (v1.8)',
+      label: canMasterControl && !canEdgeClient ? '主控中枢' : canMasterControl ? '能力与主控' : '能力市场',
+      title:
+        canMasterControl && !canEdgeClient
+          ? '零信任主控审批与发布台'
+          : canMasterControl
+            ? '能力发布市场与零信任主控中枢 (混合模式)'
+            : '能力发布市场与远程协作',
       icon: <ShieldCheck className="w-3.5 h-3.5 shrink-0" />,
       spanFull: true,
     },
