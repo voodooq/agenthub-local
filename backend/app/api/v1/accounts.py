@@ -13,6 +13,7 @@ from ...service.quota_monitor import quota_monitor
 from ...service.antigravity_service import antigravity_service
 from ...service.audit_service import audit_service
 from ...core.logging_config import logger
+from ...core.oauth_google import is_google_api_key
 
 router = APIRouter(prefix="/accounts", tags=["Accounts"])
 
@@ -149,8 +150,10 @@ async def test_account(account_id: int = Path(...)):
             client_kwargs["proxy"] = proxy
         try:
             async with httpx.AsyncClient(**client_kwargs) as client:
+                # 统一通过 x-goog-api-key 请求头鉴权，兼容 AIza 与新版 AQ. 密钥且避免入 URL 日志
                 resp = await client.get(
-                    f"https://generativelanguage.googleapis.com/v1beta/models?key={target.credentials}"
+                    "https://generativelanguage.googleapis.com/v1beta/models",
+                    headers={"x-goog-api-key": target.credentials.strip()},
                 )
                 if resp.status_code == 200:
                     if target.status != "active":
@@ -432,7 +435,7 @@ class CliTerminalOpenRequest(_Base):
 class ApiKeyAddRequest(_Base):
     """添加 Google AI Studio 官方免费 API Key 请求"""
     name: str = _Field(..., description="账号别名（唯一，例如 my-gmail-key）")
-    api_key: str = _Field(..., description="官方免费 API Key (以 AIzaSy 开头)")
+    api_key: str = _Field(..., description="官方免费 API Key (以 AIza 或 AQ. 开头)")
     priority: int = _Field(default=1, description="调度优先级")
 
 
@@ -443,8 +446,11 @@ async def add_api_key_account(req: ApiKeyAddRequest):
     name = req.name.strip()
     if not key:
         raise HTTPException(status_code=400, detail="API Key 不能为空")
-    if not key.startswith("AIzaSy"):
-        raise HTTPException(status_code=400, detail="Google AI Studio 官方 API Key 通常以 'AIzaSy' 开头，请核对您复制的密钥")
+    if not is_google_api_key(key):
+        raise HTTPException(
+            status_code=400,
+            detail="Google AI Studio 官方 API Key 应以 'AIza' 或 'AQ.' 开头且不含多余空格，请核对您复制的密钥",
+        )
 
     existing = await AccountRepository.get_by_name(name)
     if existing:

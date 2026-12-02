@@ -13,7 +13,7 @@ import httpx
 
 from ..core.config import settings
 from ..core.logging_config import logger
-from ..core.oauth_google import GOOGLE_OAUTH_COMPLIANCE_BLOCK_MSG
+from ..core.oauth_google import GOOGLE_OAUTH_COMPLIANCE_BLOCK_MSG, is_google_api_key
 
 
 class GeminiAPIException(Exception):
@@ -400,13 +400,13 @@ class GeminiClient:
 
         is_oauth = cleaned_cred.startswith("ya29.") or auth_type in ("oauth_google_one", "oauth_personal", "google_oauth")
 
-        if is_oauth and not cleaned_cred.startswith("AIzaSy"):
+        if is_oauth and not is_google_api_key(cleaned_cred):
             raise GeminiAPIException(status_code=403, message=GOOGLE_OAUTH_COMPLIANCE_BLOCK_MSG)
 
-        # 3. 官方 AI Studio REST API Key 通道 (AIzaSy...)
+        # 3. 官方 AI Studio REST API Key 通道 (AIza... / AQ....)
         api_model_id = cls.resolve_model_id(model_name)
-        headers: dict[str, str] = {}
-        url = f"{cls.BASE_URL}/{api_model_id}:streamGenerateContent?alt=sse&key={cleaned_cred}"
+        headers: dict[str, str] = {"x-goog-api-key": cleaned_cred}
+        url = f"{cls.BASE_URL}/{api_model_id}:streamGenerateContent?alt=sse"
 
         generation_config: dict[str, Any] = {"temperature": temperature}
 
@@ -527,7 +527,7 @@ class GeminiClient:
 
         is_oauth = cleaned_cred.startswith("ya29.") or auth_type in ("oauth_google_one", "oauth_personal", "google_oauth")
 
-        if is_oauth and not cleaned_cred.startswith("AIzaSy"):
+        if is_oauth and not is_google_api_key(cleaned_cred):
             return {
                 "valid": False,
                 "latency_ms": 0.0,
@@ -540,8 +540,8 @@ class GeminiClient:
 
         for m in test_models:
             api_model_id = cls.resolve_model_id(m) if not strict_model else m
-            headers: dict[str, str] = {}
-            url = f"{cls.BASE_URL}/{api_model_id}:generateContent?key={cleaned_cred}"
+            headers: dict[str, str] = {"x-goog-api-key": cleaned_cred}
+            url = f"{cls.BASE_URL}/{api_model_id}:generateContent"
 
             payload = {
                 "contents": [{"role": "user", "parts": [{"text": "ping"}]}],

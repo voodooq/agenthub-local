@@ -878,7 +878,15 @@ export function AccountModal({ isOpen, onClose, onRefresh }: AccountModalProps) 
           priority: Number(apiKeyPriority),
         }),
       });
-      const resData = await res.json();
+      const rawText = await res.text().catch(() => '');
+      let resData: any = {};
+      if (rawText) {
+        try {
+          resData = JSON.parse(rawText);
+        } catch {
+          resData = { detail: rawText };
+        }
+      }
       if (res.ok) {
         setFeedbackMsg({ success: true, msg: `官方免费 API Key [${apiKeyName.trim()}] 已成功加入算力池！` });
         setApiKeyName('');
@@ -2152,7 +2160,7 @@ export function AccountModal({ isOpen, onClose, onRefresh }: AccountModalProps) 
                           <span className="w-4 h-4 rounded-full bg-teal-500/20 text-teal-700 dark:text-teal-300 flex items-center justify-center text-[10px]">2</span>
                           <span>创建 Key</span>
                         </div>
-                        <p className="text-muted-foreground leading-tight">点击 Create API key 复制生成的 AIzaSy... 密钥</p>
+                        <p className="text-muted-foreground leading-tight">点击 Create API key 复制生成的 AIza... / AQ.... 密钥</p>
                       </div>
 
                       <div className="p-2.5 rounded-xl bg-surface-100 border border-border space-y-1">
@@ -2201,12 +2209,12 @@ export function AccountModal({ isOpen, onClose, onRefresh }: AccountModalProps) 
 
                     <div>
                       <label className="block text-xs font-medium text-foreground/90 mb-1.5">
-                        Google API Key (以 AIzaSy 开头)
+                        Google API Key (支持 AIza... 或新版 AQ. 开头)
                       </label>
                       <input
                         type="text"
                         required
-                        placeholder="粘贴以 AIzaSy 开头的密钥"
+                        placeholder="粘贴以 AIza 或 AQ. 开头的官方密钥"
                         value={apiKeyValue}
                         onChange={(e) => setApiKeyValue(e.target.value)}
                         disabled={apiKeyLoading}

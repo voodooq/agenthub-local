@@ -29,8 +29,16 @@ from ..repository.account_repository import AccountRepository
 GOOGLE_OAUTH_COMPLIANCE_BLOCK_MSG = (
     "根据 Google Antigravity 服务条款（antigravity.google/terms），禁止抽取客户端 OAuth 凭据"
     "在官方 Runtime 之外直连内部 CloudCode 接口或改造成裸模型代理。"
-    "请改用本机原版 Antigravity CLI 无头运行时、官方 Google AI Studio API Key（AIzaSy...）或本地模型通道。"
+    "请改用本机原版 Antigravity CLI 无头运行时、官方 Google AI Studio API Key（AIza... / AQ....）或本地模型通道。"
 )
+
+
+def is_google_api_key(credential: str | None) -> bool:
+    """校验是否为合法 Google AI Studio / Gemini 官方 API Key（兼容 AIza 与新版 AQ. 前缀）。"""
+    key = (credential or "").strip()
+    if not key or key.startswith("ya29.") or any(ch.isspace() for ch in key):
+        return False
+    return (key.startswith("AIza") or key.startswith("AQ.")) and len(key) >= 20
 
 
 class GoogleOAuthManager:

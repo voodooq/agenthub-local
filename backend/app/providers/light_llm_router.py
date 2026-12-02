@@ -7,6 +7,7 @@ from typing import Any
 import httpx
 
 from ..core.logging_config import logger
+from ..core.oauth_google import is_google_api_key
 
 
 class LightLLMRouter:
@@ -57,7 +58,7 @@ class LightLLMRouter:
             accs = await AccountRepository.get_all()
             for a in accs:
                 cred = (getattr(a, "credentials", "") or "").strip()
-                if a.auth_type == "api_key" and cred.startswith("AIzaSy"):
+                if a.auth_type == "api_key" and is_google_api_key(cred):
                     nodes.append({
                         "id": a.id,
                         "name": a.name,

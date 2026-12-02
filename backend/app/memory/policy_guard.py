@@ -56,7 +56,7 @@ class MemoryPolicyGuard:
     )
     # 常见云商与模型 API Key
     _OPENAI_STYLE_KEY_RE = re.compile(r"\b(?:sk-proj-|sk-ant-|sk-)[A-Za-z0-9_-]{20,}\b")
-    _GOOGLE_API_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z\-_]{30,}\b")
+    _GOOGLE_API_KEY_RE = re.compile(r"\b(?:AIza[0-9A-Za-z\-_]{30,}|AQ\.[0-9A-Za-z._\-]{20,})\b")
     _GITHUB_TOKEN_RE = re.compile(r"\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")
     _AWS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
     # Bearer 认证令牌

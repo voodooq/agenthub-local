@@ -26,7 +26,7 @@ _LINT_RULES: tuple[tuple[str, str, str, re.Pattern[str]], ...] = (
         "SECRET_API_KEY",
         "BLOCK",
         "疑似明文 API 密钥/Token",
-        re.compile(r"(?:sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|ghp_[0-9A-Za-z]{20,}|ah_act_[0-9A-Za-z_-]{10,})"),
+        re.compile(r"(?:sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|AQ\.[0-9A-Za-z._-]{20,}|ghp_[0-9A-Za-z]{20,}|ah_act_[0-9A-Za-z_-]{10,})"),
     ),
     (
         "SECRET_PRIVATE_KEY",
