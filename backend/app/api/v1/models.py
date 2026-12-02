@@ -357,6 +357,12 @@ async def _discover_official_api_models(api_key: str, force_refresh: bool = Fals
     return []
 
 
+def _is_model_verified_available(model_id: str, test_results_map: Dict[str, Any]) -> bool:
+    """判断指定模型在测试结果字典中是否已实测为可用。"""
+    entry = test_results_map.get(model_id)
+    return isinstance(entry, dict) and entry.get("available") is True
+
+
 def _get_verified_store_path() -> Path:
     """获取模型可用性测试结果与保留列表的持久化文件路径"""
     data_dir = Path(__file__).resolve().parent.parent.parent.parent / "data"
@@ -510,61 +516,25 @@ async def _build_active_models_response(force_refresh: bool = False) -> ActiveMo
                 )
 
         candidate_id_set = {m.id for m in candidates}
-        valid_verified_ids = [mid for mid in saved_verified_ids if mid in candidate_id_set]
 
-        # 智能代际自适应：
-        # 1) 兼容老快照中仅含旧版模型的情况，保证最新旗舰代际可自动置顶浮现；
-        # 2) 动态识别新增模型时（未出现在 known_candidate_ids 且未曾在 test_results 中测为不可用），自动并入输入框列表并同步记录已知快照。
-        latest_flagship_ids = [
-            "claude-sonnet-4-6",
-            "claude-opus-4-6-thinking",
-            "gemini-4-argon",
-            "gemini-4-hydrogen",
-            "gemini-pro-orchestrator-g1-pro",
-            "claude-opus-5-5",
-            "claude-sonnet-5-5",
-            "gpt-oss-120b-medium",
-        ]
-        available_new_ids = [
-            mid for mid in latest_flagship_ids
-            if mid in candidate_id_set and test_results_map.get(mid, {}).get("available") is not False
-        ]
-        known_set = set(known_candidate_ids) | set(saved_verified_ids) | set(test_results_map.keys())
-        discovered_new_ids = [
-            m.id for m in candidates
-            if m.id not in known_set and test_results_map.get(m.id, {}).get("available") is not False
-        ]
-
-        if valid_verified_ids:
-            has_any_latest = any(mid in valid_verified_ids for mid in latest_flagship_ids)
-            pending_insert_ids: list[str] = []
-            if not has_any_latest and available_new_ids:
-                pending_insert_ids.extend(available_new_ids)
-            for did in discovered_new_ids:
-                if did not in pending_insert_ids:
-                    pending_insert_ids.append(did)
-
-            store_dirty = False
-            if pending_insert_ids:
-                for new_id in reversed(pending_insert_ids):
-                    if new_id not in valid_verified_ids:
-                        valid_verified_ids.insert(0, new_id)
-                        store_dirty = True
-            current_candidate_ids = [m.id for m in candidates]
-            if current_candidate_ids != known_candidate_ids:
-                store_dirty = True
-
-            if store_dirty and account_name in accounts_dict:
-                acc_record["auth_type"] = auth_type
-                acc_record["verified_model_ids"] = valid_verified_ids
-                acc_record["known_candidate_ids"] = current_candidate_ids
-                accounts_dict[account_name] = acc_record
-                _save_verified_store(store)
-
+        if is_tested:
+            # 严格校验：已完成真实测试后，仅保留实测 available == True 的模型，未测或失败模型绝不自动勾选
+            valid_verified_ids = [
+                mid for mid in saved_verified_ids
+                if mid in candidate_id_set and _is_model_verified_available(mid, test_results_map)
+            ]
             active_models = [m for m in candidates if m.id in valid_verified_ids]
         else:
-            active_models = [m.model_copy(deep=True) for m in candidates]
-            valid_verified_ids = [m.id for m in active_models]
+            # 尚未执行过可用性检测时，不自动预勾选未验证候选（仅保留候选供首次兜底）
+            valid_verified_ids = [
+                mid for mid in saved_verified_ids
+                if mid in candidate_id_set
+            ]
+            active_models = (
+                [m for m in candidates if m.id in valid_verified_ids]
+                if valid_verified_ids
+                else [m.model_copy(deep=True) for m in candidates]
+            )
     else:
         account_name = "未配置"
         auth_type = "none"
@@ -580,12 +550,14 @@ async def _build_active_models_response(force_refresh: bool = False) -> ActiveMo
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
         # 若无 Google 账号，尝试读取首个自定义通道的测试与勾选记录
+        saved_custom_ids_for_acc: List[str] = []
         if not account and custom_provs:
             first_name = custom_provs[0].get("name", "本地算力")
             custom_acc_record = store.get("accounts", {}).get(first_name, {})
             if custom_acc_record.get("test_results"):
                 test_results_map = custom_acc_record["test_results"]
                 is_tested = True
+            saved_custom_ids_for_acc = custom_acc_record.get("verified_model_ids", [])
 
         for cp in custom_provs:
             ptype = cp.get("provider_type")
@@ -612,13 +584,6 @@ async def _build_active_models_response(force_refresh: bool = False) -> ActiveMo
                             latency_ms=float(res.get("latency_ms", 0)),
                             error=res.get("error"),
                             tested_at=res.get("tested_at"),
-                        )
-                    elif not cp.get("is_cooling_down"):
-                        init_status = ModelTestStatus(
-                            available=True,
-                            latency_ms=500.0,
-                            error=None,
-                            tested_at=now_str,
                         )
 
                     custom_model_metas.append(
@@ -656,24 +621,35 @@ async def _build_active_models_response(force_refresh: bool = False) -> ActiveMo
                     else f"已就绪算力通道 [{account_name}]"
                 )
                 candidates = [cm.model_copy(deep=True) for cm in custom_model_metas]
-                saved_custom_ids = store.get("accounts", {}).get(account_name, {}).get("verified_model_ids", [])
                 custom_id_set = {cm.id for cm in custom_model_metas}
-                filtered_custom_ids = [mid for mid in saved_custom_ids if mid in custom_id_set]
-                if filtered_custom_ids:
-                    active_models = [cm for cm in custom_model_metas if cm.id in filtered_custom_ids]
-                    valid_verified_ids = filtered_custom_ids
+                if is_tested:
+                    valid_verified_ids = [
+                        mid for mid in saved_custom_ids_for_acc
+                        if mid in custom_id_set and _is_model_verified_available(mid, test_results_map)
+                    ]
+                    active_models = [cm for cm in custom_model_metas if cm.id in valid_verified_ids]
                 else:
-                    active_models = custom_model_metas
-                    valid_verified_ids = [cm.id for cm in custom_model_metas]
+                    valid_verified_ids = [mid for mid in saved_custom_ids_for_acc if mid in custom_id_set]
+                    active_models = (
+                        [cm for cm in custom_model_metas if cm.id in valid_verified_ids]
+                        if valid_verified_ids
+                        else custom_model_metas
+                    )
         elif custom_model_metas and getattr(account, "status", "") != "active":
-            # Google 账号存在但全部冷却/不可用时，将已就绪自定义模型置顶并设为默认
-            custom_model_metas[0].is_default = True
+            # Google 账号存在但全部冷却/不可用时，将已就绪自定义模型置顶
+            verified_custom = [
+                cm for cm in custom_model_metas
+                if (not is_tested) or _is_model_verified_available(cm.id, test_results_map)
+            ]
+            if verified_custom:
+                verified_custom[0].is_default = True
             for m in active_models:
                 m.is_default = False
-            active_models = custom_model_metas + [m for m in active_models if m.id not in {cm.id for cm in custom_model_metas}]
-            for cm in reversed(custom_model_metas):
-                if cm.id not in valid_verified_ids:
-                    valid_verified_ids.insert(0, cm.id)
+            active_models = verified_custom + [m for m in active_models if m.id not in {cm.id for cm in verified_custom}]
+            if is_tested:
+                for cm in reversed(verified_custom):
+                    if cm.id in saved_verified_ids and cm.id not in valid_verified_ids:
+                        valid_verified_ids.insert(0, cm.id)
             candidates = [cm.model_copy(deep=True) for cm in custom_model_metas] + [c for c in candidates if c.id not in {cm.id for cm in custom_model_metas}]
             first_cp = custom_provs[0]
             account_name = first_cp.get("name", "本地算力")
@@ -681,10 +657,15 @@ async def _build_active_models_response(force_refresh: bool = False) -> ActiveMo
             auth_label = f"已就绪本地算力通道 [{account_name}]"
         else:
             candidates.extend([cm.model_copy(deep=True) for cm in custom_model_metas if cm.id not in {c.id for c in candidates}])
-            active_models.extend(custom_model_metas)
-            for cm in custom_model_metas:
-                if cm.id not in valid_verified_ids:
-                    valid_verified_ids.append(cm.id)
+            if is_tested:
+                for cm in custom_model_metas:
+                    if _is_model_verified_available(cm.id, test_results_map) and cm.id in saved_verified_ids:
+                        if cm.id not in {m.id for m in active_models}:
+                            active_models.append(cm)
+                        if cm.id not in valid_verified_ids:
+                            valid_verified_ids.append(cm.id)
+            else:
+                active_models.extend(custom_model_metas)
     except Exception as e:
         logger.debug(f"加载自定义供应商模型列表跳过: {e}")
 
@@ -857,7 +838,7 @@ async def test_models_for_active_account(req: ModelTestRequest):
             credentials = None
         account = VirtualLocalAccount()
 
-    current_state = await _build_active_models_response()
+    current_state = await _build_active_models_response(force_refresh=(not bool(req.model_ids)))
     candidates = current_state.candidates
     if req.model_ids:
         target_set = set(req.model_ids)
@@ -922,15 +903,25 @@ async def test_models_for_active_account(req: ModelTestRequest):
             "tested_at": r["tested_at"],
         }
 
-    # 如果开启了自动保留，则将所有已测通过的模型自动保存为 verified_model_ids
+    # 如果开启了自动保留，严格按真实测试结果决定勾选状态：只有 available == True 才能保留勾选
     if req.auto_save:
-        available_ids = [
-            m.id for m in candidates
-            if test_results_map.get(m.id, {}).get("available") is True
-        ]
-        # 若至少有 1 个模型测试通过，自动仅保留可用模型；若全部失败，保留之前列表或全集以便排查
-        if available_ids:
-            acc_entry["verified_model_ids"] = available_ids
+        if req.model_ids:
+            tested_ids = {str(r["model_id"]) for r in probe_results}
+            existing_verified = [
+                mid for mid in (acc_entry.get("verified_model_ids") or [])
+                if mid not in tested_ids and _is_model_verified_available(mid, test_results_map)
+            ]
+            newly_passed = [str(r["model_id"]) for r in probe_results if r["available"] is True]
+            merged = list(existing_verified)
+            for pid in newly_passed:
+                if pid not in merged:
+                    merged.append(pid)
+            acc_entry["verified_model_ids"] = merged
+        else:
+            acc_entry["verified_model_ids"] = [
+                m.id for m in candidates
+                if _is_model_verified_available(m.id, test_results_map)
+            ]
 
     acc_entry["auth_type"] = account.auth_type
     acc_entry["known_candidate_ids"] = [m.id for m in candidates]
@@ -984,7 +975,11 @@ async def update_verified_models(req: UpdateVerifiedModelsRequest):
 
     candidates = current_state.candidates
     valid_ids = {m.id for m in candidates}
-    filtered = [mid for mid in req.verified_model_ids if mid in valid_ids]
+    test_status_by_id = {m.id: m.test_status for m in candidates}
+    filtered = [
+        mid for mid in req.verified_model_ids
+        if mid in valid_ids and not (test_status_by_id.get(mid) and test_status_by_id[mid].available is False)
+    ]
     if not filtered:
         raise HTTPException(status_code=400, detail="请至少保留一个可用模型用于对话")
 

@@ -273,7 +273,17 @@ export function SettingsModal({
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<{ success: boolean; msg: string } | null>(null);
 
-  const fetchActiveModels = async (forceRefresh: boolean = false) => {
+  const parseJsonSafely = async (res: Response): Promise<any> => {
+    const rawText = await res.text();
+    if (!rawText) return {};
+    try {
+      return JSON.parse(rawText);
+    } catch {
+      return { detail: rawText.slice(0, 200) };
+    }
+  };
+
+  const fetchActiveModels = async (forceRefresh: boolean = false): Promise<ActiveModelsState | null> => {
     try {
       if (forceRefresh) {
         setRefreshingCliModels(true);
@@ -287,7 +297,7 @@ export function SettingsModal({
       const endpoint = forceRefresh ? '/api/v1/models/active?refresh=true' : '/api/v1/models/active';
       const res = await apiFetch(endpoint);
       if (res.ok) {
-        const data: ActiveModelsState = await res.json();
+        const data: ActiveModelsState = await parseJsonSafely(res);
         setModelState(data);
         if (onModelsUpdated) onModelsUpdated(data);
         if (forceRefresh) {
@@ -296,6 +306,7 @@ export function SettingsModal({
             msg: `已根据账号 [${data.account_name}] (${data.auth_label}) 同步识别出 ${data.candidates.length} 个候选模型！`,
           });
         }
+        return data;
       } else if (forceRefresh) {
         setModelFeedback({
           success: false,
@@ -314,6 +325,7 @@ export function SettingsModal({
       setLoadingModels(false);
       setRefreshingCliModels(false);
     }
+    return null;
   };
 
   const fetchSettings = async () => {
@@ -338,6 +350,7 @@ export function SettingsModal({
   };
 
   useEffect(() => {
+    let cancelled = false;
     if (isOpen) {
       const isModelsTab = initialTab === 'models';
       if (isModelsTab || initialTab === 'appearance') {
@@ -345,12 +358,24 @@ export function SettingsModal({
       } else {
         setActiveTab('appearance');
       }
-      // 打开模型标签页时自动穿透重新发现最新可用模型名称
-      fetchActiveModels(isModelsTab);
       fetchSettings();
       setFeedback(null);
       setModelFeedback(null);
+
+      // 打开模型标签页时自动刷新候选清单；若存在未测试模型则自动探测连通性，只保留真正可用模型
+      (async () => {
+        const latest = await fetchActiveModels(isModelsTab);
+        if (cancelled || !isModelsTab || !latest) return;
+        const hasUntestedCandidate =
+          !latest.is_tested || latest.candidates.some((c) => !c.test_status);
+        if (latest.candidates.length > 0 && hasUntestedCandidate) {
+          await handleTestAllModels();
+        }
+      })();
     }
+    return () => {
+      cancelled = true;
+    };
   }, [isOpen, initialTab]);
 
   const handleTestAllModels = async () => {
@@ -367,7 +392,7 @@ export function SettingsModal({
         body: JSON.stringify({ auto_save: true }),
       });
 
-      const resData = await res.json();
+      const resData = await parseJsonSafely(res);
       if (res.ok) {
         if (resData.state) {
           setModelState(resData.state);
@@ -393,6 +418,16 @@ export function SettingsModal({
     }
   };
 
+  /**
+   * 刷新识别当前账号候选模型，并紧接着自动实测每个候选模型的真实可用性
+   */
+  const handleRefreshAndTestModels = async () => {
+    const latest = await fetchActiveModels(true);
+    if (latest && latest.candidates.length > 0) {
+      await handleTestAllModels();
+    }
+  };
+
   const handleTestSingleModel = async (modelId: string) => {
     try {
       setTestingSingleId(modelId);
@@ -404,7 +439,7 @@ export function SettingsModal({
         body: JSON.stringify({ model_ids: [modelId], auto_save: true }),
       });
 
-      const resData = await res.json();
+      const resData = await parseJsonSafely(res);
       if (res.ok) {
         if (resData.state) {
           setModelState(resData.state);
@@ -442,6 +477,14 @@ export function SettingsModal({
     if (!modelState) return;
     const currentIds = modelState.verified_model_ids || [];
     const exists = currentIds.includes(modelId);
+    const modelStatus = modelState.candidates.find((c) => c.id === modelId)?.test_status;
+    if (!exists && modelStatus?.available === false) {
+      setModelFeedback({
+        success: false,
+        msg: `模型 [${modelId}] 实测不可用，请先重新测试通过后再勾选！`,
+      });
+      return;
+    }
     const nextIds = exists
       ? currentIds.filter((id) => id !== modelId)
       : [...currentIds, modelId];
@@ -643,13 +686,13 @@ export function SettingsModal({
                   <div className="flex items-center gap-2 shrink-0">
                     <button
                       type="button"
-                      onClick={() => fetchActiveModels(true)}
+                      onClick={handleRefreshAndTestModels}
                       disabled={refreshingCliModels || testingAll || loadingModels}
                       className="px-3.5 py-2 rounded-xl bg-surface-200 hover:bg-surface-300 border border-border text-foreground font-semibold text-xs transition-all flex items-center justify-center space-x-1.5 shrink-0 disabled:opacity-50 min-h-[38px]"
-                      title="根据当前 CLI 账号权限重新扫描最新可用模型"
+                      title="重新扫描当前账号最新模型并自动实测可用性，仅保留实测通过的模型"
                     >
                       <RefreshCw className={`w-3.5 h-3.5 text-emerald-500 ${refreshingCliModels ? 'animate-spin' : ''}`} />
-                      <span>{refreshingCliModels ? '同步识别中...' : '刷新识别模型'}</span>
+                      <span>{refreshingCliModels ? '同步识别中...' : '刷新并检测'}</span>
                     </button>
 
                     <button
@@ -736,14 +779,22 @@ export function SettingsModal({
                               {/* 复选框 */}
                               <button
                                 type="button"
-                                disabled={savingVerified || testingAll}
+                                disabled={savingVerified || testingAll || status?.available === false}
                                 onClick={() => handleToggleVerifiedModel(m.id)}
                                 className={`mt-0.5 w-4 h-4 rounded flex items-center justify-center border transition-colors shrink-0 ${
-                                  isRetained
-                                    ? 'bg-emerald-600 border-emerald-500 text-white'
-                                    : 'bg-transparent border-muted-foreground hover:border-foreground'
+                                  status?.available === false
+                                    ? 'bg-surface-200 border-border/60 text-muted-foreground opacity-45 cursor-not-allowed'
+                                    : isRetained
+                                      ? 'bg-emerald-600 border-emerald-500 text-white'
+                                      : 'bg-transparent border-muted-foreground hover:border-foreground'
                                 }`}
-                                title={isRetained ? '已在输入框旁保留显示' : '点击保留到输入框旁显示'}
+                                title={
+                                  status?.available === false
+                                    ? '该模型实测不可用，无法保留显示'
+                                    : isRetained
+                                      ? '已在输入框旁保留显示'
+                                      : '点击保留到输入框旁显示'
+                                }
                               >
                                 {isRetained && <Check className="w-3 h-3 stroke-[3]" />}
                               </button>
