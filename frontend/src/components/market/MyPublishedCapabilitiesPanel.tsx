@@ -119,6 +119,7 @@ export function MyPublishedCapabilitiesPanel({
   const [items, setItems] = useState<PublishedCapItem[]>([]);
   const [autoPublishAllowed, setAutoPublishAllowed] = useState(false);
   const [permissionError, setPermissionError] = useState('');
+  const [errorTitle, setErrorTitle] = useState('开发发布权限受限');
   const [loading, setLoading] = useState(false);
 
   const [selectedCapId, setSelectedCapId] = useState<string>('');
@@ -135,9 +136,24 @@ export function MyPublishedCapabilitiesPanel({
       const json = await res.json().catch(() => ({}));
       if (!res.ok) {
         if (res.status === 403) {
+          setErrorTitle('开发发布权限受限');
           setPermissionError('当前节点尚未获主控授予「开发上架权限 (can_publish_market)」，请联系主控管理员在节点管理开启。');
+        } else if (res.status === 404) {
+          setErrorTitle('主控端暂未升级至 v1.8.9');
+          setPermissionError(
+            String(
+              json?.detail ||
+                '远程主控端尚未包含开发发布观测接口 (404)，请先在 Linux 主控服务端网页升级至 v1.8.9 并重启。'
+            )
+          );
         } else {
-          setPermissionError(String(json?.detail || '获取已发布能力列表失败'));
+          setErrorTitle('无法获取主控发布状态');
+          const rawDetail = String(json?.detail || '获取已发布能力列表失败');
+          setPermissionError(
+            rawDetail.toLowerCase().includes('<html')
+              ? `远程主控端返回异常网页响应 (HTTP ${res.status})，请确认主控服务状态与版本。`
+              : rawDetail
+          );
         }
         setItems([]);
         return;
@@ -200,8 +216,19 @@ export function MyPublishedCapabilitiesPanel({
 
   if (permissionError) {
     return (
-      <div className="p-6 rounded-2xl border border-amber-500/40 bg-amber-500/10 text-xs space-y-2">
-        <div className="font-semibold text-amber-600 dark:text-amber-400">开发发布权限受限</div>
+      <div className="p-6 rounded-2xl border border-amber-500/40 bg-amber-500/10 text-xs space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="font-semibold text-amber-600 dark:text-amber-400">{errorTitle}</div>
+          <button
+            type="button"
+            onClick={loadList}
+            disabled={loading}
+            className="px-2.5 py-1 rounded-lg border border-amber-500/40 hover:bg-amber-500/15 text-amber-600 dark:text-amber-400 flex items-center gap-1"
+          >
+            <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
+            <span>重新检测</span>
+          </button>
+        </div>
         <p className="text-[var(--fg-secondary)]">{permissionError}</p>
       </div>
     );

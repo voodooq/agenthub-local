@@ -35,7 +35,7 @@ router = APIRouter(prefix="/edge", tags=["EdgeClient"])
 
 
 def _format_master_http_error(status_code: int, raw_text: str) -> str:
-    """将反代网关（如 Nginx 401 Basic Auth）或主控错误转为可读中文提示。"""
+    """将反代网关（如 Nginx 401 Basic Auth）或主控旧版本 404 HTML 错误转为可读中文提示。"""
     detail = raw_text
     try:
         parsed_json = json.loads(raw_text)
@@ -43,11 +43,20 @@ def _format_master_http_error(status_code: int, raw_text: str) -> str:
             detail = str(parsed_json["detail"])
     except (ValueError, TypeError):
         pass
-    if status_code == 401 and ("401 Authorization Required" in raw_text or "<html" in raw_text.lower() or "nginx" in raw_text.lower()):
+    lowered = raw_text.lower()
+    is_html = "<!doctype html" in lowered or "<html" in lowered
+    if status_code == 401 and ("401 authorization required" in lowered or is_html or "nginx" in lowered):
         return (
             "主控端反向代理返回 401 未授权（检测到 Nginx 启用了网关访问密码）。"
             "请展开下方「反代网关 Basic Auth 认证」填写网关用户名与密码（或直接在地址栏写为 https://用户名:密码@域名）。"
         )
+    if status_code == 404 and (is_html or detail.strip() in ("Not Found", "")):
+        return (
+            "远程主控端返回 404 接口不存在：当前主控端版本可能尚未升级至 v1.8.9 或以上版本，"
+            "请先在 Linux 服务端网页完成版本更新与重启后再试。"
+        )
+    if is_html:
+        return f"远程主控端返回异常网页响应 (HTTP {status_code})，请确认主控服务状态与版本是否正常。"
     return detail
 
 
