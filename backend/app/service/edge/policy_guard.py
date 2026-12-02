@@ -157,7 +157,8 @@ def _read_macos_platform_uuid() -> str:
         )
         for line in out.splitlines():
             if "IOPlatformUUID" in line and "=" in line:
-                return f"macuuid:{line.split('=', 1)[1].strip().strip('\"')}"
+                uuid_val = line.split("=", 1)[1].strip().strip('"')
+                return f"macuuid:{uuid_val}"
     except Exception:
         pass
     return ""
