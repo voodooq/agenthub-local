@@ -178,11 +178,11 @@ class MarketGateService:
         await MasterRepository.touch_node_heartbeat(
             node_id,
             payload.client_version.strip(),
-            active_sessions_count=int(payload.active_sessions_count or 0),
+            active_sessions_count=payload.active_sessions_count or 0,
             current_activity_type=clean_activity,
         )
         latest_ver = int(node.get("policy_version") or 1)
-        if int(payload.policy_version or 0) < latest_ver:
+        if (payload.policy_version or 0) < latest_ver:
             bundle = await crypto_issuer.issue_policy_bundle(node_id)
             return {
                 "action": "UPDATE_POLICY",
@@ -436,7 +436,7 @@ class MarketGateService:
                 version=payload.version.strip(),
                 oss_object_key=payload.oss_object_key.strip(),
                 artifact_sha256=payload.artifact_sha256.strip(),
-                artifact_size_bytes=int(getattr(payload, "artifact_size_bytes", 0) or 0),
+                artifact_size_bytes=payload.artifact_size_bytes or 0,
                 sanitized_meta_json=json.dumps(payload.sanitized_meta, ensure_ascii=False),
                 access_policies_json=json.dumps(payload.access_policies, ensure_ascii=False),
                 readonly_vault_ref=vault_id,
@@ -459,7 +459,7 @@ class MarketGateService:
                 version=payload.version.strip(),
                 oss_object_key=payload.oss_object_key.strip(),
                 artifact_sha256=payload.artifact_sha256.strip(),
-                artifact_size_bytes=int(getattr(payload, "artifact_size_bytes", 0) or 0),
+                artifact_size_bytes=payload.artifact_size_bytes or 0,
                 sanitized_meta_json=json.dumps(payload.sanitized_meta, ensure_ascii=False),
                 access_policies_json=json.dumps(payload.access_policies, ensure_ascii=False),
                 source_retro_ids_json=json.dumps(payload.source_retro_ids, ensure_ascii=False),

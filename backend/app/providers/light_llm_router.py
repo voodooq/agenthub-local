@@ -184,7 +184,7 @@ class LightLLMRouter:
             "model": model_name,
             "messages": messages,
             "temperature": temperature,
-            "max_tokens": max(64, int(max_tokens)),
+            "max_tokens": max(64, max_tokens),
             "stream": False,
         }
         if not enable_thinking:

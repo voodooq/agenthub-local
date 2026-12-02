@@ -357,7 +357,7 @@ async def get_status_pill():
                 try:
                     pool_usage = await TokenUsageRepository.get_pool_usage_summary()
                     prov_usage = TokenUsageRepository.map_providers_usage([active_prov], pool_usage)
-                    today_calls = int((prov_usage.get(prov_id) or {}).get("today_calls") or 0)
+                    today_calls = (prov_usage.get(prov_id) or {}).get("today_calls") or 0
                     if today_calls == 0 and not prov_id:
                         today_calls = int(((pool_usage.get("by_provider_name") or {}).get(prov_name) or {}).get("today_calls") or 0)
                 except Exception:

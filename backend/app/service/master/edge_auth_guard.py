@@ -33,7 +33,7 @@ class NonceTTLCache:
 
     def __init__(self, ttl_seconds: float = 600.0, max_entries: int = 50000) -> None:
         self._ttl = float(ttl_seconds)
-        self._max_entries = int(max_entries)
+        self._max_entries = max_entries
         self._items: OrderedDict[tuple[str, str], float] = OrderedDict()
         self._lock = threading.Lock()
 

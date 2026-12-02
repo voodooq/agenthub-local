@@ -190,7 +190,7 @@ def scan_sensitive_content(text_map: dict[str, str]) -> dict[str, Any]:
     warn_count = 0
 
     for field, content in (text_map or {}).items():
-        txt = str(content or "")
+        txt = content or ""
         if not txt:
             continue
         for rule_id, severity, label, pattern in _LINT_RULES:
@@ -226,7 +226,7 @@ def scan_sensitive_content(text_map: dict[str, str]) -> dict[str, Any]:
 
 def sanitize_text_for_publish(text: str) -> str:
     """将待发布文本中的敏感密钥、内网 IP 与 PII 替换为安全占位符。"""
-    s = str(text or "")
+    s = text or ""
     replacements = {
         "SECRET_API_KEY": "<REDACTED_KEY>",
         "SECRET_PRIVATE_KEY": "<REDACTED_PRIVATE_KEY>",

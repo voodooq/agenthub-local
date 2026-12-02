@@ -176,7 +176,7 @@ VALID_AGENTHUB_ROLES: tuple[str, ...] = ("standalone", "edge", "master", "hybrid
 
 def normalize_agenthub_role(raw_role: str | None) -> str:
     """将运行角色标准化为四态之一，未识别配置安全回退为 standalone。"""
-    candidate = str(raw_role or "").strip().lower()
+    candidate = (raw_role or "").strip().lower()
     if candidate in VALID_AGENTHUB_ROLES:
         return candidate
     return "standalone"
