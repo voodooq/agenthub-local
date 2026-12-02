@@ -30,6 +30,7 @@ import {
   FileCheck,
   Target,
   Compass,
+  Upload,
 } from 'lucide-react';
 import { Workspace, SkillItem, AgentItem, GroundingConfig } from '@/types';
 import { SkillCategoryTabs, ALL_CATEGORY, filterSkillsByCategory } from './SkillCategoryTabs';
@@ -42,6 +43,10 @@ import {
   getCachedWorkspaceSkills,
   subscribeSkillsUpdated,
 } from '@/utils/skillCache';
+import {
+  CapabilityPublishWizardModal,
+  PublishWizardInitialAsset,
+} from './market/CapabilityPublishWizardModal';
 
 export type { AgentItem, GroundingConfig } from '@/types';
 
@@ -173,6 +178,7 @@ export function AgentsView({
   const [apiError, setApiError] = useState<string | null>(null);
   const [nlPrompt, setNlPrompt] = useState('');
   const [nlGenerating, setNlGenerating] = useState(false);
+  const [publishWizardAsset, setPublishWizardAsset] = useState<PublishWizardInitialAsset | null>(null);
   const [scheduleEnabled, setScheduleEnabled] = useState(false);
   const [scheduleCron, setScheduleCron] = useState('0 18 * * *');
   const [scheduleHuman, setScheduleHuman] = useState('');
@@ -988,9 +994,17 @@ export function AgentsView({
                       </div>
                     </div>
 
-                    {/* 操作控制区：官方只读锁定，个人可修改、可删除 */}
+                    {/* 操作控制区：官方/托管只读锁定，个人可上架市场、修改、删除 */}
                     <div className="flex items-center space-x-1.5">
-                      {agent.ownership === 'official' ? (
+                      {agent.managed_by_master ? (
+                        <div
+                          className="flex items-center space-x-1 px-2 py-0.5 rounded-md bg-emerald-500/10 border border-emerald-500/30 text-emerald-600 dark:text-emerald-400 text-[10px]"
+                          title="主控市场下发托管专家，随主控自动热更新"
+                        >
+                          <Lock className="w-3 h-3" />
+                          <span>主控托管{agent.master_version ? ` v${agent.master_version}` : ''}</span>
+                        </div>
+                      ) : agent.ownership === 'official' ? (
                         <div
                           className="flex items-center space-x-1 px-2 py-0.5 rounded-md bg-surface-200/70 border border-border/60 text-muted-foreground text-[10px]"
                           title="官方内置专家受系统保护，不可修改或删除"
@@ -1000,6 +1014,23 @@ export function AgentsView({
                         </div>
                       ) : (
                         <div className="flex items-center space-x-1">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setPublishWizardAsset({
+                                cap_type: 'expert',
+                                local_id: agent.id,
+                                name: agent.name,
+                                description: agent.description || '',
+                              });
+                            }}
+                            className="flex items-center space-x-1 px-2 py-1 rounded-lg text-muted-foreground hover:text-emerald-500 hover:bg-emerald-500/10 transition-colors text-xs font-medium"
+                            title="一键打包并推送此专家及其关联依赖至主控能力市场"
+                          >
+                            <Upload className="w-3.5 h-3.5" />
+                            <span className="text-[11px]">上架</span>
+                          </button>
                           <button
                             onClick={(e) => handleOpenEditModal(agent, e)}
                             className="flex items-center space-x-1 px-2 py-1 rounded-lg text-muted-foreground hover:text-emerald-500 hover:bg-emerald-500/10 transition-colors text-xs font-medium"
@@ -1997,6 +2028,12 @@ export function AgentsView({
           </div>
         </div>
       )}
+
+      <CapabilityPublishWizardModal
+        open={Boolean(publishWizardAsset)}
+        initialAsset={publishWizardAsset}
+        onClose={() => setPublishWizardAsset(null)}
+      />
     </div>
   );
 }

@@ -67,6 +67,23 @@ class EdgeRepository:
         await conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_edge_telemetry_pending ON edge_telemetry_queue(queue_type, sync_status, chain_seq ASC)"
         )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS edge_installed_capabilities (
+                cap_id              TEXT PRIMARY KEY,
+                cap_type            TEXT NOT NULL,
+                installed_version   TEXT NOT NULL DEFAULT '',
+                install_dir         TEXT NOT NULL DEFAULT '',
+                artifact_sha256     TEXT NOT NULL DEFAULT '',
+                local_asset_id      TEXT NOT NULL DEFAULT '',
+                prev_version        TEXT NOT NULL DEFAULT '',
+                prev_install_dir    TEXT NOT NULL DEFAULT '',
+                status              TEXT NOT NULL DEFAULT 'ACTIVE',
+                installed_at        REAL NOT NULL,
+                updated_at          REAL NOT NULL
+            )
+            """
+        )
 
         # 对存量表幂等补充托管标记字段
         for tbl in ("schema_profiles", "wiki_spaces", "knowledge_bases", "agent_profiles"):
@@ -203,4 +220,81 @@ class EdgeRepository:
                     (lock_reason, now),
                 )
             await conn.commit()
+
+    @staticmethod
+    async def get_installed_capability(cap_id: str) -> dict[str, Any] | None:
+        async with db_manager.get_connection() as conn:
+            await EdgeRepository.ensure_tables(conn)
+            cur = await conn.execute(
+                "SELECT * FROM edge_installed_capabilities WHERE cap_id = ? LIMIT 1",
+                (cap_id,),
+            )
+            row = await cur.fetchone()
+        return dict(row) if row else None
+
+    @staticmethod
+    async def list_installed_capabilities() -> list[dict[str, Any]]:
+        async with db_manager.get_connection() as conn:
+            await EdgeRepository.ensure_tables(conn)
+            cur = await conn.execute(
+                "SELECT * FROM edge_installed_capabilities ORDER BY updated_at DESC"
+            )
+            rows = await cur.fetchall()
+        return [dict(r) for r in rows]
+
+    @staticmethod
+    async def upsert_installed_capability(
+        *,
+        cap_id: str,
+        cap_type: str,
+        installed_version: str,
+        install_dir: str,
+        artifact_sha256: str = "",
+        local_asset_id: str = "",
+        prev_version: str = "",
+        prev_install_dir: str = "",
+        status: str = "ACTIVE",
+    ) -> dict[str, Any]:
+        now = time.time()
+        async with db_manager.get_connection() as conn:
+            await EdgeRepository.ensure_tables(conn)
+            await conn.execute(
+                """
+                INSERT INTO edge_installed_capabilities (
+                    cap_id, cap_type, installed_version, install_dir, artifact_sha256,
+                    local_asset_id, prev_version, prev_install_dir, status, installed_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(cap_id) DO UPDATE SET
+                    cap_type = excluded.cap_type,
+                    installed_version = excluded.installed_version,
+                    install_dir = excluded.install_dir,
+                    artifact_sha256 = excluded.artifact_sha256,
+                    local_asset_id = excluded.local_asset_id,
+                    prev_version = CASE
+                        WHEN excluded.prev_version != '' THEN excluded.prev_version
+                        ELSE edge_installed_capabilities.prev_version
+                    END,
+                    prev_install_dir = CASE
+                        WHEN excluded.prev_install_dir != '' THEN excluded.prev_install_dir
+                        ELSE edge_installed_capabilities.prev_install_dir
+                    END,
+                    status = excluded.status,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    cap_id,
+                    cap_type,
+                    installed_version,
+                    install_dir,
+                    artifact_sha256,
+                    local_asset_id,
+                    prev_version,
+                    prev_install_dir,
+                    status,
+                    now,
+                    now,
+                ),
+            )
+            await conn.commit()
+        return await EdgeRepository.get_installed_capability(cap_id) or {}
 

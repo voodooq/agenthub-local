@@ -13,6 +13,7 @@ import {
   RotateCw,
   Trash2,
   Puzzle,
+  Upload,
 } from 'lucide-react';
 import { Workspace, SkillItem } from '@/types';
 import { apiFetch } from '@/utils/apiClient';
@@ -25,6 +26,10 @@ import {
 } from '@/utils/skillCache';
 import { SopDrawer } from './SopDrawer';
 import { McpServerManager } from './McpServerManager';
+import {
+  CapabilityPublishWizardModal,
+  PublishWizardInitialAsset,
+} from './market/CapabilityPublishWizardModal';
 
 interface SkillsViewProps {
   workspace: Workspace | undefined;
@@ -39,6 +44,7 @@ export function SkillsView({ workspace }: SkillsViewProps) {
   const [loading, setLoading] = useState(false);
   const [selectedSkill, setSelectedSkill] = useState<SkillItem | null>(null);
   const [isCreating, setIsCreating] = useState(false);
+  const [publishWizardAsset, setPublishWizardAsset] = useState<PublishWizardInitialAsset | null>(null);
 
   // 创建 L2 技能的表单状态
   const [newSkillName, setNewSkillName] = useState('');
@@ -414,15 +420,35 @@ export function SkillsView({ workspace }: SkillsViewProps) {
                           {displayCmd}
                         </span>
 
-                        {sk.scope === 'workspace' && workspace && (
-                          <button
-                            onClick={(e) => handleDeleteSkill(e, sk)}
-                            title={t('从工作区删除此技能')}
-                            className="opacity-0 group-hover:opacity-100 p-1 rounded hover:bg-rose-500/15 text-muted-foreground hover:text-rose-600 transition"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        )}
+                        <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition">
+                          {!sk.managed_by_master && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setPublishWizardAsset({
+                                  cap_type: 'skill',
+                                  local_id: sk.name,
+                                  name: sk.name,
+                                  description: sk.description || '',
+                                });
+                              }}
+                              title={t('打包推送此技能至主控能力市场')}
+                              className="p-1 rounded hover:bg-emerald-500/15 text-muted-foreground hover:text-emerald-600 transition"
+                            >
+                              <Upload className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          {sk.scope === 'workspace' && workspace && (
+                            <button
+                              onClick={(e) => handleDeleteSkill(e, sk)}
+                              title={t('从工作区删除此技能')}
+                              className="p-1 rounded hover:bg-rose-500/15 text-muted-foreground hover:text-rose-600 transition"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
                       </div>
                     </div>
                   );
@@ -476,6 +502,12 @@ export function SkillsView({ workspace }: SkillsViewProps) {
             )
           );
         }}
+      />
+
+      <CapabilityPublishWizardModal
+        open={Boolean(publishWizardAsset)}
+        initialAsset={publishWizardAsset}
+        onClose={() => setPublishWizardAsset(null)}
       />
     </div>
   );

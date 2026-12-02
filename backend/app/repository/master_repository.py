@@ -204,6 +204,82 @@ class MasterRepository:
         await conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_master_retro_cluster ON master_retrospectives(cap_id, triage_status, cluster_key)"
         )
+
+        # 9. 能力与版本多维指标聚合表
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS master_capability_metrics (
+                cap_id                    TEXT NOT NULL,
+                version                   TEXT NOT NULL,
+                download_count            INTEGER NOT NULL DEFAULT 0,
+                invocation_count        INTEGER NOT NULL DEFAULT 0,
+                success_count             INTEGER NOT NULL DEFAULT 0,
+                error_count               INTEGER NOT NULL DEFAULT 0,
+                positive_feedback_count   INTEGER NOT NULL DEFAULT 0,
+                negative_feedback_count   INTEGER NOT NULL DEFAULT 0,
+                last_used_at              REAL,
+                updated_at                REAL NOT NULL,
+                PRIMARY KEY(cap_id, version)
+            )
+            """
+        )
+
+        # 10. 客户端显式评价与智能体自动脱敏反馈表
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS master_capability_feedbacks (
+                feedback_id               TEXT PRIMARY KEY,
+                cap_id                    TEXT NOT NULL,
+                cap_version               TEXT NOT NULL DEFAULT '',
+                node_id                   TEXT NOT NULL,
+                source_type               TEXT NOT NULL DEFAULT 'user_rating',
+                rating                    INTEGER NOT NULL DEFAULT 0,
+                category                  TEXT NOT NULL DEFAULT 'general',
+                comment                   TEXT NOT NULL DEFAULT '',
+                context_digest            TEXT NOT NULL DEFAULT '',
+                cluster_key               TEXT NOT NULL DEFAULT '',
+                triage_status             TEXT NOT NULL DEFAULT 'OPEN',
+                adopted_version           TEXT NOT NULL DEFAULT '',
+                created_at                REAL NOT NULL
+            )
+            """
+        )
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_master_cap_fb_lookup ON master_capability_feedbacks(cap_id, triage_status, created_at DESC)"
+        )
+
+        # 幂等迁移：为既有的核心主控表补充发布权限、所属节点、包体积及版本追踪列
+        migrations: dict[str, list[tuple[str, str]]] = {
+            "master_client_nodes": [
+                ("can_publish_market", "INTEGER NOT NULL DEFAULT 0"),
+                ("auto_publish_market", "INTEGER NOT NULL DEFAULT 0"),
+            ],
+            "master_capabilities": [
+                ("owner_node_id", "TEXT NOT NULL DEFAULT ''"),
+            ],
+            "master_capability_versions": [
+                ("artifact_size_bytes", "INTEGER NOT NULL DEFAULT 0"),
+                ("artifact_pruned", "INTEGER NOT NULL DEFAULT 0"),
+            ],
+            "master_node_entitlements": [
+                ("installed_version", "TEXT NOT NULL DEFAULT ''"),
+                ("last_installed_at", "REAL"),
+            ],
+            "master_edge_audit_logs": [
+                ("cap_id", "TEXT NOT NULL DEFAULT ''"),
+                ("cap_version", "TEXT NOT NULL DEFAULT ''"),
+            ],
+        }
+        for tbl, cols_spec in migrations.items():
+            col_cur = await conn.execute(f"PRAGMA table_info({tbl})")
+            existing_cols = {str(r["name"]) for r in await col_cur.fetchall()}
+            for col_name, col_ddl in cols_spec:
+                if col_name not in existing_cols:
+                    await conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col_name} {col_ddl}")
+
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_master_audit_cap_time ON master_edge_audit_logs(cap_id, ingested_at DESC)"
+        )
         await conn.commit()
 
     # ────────────────────────── 节点管理 CRUD ──────────────────────────
@@ -681,6 +757,8 @@ class MasterRepository:
         access_policies_json: str,
         readonly_vault_ref: str,
         change_log: str,
+        owner_node_id: str = "",
+        artifact_size_bytes: int = 0,
     ) -> dict[str, Any]:
         now = time.time()
         ver_id = f"cver_{uuid.uuid4().hex[:12]}"
@@ -691,8 +769,8 @@ class MasterRepository:
                 INSERT INTO master_capabilities (
                     cap_id, cap_type, name, domain, description,
                     published_version, latest_draft_version, readonly_vault_ref,
-                    status, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, '', ?, ?, 'DRAFT', ?, ?)
+                    owner_node_id, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, 'DRAFT', ?, ?)
                 """,
                 (
                     cap_id,
@@ -702,6 +780,7 @@ class MasterRepository:
                     description,
                     version,
                     readonly_vault_ref,
+                    owner_node_id,
                     now,
                     now,
                 ),
@@ -710,9 +789,9 @@ class MasterRepository:
                 """
                 INSERT INTO master_capability_versions (
                     version_id, cap_id, version, status, test_passed,
-                    oss_object_key, artifact_sha256, sanitized_meta_json,
+                    oss_object_key, artifact_sha256, artifact_size_bytes, sanitized_meta_json,
                     access_policies_json, change_log, created_at
-                ) VALUES (?, ?, ?, 'DRAFT', 0, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, 'DRAFT', 0, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ver_id,
@@ -720,6 +799,7 @@ class MasterRepository:
                     version,
                     oss_object_key,
                     artifact_sha256,
+                    int(artifact_size_bytes or 0),
                     sanitized_meta_json,
                     access_policies_json,
                     change_log,
@@ -740,6 +820,8 @@ class MasterRepository:
         access_policies_json: str,
         source_retro_ids_json: str,
         change_log: str,
+        artifact_size_bytes: int = 0,
+        overwrite_draft: bool = False,
     ) -> dict[str, Any]:
         now = time.time()
         ver_id = f"cver_{uuid.uuid4().hex[:12]}"
@@ -751,30 +833,62 @@ class MasterRepository:
             )
             if not await cur.fetchone():
                 raise ValueError(f"能力 {cap_id} 不存在")
-            try:
-                await conn.execute(
-                    """
-                    INSERT INTO master_capability_versions (
-                        version_id, cap_id, version, status, test_passed,
-                        oss_object_key, artifact_sha256, sanitized_meta_json,
-                        access_policies_json, source_retro_ids_json, change_log, created_at
-                    ) VALUES (?, ?, ?, 'DRAFT', 0, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        ver_id,
-                        cap_id,
-                        version,
-                        oss_object_key,
-                        artifact_sha256,
-                        sanitized_meta_json,
-                        access_policies_json,
-                        source_retro_ids_json,
-                        change_log,
-                        now,
-                    ),
-                )
-            except sqlite3.IntegrityError as exc:
-                raise ValueError(f"能力 {cap_id} 的版本 {version} 已存在") from exc
+            existing_cur = await conn.execute(
+                "SELECT version_id, status FROM master_capability_versions WHERE cap_id = ? AND version = ? LIMIT 1",
+                (cap_id, version),
+            )
+            existing_ver = await existing_cur.fetchone()
+            if existing_ver:
+                if overwrite_draft and str(existing_ver["status"]) != "PUBLISHED":
+                    await conn.execute(
+                        """
+                        UPDATE master_capability_versions
+                        SET oss_object_key = ?, artifact_sha256 = ?, artifact_size_bytes = ?,
+                            artifact_pruned = 0, sanitized_meta_json = ?, access_policies_json = ?,
+                            source_retro_ids_json = ?, change_log = ?, test_passed = 0,
+                            test_report_json = '{}', status = 'DRAFT'
+                        WHERE cap_id = ? AND version = ?
+                        """,
+                        (
+                            oss_object_key,
+                            artifact_sha256,
+                            int(artifact_size_bytes or 0),
+                            sanitized_meta_json,
+                            access_policies_json,
+                            source_retro_ids_json,
+                            change_log,
+                            cap_id,
+                            version,
+                        ),
+                    )
+                else:
+                    raise ValueError(f"能力 {cap_id} 的版本 {version} 已存在")
+            else:
+                try:
+                    await conn.execute(
+                        """
+                        INSERT INTO master_capability_versions (
+                            version_id, cap_id, version, status, test_passed,
+                            oss_object_key, artifact_sha256, artifact_size_bytes, sanitized_meta_json,
+                            access_policies_json, source_retro_ids_json, change_log, created_at
+                        ) VALUES (?, ?, ?, 'DRAFT', 0, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            ver_id,
+                            cap_id,
+                            version,
+                            oss_object_key,
+                            artifact_sha256,
+                            int(artifact_size_bytes or 0),
+                            sanitized_meta_json,
+                            access_policies_json,
+                            source_retro_ids_json,
+                            change_log,
+                            now,
+                        ),
+                    )
+                except sqlite3.IntegrityError as exc:
+                    raise ValueError(f"能力 {cap_id} 的版本 {version} 已存在") from exc
             await conn.execute(
                 "UPDATE master_capabilities SET latest_draft_version = ?, updated_at = ? WHERE cap_id = ?",
                 (version, now, cap_id),
@@ -802,19 +916,79 @@ class MasterRepository:
         return cap
 
     @staticmethod
-    async def list_capabilities() -> list[dict[str, Any]]:
+    async def list_capabilities(owner_node_id: str | None = None) -> list[dict[str, Any]]:
         async with db_manager.get_connection() as conn:
             await MasterRepository.ensure_tables(conn)
-            cur = await conn.execute("SELECT * FROM master_capabilities ORDER BY updated_at DESC")
+            if owner_node_id:
+                cur = await conn.execute(
+                    "SELECT * FROM master_capabilities WHERE owner_node_id = ? ORDER BY updated_at DESC",
+                    (owner_node_id,),
+                )
+            else:
+                cur = await conn.execute("SELECT * FROM master_capabilities ORDER BY updated_at DESC")
             rows = await cur.fetchall()
+
+            # 预聚合并发安全读出所有能力指标与授权数
+            met_cur = await conn.execute(
+                """
+                SELECT cap_id,
+                       COALESCE(SUM(download_count), 0) AS total_downloads,
+                       COALESCE(SUM(invocation_count), 0) AS total_invocations,
+                       COALESCE(SUM(success_count), 0) AS total_success,
+                       COALESCE(SUM(error_count), 0) AS total_errors,
+                       COALESCE(SUM(positive_feedback_count), 0) AS total_positive,
+                       COALESCE(SUM(negative_feedback_count), 0) AS total_negative,
+                       MAX(last_used_at) AS last_used_at
+                FROM master_capability_metrics
+                GROUP BY cap_id
+                """
+            )
+            metrics_map = {str(m["cap_id"]): dict(m) for m in await met_cur.fetchall()}
+
+            ent_cur = await conn.execute(
+                """
+                SELECT cap_id,
+                       SUM(CASE WHEN status = 'ACTIVE' THEN 1 ELSE 0 END) AS active_grants,
+                       SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END) AS pending_grants
+                FROM master_node_entitlements
+                GROUP BY cap_id
+                """
+            )
+            grants_map = {str(g["cap_id"]): dict(g) for g in await ent_cur.fetchall()}
+
+            fb_cur = await conn.execute(
+                """
+                SELECT cap_id, COUNT(*) AS open_feedbacks
+                FROM master_capability_feedbacks
+                WHERE triage_status = 'OPEN'
+                GROUP BY cap_id
+                """
+            )
+            fb_map = {str(f["cap_id"]): int(f["open_feedbacks"]) for f in await fb_cur.fetchall()}
+
             out: list[dict[str, Any]] = []
             for r in rows:
                 d = dict(r)
+                cid = str(d["cap_id"])
                 ver_cur = await conn.execute(
                     "SELECT * FROM master_capability_versions WHERE cap_id = ? ORDER BY created_at DESC",
-                    (d["cap_id"],),
+                    (cid,),
                 )
                 d["versions"] = [dict(v) for v in await ver_cur.fetchall()]
+                m = metrics_map.get(cid) or {}
+                g = grants_map.get(cid) or {}
+                d["stats"] = {
+                    "download_count": int(m.get("total_downloads") or 0),
+                    "invocation_count": int(m.get("total_invocations") or 0),
+                    "success_count": int(m.get("total_success") or 0),
+                    "error_count": int(m.get("total_errors") or 0),
+                    "positive_feedback_count": int(m.get("total_positive") or 0),
+                    "negative_feedback_count": int(m.get("total_negative") or 0),
+                    "active_grants": int(g.get("active_grants") or 0),
+                    "pending_grants": int(g.get("pending_grants") or 0),
+                    "open_feedbacks": fb_map.get(cid, 0),
+                    "last_used_at": m.get("last_used_at"),
+                }
                 out.append(d)
         return out
 
@@ -1070,4 +1244,369 @@ class MasterRepository:
             )
             updated = await cur2.fetchone()
         return dict(updated) if updated else ent
+
+    # ────────────────────────── v1.9.0 发布权限、观测统计、日志与反馈 CRUD ──────────────────────────
+
+    @staticmethod
+    async def update_node_publisher_role(
+        node_id: str,
+        *,
+        can_publish_market: bool,
+        auto_publish_market: bool,
+    ) -> dict[str, Any] | None:
+        """更新边缘节点向主控能力市场推送草稿与直通上架权限。"""
+        now = time.time()
+        async with db_manager.get_connection() as conn:
+            await MasterRepository.ensure_tables(conn)
+            cur = await conn.execute(
+                """
+                UPDATE master_client_nodes
+                SET can_publish_market = ?, auto_publish_market = ?, updated_at = ?
+                WHERE node_id = ?
+                """,
+                (1 if can_publish_market else 0, 1 if auto_publish_market else 0, now, node_id),
+            )
+            if cur.rowcount == 0:
+                return None
+            await conn.commit()
+        return await MasterRepository.get_node_by_id(node_id)
+
+    @staticmethod
+    async def mark_versions_artifact_pruned(cap_id: str, pruned_versions: list[str]) -> None:
+        """记录历史废弃版本二进制包已被清理，保留版本元信息快照。"""
+        if not pruned_versions:
+            return
+        placeholders = ",".join("?" for _ in pruned_versions)
+        async with db_manager.get_connection() as conn:
+            await MasterRepository.ensure_tables(conn)
+            await conn.execute(
+                f"""
+                UPDATE master_capability_versions
+                SET artifact_pruned = 1
+                WHERE cap_id = ? AND version IN ({placeholders})
+                """,
+                (cap_id, *pruned_versions),
+            )
+            await conn.commit()
+
+    @staticmethod
+    async def grant_entitlement_direct(
+        *,
+        node_id: str,
+        cap_id: str,
+        granted_version: str,
+        granted_by: str,
+        expires_at: float | None,
+    ) -> dict[str, Any]:
+        """直接为节点授予或激活指定能力权限（供专家依赖连带授权使用）。"""
+        now = time.time()
+        async with db_manager.get_connection() as conn:
+            await MasterRepository.ensure_tables(conn)
+            await conn.execute(
+                """
+                INSERT INTO master_node_entitlements (
+                    node_id, cap_id, granted_version, pin_version, status,
+                    apply_reason, expires_at, granted_by, updated_at
+                ) VALUES (?, ?, ?, 0, 'ACTIVE', '主能力连带依赖授权', ?, ?, ?)
+                ON CONFLICT(node_id, cap_id) DO UPDATE SET
+                    granted_version = CASE
+                        WHEN master_node_entitlements.pin_version = 1 THEN master_node_entitlements.granted_version
+                        ELSE excluded.granted_version
+                    END,
+                    status = 'ACTIVE',
+                    expires_at = COALESCE(excluded.expires_at, master_node_entitlements.expires_at),
+                    granted_by = excluded.granted_by,
+                    updated_at = excluded.updated_at
+                """,
+                (node_id, cap_id, granted_version, expires_at, granted_by, now),
+            )
+            await conn.execute(
+                "UPDATE master_client_nodes SET policy_version = policy_version + 1, updated_at = ? WHERE node_id = ?",
+                (now, node_id),
+            )
+            await conn.commit()
+            cur = await conn.execute(
+                "SELECT * FROM master_node_entitlements WHERE node_id = ? AND cap_id = ? LIMIT 1",
+                (node_id, cap_id),
+            )
+            row = await cur.fetchone()
+        return dict(row) if row else {}
+
+    @staticmethod
+    async def batch_ingest_audit_and_metrics(
+        *,
+        node_id: str,
+        audit_rows: list[tuple[Any, ...]],
+        last_seq: int,
+        last_hash: str,
+        metric_deltas: dict[tuple[str, str], dict[str, Any]],
+        installed_updates: dict[str, tuple[str, float]],
+    ) -> None:
+        """单一 SQLite 事务内批量落盘审计帧、更新节点高水位并一次性聚合刷新能力统计指标。"""
+        now = time.time()
+        async with db_manager.get_connection() as conn:
+            await MasterRepository.ensure_tables(conn)
+            if audit_rows:
+                await conn.executemany(
+                    """
+                    INSERT INTO master_edge_audit_logs (
+                        log_id, node_id, chain_seq, level, event_type,
+                        cap_id, cap_version, summary_json, prev_hash, curr_hash,
+                        chain_valid, client_created_at, ingested_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                    """,
+                    audit_rows,
+                )
+            await conn.execute(
+                """
+                UPDATE master_client_nodes
+                SET last_audit_seq = ?, last_audit_hash = ?, updated_at = ?
+                WHERE node_id = ?
+                """,
+                (last_seq, last_hash, now, node_id),
+            )
+            for (cap_id, version), delta in metric_deltas.items():
+                if not cap_id:
+                    continue
+                ver_key = version or "unknown"
+                await conn.execute(
+                    """
+                    INSERT INTO master_capability_metrics (
+                        cap_id, version, download_count, invocation_count,
+                        success_count, error_count, last_used_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(cap_id, version) DO UPDATE SET
+                        download_count = master_capability_metrics.download_count + excluded.download_count,
+                        invocation_count = master_capability_metrics.invocation_count + excluded.invocation_count,
+                        success_count = master_capability_metrics.success_count + excluded.success_count,
+                        error_count = master_capability_metrics.error_count + excluded.error_count,
+                        last_used_at = CASE
+                            WHEN excluded.last_used_at IS NULL THEN master_capability_metrics.last_used_at
+                            WHEN master_capability_metrics.last_used_at IS NULL THEN excluded.last_used_at
+                            ELSE MAX(master_capability_metrics.last_used_at, excluded.last_used_at)
+                        END,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        cap_id,
+                        ver_key,
+                        int(delta.get("downloads", 0)),
+                        int(delta.get("invocations", 0)),
+                        int(delta.get("success", 0)),
+                        int(delta.get("errors", 0)),
+                        delta.get("last_used_at"),
+                        now,
+                    ),
+                )
+            for cap_id, (inst_ver, inst_ts) in installed_updates.items():
+                if not cap_id or not inst_ver:
+                    continue
+                await conn.execute(
+                    """
+                    UPDATE master_node_entitlements
+                    SET installed_version = ?, last_installed_at = ?
+                    WHERE node_id = ? AND cap_id = ?
+                    """,
+                    (inst_ver, inst_ts, node_id, cap_id),
+                )
+            await conn.commit()
+
+    @staticmethod
+    async def record_capability_feedback(
+        *,
+        cap_id: str,
+        cap_version: str,
+        node_id: str,
+        source_type: str,
+        rating: int,
+        category: str,
+        comment: str,
+        context_digest: str,
+        cluster_key: str,
+    ) -> dict[str, Any]:
+        """落盘客户端显式评分或智能体使用反馈并同步聚合点赞/踩指标。"""
+        fb_id = f"fb_{uuid.uuid4().hex[:12]}"
+        now = time.time()
+        ver_key = (cap_version or "").strip() or "unknown"
+        pos_delta = 1 if rating > 0 else 0
+        neg_delta = 1 if rating < 0 else 0
+        async with db_manager.get_connection() as conn:
+            await MasterRepository.ensure_tables(conn)
+            await conn.execute(
+                """
+                INSERT INTO master_capability_feedbacks (
+                    feedback_id, cap_id, cap_version, node_id, source_type,
+                    rating, category, comment, context_digest, cluster_key,
+                    triage_status, adopted_version, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', '', ?)
+                """,
+                (
+                    fb_id,
+                    cap_id,
+                    ver_key,
+                    node_id,
+                    source_type,
+                    int(rating),
+                    category,
+                    comment,
+                    context_digest,
+                    cluster_key,
+                    now,
+                ),
+            )
+            if pos_delta or neg_delta:
+                await conn.execute(
+                    """
+                    INSERT INTO master_capability_metrics (
+                        cap_id, version, positive_feedback_count, negative_feedback_count, updated_at
+                    ) VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(cap_id, version) DO UPDATE SET
+                        positive_feedback_count = master_capability_metrics.positive_feedback_count + excluded.positive_feedback_count,
+                        negative_feedback_count = master_capability_metrics.negative_feedback_count + excluded.negative_feedback_count,
+                        updated_at = excluded.updated_at
+                    """,
+                    (cap_id, ver_key, pos_delta, neg_delta, now),
+                )
+            await conn.commit()
+            cur = await conn.execute(
+                "SELECT * FROM master_capability_feedbacks WHERE feedback_id = ? LIMIT 1",
+                (fb_id,),
+            )
+            row = await cur.fetchone()
+        return dict(row) if row else {"feedback_id": fb_id}
+
+    @staticmethod
+    async def mark_feedbacks_adopted(cap_id: str, feedback_ids: list[str], adopted_version: str) -> None:
+        """将已针对性迭代的反馈条目标记为 ADOPTED。"""
+        if not feedback_ids:
+            return
+        placeholders = ",".join("?" for _ in feedback_ids)
+        async with db_manager.get_connection() as conn:
+            await MasterRepository.ensure_tables(conn)
+            await conn.execute(
+                f"""
+                UPDATE master_capability_feedbacks
+                SET triage_status = 'ADOPTED', adopted_version = ?
+                WHERE cap_id = ? AND feedback_id IN ({placeholders})
+                """,
+                (adopted_version, cap_id, *feedback_ids),
+            )
+            await conn.commit()
+
+    @staticmethod
+    async def list_capability_audit_logs(
+        cap_id: str,
+        *,
+        node_id: str | None = None,
+        event_type: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """按能力 ID 查询客户端下载/升级/调用/报错操作日志流水（关联脱敏节点名）。"""
+        clauses = ["l.cap_id = ?"]
+        params: list[Any] = [cap_id]
+        if node_id:
+            clauses.append("l.node_id = ?")
+            params.append(node_id)
+        if event_type:
+            clauses.append("l.event_type = ?")
+            params.append(event_type)
+        params.append(max(1, min(300, limit)))
+        where_sql = " AND ".join(clauses)
+        async with db_manager.get_connection() as conn:
+            await MasterRepository.ensure_tables(conn)
+            cur = await conn.execute(
+                f"""
+                SELECT l.log_id, l.node_id, n.node_name, n.org_name, l.chain_seq,
+                       l.level, l.event_type, l.cap_id, l.cap_version, l.summary_json,
+                       l.client_created_at, l.ingested_at
+                FROM master_edge_audit_logs l
+                LEFT JOIN master_client_nodes n ON l.node_id = n.node_id
+                WHERE {where_sql}
+                ORDER BY l.ingested_at DESC
+                LIMIT ?
+                """,
+                tuple(params),
+            )
+            rows = await cur.fetchall()
+        return [dict(r) for r in rows]
+
+    @staticmethod
+    async def list_capability_feedbacks(
+        cap_id: str,
+        *,
+        triage_status: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """查询指定能力的客户端用户评价与智能体反馈。"""
+        clauses = ["f.cap_id = ?"]
+        params: list[Any] = [cap_id]
+        if triage_status:
+            clauses.append("f.triage_status = ?")
+            params.append(triage_status)
+        params.append(max(1, min(300, limit)))
+        where_sql = " AND ".join(clauses)
+        async with db_manager.get_connection() as conn:
+            await MasterRepository.ensure_tables(conn)
+            cur = await conn.execute(
+                f"""
+                SELECT f.*, n.node_name, n.org_name
+                FROM master_capability_feedbacks f
+                LEFT JOIN master_client_nodes n ON f.node_id = n.node_id
+                WHERE {where_sql}
+                ORDER BY f.created_at DESC
+                LIMIT ?
+                """,
+                tuple(params),
+            )
+            rows = await cur.fetchall()
+        return [dict(r) for r in rows]
+
+    @staticmethod
+    async def get_capability_insights(cap_id: str) -> dict[str, Any] | None:
+        """获取单能力的版本指标、下游安装分布、客户端操作日志与聚合反馈全貌。"""
+        cap = await MasterRepository.get_capability(cap_id)
+        if not cap:
+            return None
+
+        async with db_manager.get_connection() as conn:
+            await MasterRepository.ensure_tables(conn)
+            met_cur = await conn.execute(
+                "SELECT * FROM master_capability_metrics WHERE cap_id = ? ORDER BY updated_at DESC",
+                (cap_id,),
+            )
+            version_metrics = [dict(m) for m in await met_cur.fetchall()]
+
+            ent_cur = await conn.execute(
+                """
+                SELECT e.node_id, n.node_name, n.org_name, e.status,
+                       e.granted_version, e.installed_version, e.pin_version,
+                       e.last_installed_at, e.updated_at
+                FROM master_node_entitlements e
+                LEFT JOIN master_client_nodes n ON e.node_id = n.node_id
+                WHERE e.cap_id = ?
+                ORDER BY e.updated_at DESC
+                """,
+                (cap_id,),
+            )
+            node_deployments = [dict(r) for r in await ent_cur.fetchall()]
+
+        audit_logs = await MasterRepository.list_capability_audit_logs(cap_id, limit=100)
+        feedbacks = await MasterRepository.list_capability_feedbacks(cap_id, limit=100)
+        totals = {
+            "download_count": sum(int(m.get("download_count") or 0) for m in version_metrics),
+            "invocation_count": sum(int(m.get("invocation_count") or 0) for m in version_metrics),
+            "success_count": sum(int(m.get("success_count") or 0) for m in version_metrics),
+            "error_count": sum(int(m.get("error_count") or 0) for m in version_metrics),
+            "positive_feedback_count": sum(int(m.get("positive_feedback_count") or 0) for m in version_metrics),
+            "negative_feedback_count": sum(int(m.get("negative_feedback_count") or 0) for m in version_metrics),
+            "active_grants": sum(1 for d in node_deployments if d.get("status") == "ACTIVE"),
+        }
+        return {
+            "capability": cap,
+            "totals": totals,
+            "version_metrics": version_metrics,
+            "node_deployments": node_deployments,
+            "audit_logs": audit_logs,
+            "feedbacks": feedbacks,
+        }
 

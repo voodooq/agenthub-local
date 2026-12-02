@@ -63,7 +63,7 @@ class NonceTTLCache:
 edge_nonce_cache = NonceTTLCache(ttl_seconds=600.0, max_entries=50000)
 
 
-def _verify_ed25519_http_signature(
+def _verify_ed25519_http_signature_digest(
     *,
     pubkey_b64: str,
     method: str,
@@ -71,9 +71,10 @@ def _verify_ed25519_http_signature(
     ts_header: str,
     nonce_header: str,
     sig_header: str,
-    body_bytes: bytes,
+    body_sha: str,
 ) -> None:
-    if not ts_header or not nonce_header or not sig_header or not pubkey_b64:
+    """基于已知消息体 SHA-256 摘要校验 Ed25519 HTTP 签名与时间窗。"""
+    if not ts_header or not nonce_header or not sig_header or not pubkey_b64 or not body_sha:
         raise HTTPException(status_code=401, detail="EDGE_AUTH_HEADERS_MISSING")
 
     try:
@@ -84,14 +85,66 @@ def _verify_ed25519_http_signature(
     if abs(time.time() - req_ts) > 300.0:
         raise HTTPException(status_code=401, detail="EDGE_TIMESTAMP_EXPIRED")
 
-    body_sha = hashlib.sha256(body_bytes).hexdigest()
-    signing_str = f"{method.upper()}\n{path}\n{ts_header}\n{nonce_header}\n{body_sha}".encode("utf-8")
+    signing_str = f"{method.upper()}\n{path}\n{ts_header}\n{nonce_header}\n{body_sha.lower()}".encode("utf-8")
     try:
         pub = Ed25519PublicKey.from_public_bytes(base64.b64decode(pubkey_b64.encode("ascii")))
         sig = base64.b64decode(sig_header.encode("ascii"))
         pub.verify(sig, signing_str)
     except (InvalidSignature, ValueError, TypeError) as exc:
         raise HTTPException(status_code=401, detail="EDGE_SIGNATURE_INVALID") from exc
+
+
+def _verify_ed25519_http_signature(
+    *,
+    pubkey_b64: str,
+    method: str,
+    path: str,
+    ts_header: str,
+    nonce_header: str,
+    sig_header: str,
+    body_bytes: bytes,
+) -> None:
+    body_sha = hashlib.sha256(body_bytes).hexdigest()
+    _verify_ed25519_http_signature_digest(
+        pubkey_b64=pubkey_b64,
+        method=method,
+        path=path,
+        ts_header=ts_header,
+        nonce_header=nonce_header,
+        sig_header=sig_header,
+        body_sha=body_sha,
+    )
+
+
+async def verify_edge_stream_request(request: Request) -> tuple[dict[str, Any], str]:
+    """流式大文件上传专用 Ed25519 签名守卫（先验 X-Content-SHA256 签名，避免把百 MB 流读入内存）。"""
+    node_id = (request.headers.get("x-node-id") or "").strip()
+    ts_header = (request.headers.get("x-timestamp") or "").strip()
+    nonce_header = (request.headers.get("x-nonce") or "").strip()
+    sig_header = (request.headers.get("x-signature") or "").strip()
+    body_sha = (request.headers.get("x-content-sha256") or "").strip().lower()
+
+    if not node_id:
+        raise HTTPException(status_code=401, detail="EDGE_NODE_ID_MISSING")
+    if len(body_sha) != 64:
+        raise HTTPException(status_code=400, detail="X_CONTENT_SHA256_REQUIRED")
+
+    node = await MasterRepository.get_node_by_id(node_id)
+    if not node or not node.get("node_sign_pubkey"):
+        raise HTTPException(status_code=401, detail="EDGE_NODE_UNKNOWN")
+
+    _verify_ed25519_http_signature_digest(
+        pubkey_b64=str(node["node_sign_pubkey"]),
+        method=request.method,
+        path=request.url.path,
+        ts_header=ts_header,
+        nonce_header=nonce_header,
+        sig_header=sig_header,
+        body_sha=body_sha,
+    )
+    if not edge_nonce_cache.check_and_record(node_id, nonce_header):
+        raise HTTPException(status_code=401, detail="NONCE_REPLAY_DETECTED")
+    return node, body_sha
 
 
 async def verify_activate_pop_signature(request: Request, pubkey_b64: str) -> None:

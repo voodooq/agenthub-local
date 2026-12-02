@@ -328,6 +328,9 @@ def _row_to_agent_dict(row: Any) -> dict[str, Any]:
     item["api_service_enabled"] = int(item.get("api_service_enabled") or 0)
     item["api_model_slug"] = item.get("api_model_slug") or ""
     item["allow_biz_sql"] = int(item.get("allow_biz_sql") or 0)
+    item["managed_by_master"] = int(item.get("managed_by_master") or 0)
+    item["source_cap_id"] = str(item.get("source_cap_id") or "")
+    item["master_version"] = str(item.get("master_version") or "")
     try:
         raw_ws = json.loads(item.get("bound_wiki_spaces_json") or "[]")
         item["bound_wiki_spaces"] = [str(x).strip() for x in raw_ws if str(x).strip()] if isinstance(raw_ws, list) else []

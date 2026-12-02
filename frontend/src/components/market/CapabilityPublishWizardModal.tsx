@@ -1,0 +1,806 @@
+'use client';
+
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ChevronRight,
+  Lock,
+  PackageCheck,
+  Rocket,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  Upload,
+  X,
+} from 'lucide-react';
+import { apiFetch } from '@/utils/apiClient';
+
+export interface LocalAssetDep {
+  cap_type: 'wiki' | 'kb' | 'schema' | 'expert' | 'skill' | 'mcp' | 'runbook';
+  local_id: string;
+  name: string;
+  cap_id?: string;
+}
+
+export interface LocalPublishableAsset {
+  cap_type: 'wiki' | 'kb' | 'schema' | 'expert' | 'skill' | 'mcp';
+  local_id: string;
+  name: string;
+  domain: string;
+  description: string;
+  ownership?: string;
+  current_version?: string;
+  has_secret: boolean;
+  dependencies: LocalAssetDep[];
+}
+
+export interface PublishWizardInitialAsset {
+  cap_type: 'wiki' | 'kb' | 'schema' | 'expert' | 'skill' | 'mcp' | 'runbook';
+  local_id?: string;
+  cap_id?: string;
+  name?: string;
+  domain?: string;
+  description?: string;
+  version?: string;
+  source_feedback_ids?: string[];
+}
+
+interface LintFinding {
+  field: string;
+  rule_id: string;
+  severity: 'BLOCK' | 'WARN';
+  label: string;
+  masked_sample: string;
+}
+
+interface PreviewPackageData {
+  cap_type: string;
+  local_id: string;
+  name: string;
+  description: string;
+  version: string;
+  sanitized_meta: Record<string, unknown>;
+  bundle_filename: string;
+  artifact_sha256: string;
+  artifact_size_bytes: number;
+  has_readonly_secret: boolean;
+  lint_report: {
+    passed_hard_gate: boolean;
+    block_count: number;
+    warn_count: number;
+    findings: LintFinding[];
+  };
+}
+
+interface CapabilityPublishWizardModalProps {
+  open: boolean;
+  initialAsset?: PublishWizardInitialAsset | null;
+  autoPublishAllowed?: boolean;
+  onClose: () => void;
+  onPublished?: (capId: string, version: string) => void;
+}
+
+const CAP_TYPE_LABELS: Record<string, string> = {
+  expert: '数字专家 (expert)',
+  skill: '领域技能包 (skill)',
+  kb: '向量知识库 (.ahkb)',
+  wiki: 'LLM Wiki 空间 (.ahwiki)',
+  schema: '数据结构图谱 (schema)',
+  mcp: 'MCP 工具服务 (mcp)',
+  runbook: '运维对账剧本 (runbook)',
+};
+
+function suggestNextVersion(cur?: string): string {
+  const clean = (cur || '').trim().replace(/^v/i, '');
+  const parts = clean.split('.').map((x) => parseInt(x, 10));
+  if (parts.length === 3 && parts.every((n) => !Number.isNaN(n))) {
+    return `${parts[0]}.${parts[1]}.${parts[2] + 1}`;
+  }
+  return clean ? `${clean}.1` : '1.0.0';
+}
+
+export function CapabilityPublishWizardModal({
+  open,
+  initialAsset,
+  autoPublishAllowed = false,
+  onClose,
+  onPublished,
+}: CapabilityPublishWizardModalProps) {
+  const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
+  const [assets, setAssets] = useState<LocalPublishableAsset[]>([]);
+  const [loadingAssets, setLoadingAssets] = useState(false);
+  const [filterType, setFilterType] = useState<string>('all');
+
+  const [selectedAsset, setSelectedAsset] = useState<LocalPublishableAsset | null>(null);
+  const [selectedDeps, setSelectedDeps] = useState<Record<string, boolean>>({});
+  const [capIdInput, setCapIdInput] = useState('');
+  const [nameInput, setNameInput] = useState('');
+  const [domainInput, setDomainInput] = useState('general');
+  const [descInput, setDescInput] = useState('');
+  const [versionInput, setVersionInput] = useState('1.0.0');
+  const [changeLogInput, setChangeLogInput] = useState('');
+  const [autoSanitize, setAutoSanitize] = useState(false);
+  const [confirmWarnLint, setConfirmWarnLint] = useState(false);
+  const [includeSecret, setIncludeSecret] = useState(false);
+
+  const [previewing, setPreviewing] = useState(false);
+  const [previewData, setPreviewData] = useState<PreviewPackageData | null>(null);
+  const [showMetaJson, setShowMetaJson] = useState(false);
+
+  const [runTestGate, setRunTestGate] = useState(true);
+  const [publishImmediately, setPublishImmediately] = useState(false);
+
+  const [submitting, setSubmitting] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
+  const [pushResult, setPushResult] = useState<Record<string, unknown> | null>(null);
+
+  const loadAssets = useCallback(async () => {
+    setLoadingAssets(true);
+    setErrorMsg('');
+    try {
+      const res = await apiFetch('/api/v1/edge/publisher/local-assets');
+      const json = await res.json().catch(() => ({}));
+      if (res.ok && json.success) {
+        const list: LocalPublishableAsset[] = json.data || [];
+        setAssets(list);
+        if (initialAsset) {
+          const matched = list.find(
+            (a) =>
+              a.cap_type === initialAsset.cap_type &&
+              (a.local_id === initialAsset.local_id || a.name === initialAsset.name)
+          );
+          if (matched) {
+            setSelectedAsset(matched);
+            const depMap: Record<string, boolean> = {};
+            matched.dependencies.forEach((d) => {
+              depMap[`${d.cap_type}:${d.local_id}`] = true;
+            });
+            setSelectedDeps(depMap);
+            setCapIdInput(initialAsset.cap_id || '');
+            setNameInput(initialAsset.name || matched.name);
+            setDomainInput(initialAsset.domain || matched.domain || 'general');
+            setDescInput(initialAsset.description || matched.description || '');
+            setVersionInput(initialAsset.version || suggestNextVersion(matched.current_version));
+            setStep(2);
+          } else if (initialAsset.cap_id) {
+            setCapIdInput(initialAsset.cap_id);
+            setNameInput(initialAsset.name || initialAsset.cap_id);
+            setDomainInput(initialAsset.domain || 'general');
+            setDescInput(initialAsset.description || '');
+            setVersionInput(initialAsset.version || '1.0.1');
+          }
+        }
+      } else {
+        setErrorMsg(String(json?.detail || '拉取本地可发布资产失败'));
+      }
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : '网络请求失败');
+    } finally {
+      setLoadingAssets(false);
+    }
+  }, [initialAsset]);
+
+  useEffect(() => {
+    if (!open) return;
+    setStep(1);
+    setSelectedAsset(null);
+    setSelectedDeps({});
+    setPreviewData(null);
+    setPushResult(null);
+    setErrorMsg('');
+    setAutoSanitize(false);
+    setConfirmWarnLint(false);
+    setIncludeSecret(false);
+    setPublishImmediately(autoPublishAllowed);
+    loadAssets();
+  }, [open, autoPublishAllowed, loadAssets]);
+
+  const runPreview = useCallback(
+    async (overrideAutoSanitize?: boolean) => {
+      if (!selectedAsset) return;
+      setPreviewing(true);
+      setErrorMsg('');
+      const deps = selectedAsset.dependencies
+        .filter((d) => selectedDeps[`${d.cap_type}:${d.local_id}`])
+        .map((d) => ({
+          cap_type: d.cap_type,
+          local_id: d.local_id,
+          version: '1.0.0',
+          domain: domainInput.trim() || 'general',
+        }));
+
+      try {
+        const res = await apiFetch('/api/v1/edge/publisher/preview', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            cap_type: selectedAsset.cap_type,
+            local_id: selectedAsset.local_id,
+            version: versionInput.trim() || '1.0.0',
+            auto_sanitize: overrideAutoSanitize ?? autoSanitize,
+            include_secret: includeSecret,
+            dependencies: deps,
+          }),
+        });
+        const json = await res.json().catch(() => ({}));
+        if (res.ok && json.success) {
+          setPreviewData(json.data);
+        } else {
+          setErrorMsg(String(json?.detail || '打包预览与静态扫描失败'));
+        }
+      } catch (e) {
+        setErrorMsg(e instanceof Error ? e.message : '预览异常');
+      } finally {
+        setPreviewing(false);
+      }
+    },
+    [selectedAsset, selectedDeps, domainInput, versionInput, autoSanitize, includeSecret]
+  );
+
+  useEffect(() => {
+    if (open && step === 2 && selectedAsset) {
+      runPreview();
+    }
+  }, [open, step, selectedAsset, runPreview]);
+
+  if (!open) return null;
+
+  const handleSelectAsset = (asset: LocalPublishableAsset) => {
+    setSelectedAsset(asset);
+    const depMap: Record<string, boolean> = {};
+    asset.dependencies.forEach((d) => {
+      depMap[`${d.cap_type}:${d.local_id}`] = true;
+    });
+    setSelectedDeps(depMap);
+    if (!initialAsset?.cap_id) {
+      setCapIdInput('');
+    }
+    setNameInput(asset.name);
+    setDomainInput(asset.domain || 'general');
+    setDescInput(asset.description || '');
+    setVersionInput(
+      initialAsset?.version || (asset.current_version ? asset.current_version : '1.0.0')
+    );
+    setPreviewData(null);
+    setConfirmWarnLint(false);
+    setErrorMsg('');
+  };
+
+  const canProceedToStep3 = Boolean(
+    selectedAsset &&
+      nameInput.trim() &&
+      versionInput.trim() &&
+      previewData &&
+      previewData.lint_report.passed_hard_gate &&
+      (previewData.lint_report.warn_count === 0 || confirmWarnLint || autoSanitize)
+  );
+
+  const handlePush = async () => {
+    if (!selectedAsset) return;
+    setSubmitting(true);
+    setErrorMsg('');
+    const deps = selectedAsset.dependencies
+      .filter((d) => selectedDeps[`${d.cap_type}:${d.local_id}`])
+      .map((d) => ({
+        cap_type: d.cap_type,
+        local_id: d.local_id,
+        version: '1.0.0',
+        domain: domainInput.trim() || 'general',
+      }));
+
+    try {
+      const res = await apiFetch('/api/v1/edge/publisher/push', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          cap_id: capIdInput.trim() || undefined,
+          cap_type: selectedAsset.cap_type,
+          local_id: selectedAsset.local_id,
+          name: nameInput.trim(),
+          domain: domainInput.trim() || 'general',
+          description: descInput.trim(),
+          version: versionInput.trim() || '1.0.0',
+          change_log: changeLogInput.trim(),
+          auto_sanitize: autoSanitize,
+          confirm_warn_lint: confirmWarnLint,
+          include_secret: includeSecret,
+          run_test_gate: runTestGate,
+          publish_immediately: publishImmediately,
+          source_feedback_ids: initialAsset?.source_feedback_ids || [],
+          dependencies: deps,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.success) {
+        setErrorMsg(String(json?.detail || '推送主控市场失败'));
+        return;
+      }
+      const data = json.data || {};
+      setPushResult(data);
+      setStep(4);
+      onPublished?.(String(data.cap_id || ''), String(data.version || versionInput));
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : '网络上传异常');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const filteredAssets =
+    filterType === 'all' ? assets : assets.filter((a) => a.cap_type === filterType);
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
+      <div
+        className="w-full max-w-3xl max-h-[88vh] flex flex-col rounded-2xl border border-[var(--border-subtle)] bg-[var(--card-bg)] text-[var(--fg-primary)] shadow-2xl overflow-hidden"
+        style={{ opacity: 1 }}
+      >
+        {/* 顶栏 */}
+        <div className="flex items-center justify-between px-5 py-3.5 border-b border-[var(--border-subtle)]">
+          <div className="flex items-center gap-2.5">
+            <Upload className="w-4 h-4 text-emerald-500" />
+            <div>
+              <h2 className="text-sm font-semibold">推送本地能力至主控市场向导</h2>
+              <p className="text-[11px] text-[var(--fg-secondary)]">
+                自动脱敏打包 · 正则 Secret/PII 静态扫描 · Ed25519 签名流式直传
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1.5 rounded-lg text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--surface-hover)]"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* 步骤指示条 */}
+        <div className="px-5 py-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-primary)] flex items-center gap-2 text-xs">
+          {[
+            { num: 1, label: '1. 选择能力资产' },
+            { num: 2, label: '2. 脱敏与安全扫描' },
+            { num: 3, label: '3. Test Gate 与上传策略' },
+            { num: 4, label: '4. 上架结果回执' },
+          ].map((s, idx) => (
+            <React.Fragment key={s.num}>
+              <span
+                className={`px-2.5 py-1 rounded-lg font-medium ${
+                  step === s.num
+                    ? 'bg-[var(--fg-primary)] text-[var(--bg-primary)]'
+                    : step > s.num
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-[var(--fg-secondary)]'
+                }`}
+              >
+                {s.label}
+              </span>
+              {idx < 3 && <ChevronRight className="w-3.5 h-3.5 text-[var(--fg-secondary)]" />}
+            </React.Fragment>
+          ))}
+        </div>
+
+        {/* 主体区域 */}
+        <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
+          {errorMsg && (
+            <div className="p-3 rounded-xl border border-rose-500/40 bg-rose-500/10 text-rose-500 flex items-start gap-2">
+              <ShieldAlert className="w-4 h-4 mt-0.5 shrink-0" />
+              <span>{errorMsg}</span>
+            </div>
+          )}
+
+          {/* Step 1: 资产与依赖选择 */}
+          {step === 1 && (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {[
+                    { id: 'all', label: '全部' },
+                    { id: 'expert', label: '数字专家' },
+                    { id: 'skill', label: '技能包' },
+                    { id: 'kb', label: '知识库' },
+                    { id: 'wiki', label: 'Wiki' },
+                    { id: 'schema', label: 'Schema' },
+                    { id: 'mcp', label: 'MCP' },
+                  ].map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => setFilterType(t.id)}
+                      className={`px-2.5 py-1 rounded-lg border transition-colors ${
+                        filterType === t.id
+                          ? 'bg-[var(--fg-primary)] text-[var(--bg-primary)] border-transparent font-medium'
+                          : 'border-[var(--border-subtle)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]'
+                      }`}
+                    >
+                      {t.label}
+                    </button>
+                  ))}
+                </div>
+                <span className="text-[11px] text-[var(--fg-secondary)]">
+                  共发现 {filteredAssets.length} 项非托管本地资产
+                </span>
+              </div>
+
+              {loadingAssets ? (
+                <div className="py-10 text-center text-[var(--fg-secondary)]">正在扫描本地工作区与资产库...</div>
+              ) : filteredAssets.length === 0 ? (
+                <div className="py-10 text-center rounded-xl border border-dashed border-[var(--border-subtle)] text-[var(--fg-secondary)]">
+                  暂无符合条件的本地非托管资产（主控下发的托管只读资产不可反向重发）
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                  {filteredAssets.map((asset) => {
+                    const isSelected =
+                      selectedAsset?.cap_type === asset.cap_type &&
+                      selectedAsset?.local_id === asset.local_id;
+                    return (
+                      <button
+                        key={`${asset.cap_type}:${asset.local_id}`}
+                        type="button"
+                        onClick={() => handleSelectAsset(asset)}
+                        className={`text-left p-3 rounded-xl border transition-all space-y-1 ${
+                          isSelected
+                            ? 'border-emerald-500 bg-emerald-500/10'
+                            : 'border-[var(--border-subtle)] bg-[var(--bg-primary)] hover:border-[var(--fg-secondary)]'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold truncate">{asset.name}</span>
+                          <span className="px-1.5 py-0.5 rounded border border-[var(--border-subtle)] font-mono text-[10px] shrink-0">
+                            {asset.cap_type}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-[var(--fg-secondary)] line-clamp-2">
+                          {asset.description || asset.local_id}
+                        </p>
+                        {asset.dependencies.length > 0 && (
+                          <div className="text-[10px] text-emerald-600 dark:text-emerald-400">
+                            检测到 {asset.dependencies.length} 项关联依赖可连带上架
+                          </div>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {selectedAsset && selectedAsset.dependencies.length > 0 && (
+                <div className="p-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] space-y-2">
+                  <div className="font-semibold flex items-center gap-1.5">
+                    <PackageCheck className="w-3.5 h-3.5 text-emerald-500" />
+                    <span>勾选随「{selectedAsset.name}」联动打包上架的底层依赖</span>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {selectedAsset.dependencies.map((dep) => {
+                      const key = `${dep.cap_type}:${dep.local_id}`;
+                      return (
+                        <label
+                          key={key}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--card-bg)] cursor-pointer"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={Boolean(selectedDeps[key])}
+                            onChange={(e) =>
+                              setSelectedDeps((prev) => ({ ...prev, [key]: e.target.checked }))
+                            }
+                          />
+                          <span className="font-mono text-[10px] text-[var(--fg-secondary)]">
+                            {dep.cap_type}
+                          </span>
+                          <span>{dep.name}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Step 2: 元数据与静态扫描 */}
+          {step === 2 && selectedAsset && (
+            <div className="space-y-3">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label className="text-[11px] font-medium text-[var(--fg-secondary)]">能力名称</label>
+                  <input
+                    value={nameInput}
+                    onChange={(e) => setNameInput(e.target.value)}
+                    className="w-full px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)]"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[11px] font-medium text-[var(--fg-secondary)]">
+                    能力 ID（留空自动生成，升级请保持一致）
+                  </label>
+                  <input
+                    value={capIdInput}
+                    onChange={(e) => setCapIdInput(e.target.value)}
+                    placeholder={`${selectedAsset.cap_type}_...`}
+                    disabled={Boolean(initialAsset?.cap_id)}
+                    className="w-full px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] font-mono disabled:opacity-60"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[11px] font-medium text-[var(--fg-secondary)]">业务领域 (domain)</label>
+                  <input
+                    value={domainInput}
+                    onChange={(e) => setDomainInput(e.target.value)}
+                    placeholder="general / fencing / ops"
+                    className="w-full px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)]"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[11px] font-medium text-[var(--fg-secondary)]">发布版本号</label>
+                  <input
+                    value={versionInput}
+                    onChange={(e) => setVersionInput(e.target.value)}
+                    placeholder="1.0.0"
+                    className="w-full px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium text-[var(--fg-secondary)]">能力介绍与变更日志</label>
+                <input
+                  value={descInput}
+                  onChange={(e) => setDescInput(e.target.value)}
+                  placeholder="简要描述能力适用场景"
+                  className="w-full px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] mb-1.5"
+                />
+                <input
+                  value={changeLogInput}
+                  onChange={(e) => setChangeLogInput(e.target.value)}
+                  placeholder="本版本更新说明（如：针对客户端反馈补全了 U10 竞赛规则）"
+                  className="w-full px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)]"
+                />
+              </div>
+
+              {(selectedAsset.cap_type === 'schema' || selectedAsset.cap_type === 'mcp') && (
+                <label className="flex items-center gap-2 p-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={includeSecret}
+                    onChange={(e) => setIncludeSecret(e.target.checked)}
+                  />
+                  <Lock className="w-3.5 h-3.5 text-amber-500" />
+                  <span>
+                    同步将该能力的连接凭据交由主控保险箱密封托管（AES-256-GCM 入库，仅 X25519 密传授权节点内存）
+                  </span>
+                </label>
+              )}
+
+              {/* 静态扫描报告 */}
+              <div className="p-3.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-semibold flex items-center gap-1.5">
+                    {previewing ? (
+                      <span>正在打包并执行正则静态密钥/PII 扫描...</span>
+                    ) : previewData?.lint_report.passed_hard_gate ? (
+                      <>
+                        <ShieldCheck className="w-4 h-4 text-emerald-500" />
+                        <span>
+                          静态安全扫描：高危硬拦截 0 处 · 风险提示 {previewData.lint_report.warn_count} 处
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <ShieldAlert className="w-4 h-4 text-rose-500" />
+                        <span>
+                          静态扫描拦截：检测到 {previewData?.lint_report.block_count || 0} 处高危密钥/私钥/含密 URI！
+                        </span>
+                      </>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = !autoSanitize;
+                        setAutoSanitize(next);
+                        runPreview(next);
+                      }}
+                      className={`px-2.5 py-1 rounded-lg border text-[11px] flex items-center gap-1 ${
+                        autoSanitize
+                          ? 'bg-emerald-600 text-white border-transparent'
+                          : 'border-[var(--border-subtle)] hover:bg-[var(--surface-hover)]'
+                      }`}
+                    >
+                      <Sparkles className="w-3 h-3" />
+                      <span>{autoSanitize ? '已启用自动脱敏替换' : '一键安全脱敏'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowMetaJson((v) => !v)}
+                      className="px-2.5 py-1 rounded-lg border border-[var(--border-subtle)] text-[11px] hover:bg-[var(--surface-hover)]"
+                    >
+                      {showMetaJson ? '收起脱敏 JSON' : '预览脱敏清单'}
+                    </button>
+                  </div>
+                </div>
+
+                {previewData && previewData.artifact_size_bytes > 0 && (
+                  <div className="text-[11px] font-mono text-[var(--fg-secondary)]">
+                    归档包：{previewData.bundle_filename} · 大小：
+                    {(previewData.artifact_size_bytes / 1024).toFixed(1)} KB · SHA256：
+                    {previewData.artifact_sha256.slice(0, 16)}...
+                  </div>
+                )}
+
+                {previewData && previewData.lint_report.findings.length > 0 && (
+                  <div className="space-y-1.5 max-h-36 overflow-y-auto">
+                    {previewData.lint_report.findings.map((f, idx) => (
+                      <div
+                        key={`${f.field}-${f.rule_id}-${idx}`}
+                        className={`px-2.5 py-1.5 rounded-lg border text-[11px] flex items-center justify-between gap-2 ${
+                          f.severity === 'BLOCK'
+                            ? 'border-rose-500/40 bg-rose-500/10 text-rose-500'
+                            : 'border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400'
+                        }`}
+                      >
+                        <div>
+                          <span className="font-mono font-semibold mr-1.5">[{f.severity}]</span>
+                          <span>{f.label}</span>
+                          <span className="ml-1.5 opacity-80 font-mono">({f.field})</span>
+                        </div>
+                        <span className="font-mono">{f.masked_sample}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {previewData && previewData.lint_report.warn_count > 0 && !autoSanitize && (
+                  <label className="flex items-center gap-2 pt-1 text-[11px] text-amber-600 dark:text-amber-400 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={confirmWarnLint}
+                      onChange={(e) => setConfirmWarnLint(e.target.checked)}
+                    />
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                    <span>我已核对以上内网地址/PII 提示，确认不含机密并继续提交</span>
+                  </label>
+                )}
+
+                {showMetaJson && previewData && (
+                  <pre className="p-2.5 rounded-lg bg-[var(--card-bg)] border border-[var(--border-subtle)] text-[10px] font-mono max-h-40 overflow-auto">
+                    {JSON.stringify(previewData.sanitized_meta, null, 2)}
+                  </pre>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Step 3: 上传策略与发布门禁 */}
+          {step === 3 && selectedAsset && (
+            <div className="space-y-3">
+              <div className="p-3.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] space-y-2">
+                <div className="font-semibold">推送确认清单</div>
+                <div className="grid grid-cols-2 gap-2 text-[11px] text-[var(--fg-secondary)]">
+                  <div>类型：{CAP_TYPE_LABELS[selectedAsset.cap_type] || selectedAsset.cap_type}</div>
+                  <div>名称：{nameInput}</div>
+                  <div>领域：{domainInput}</div>
+                  <div>版本：v{versionInput}</div>
+                </div>
+              </div>
+
+              <label className="flex items-start gap-2.5 p-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={runTestGate}
+                  onChange={(e) => setRunTestGate(e.target.checked)}
+                  className="mt-0.5"
+                />
+                <div>
+                  <div className="font-medium">提交后立即执行主控自动化 Test Gate 合规检查</div>
+                  <div className="text-[11px] text-[var(--fg-secondary)]">
+                    校验归档包 SHA-256 完整性、人设/Schema/Runbook 字段结构完整性
+                  </div>
+                </div>
+              </label>
+
+              <label className="flex items-start gap-2.5 p-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={publishImmediately}
+                  onChange={(e) => setPublishImmediately(e.target.checked)}
+                  className="mt-0.5"
+                />
+                <div>
+                  <div className="font-medium">
+                    Test Gate 通过后尝试直接上架发布上线
+                    {!autoPublishAllowed && (
+                      <span className="ml-2 px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-600 dark:text-amber-400 text-[10px]">
+                        当前节点仅具草稿提交权，将进入待主控终审态
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[11px] text-[var(--fg-secondary)]">
+                    若本节点在主控开启「直通上架白名单」或属于总部管理员节点，将立即原子发布给市场授权客户端；否则保留为已过检草稿等待主控点发布
+                  </div>
+                </div>
+              </label>
+            </div>
+          )}
+
+          {/* Step 4: 结果回执 */}
+          {step === 4 && pushResult && (
+            <div className="p-5 rounded-2xl border border-emerald-500/40 bg-emerald-500/10 space-y-3 text-center">
+              <CheckCircle2 className="w-9 h-9 text-emerald-500 mx-auto" />
+              <div className="text-sm font-semibold">
+                {pushResult.published
+                  ? `能力 ${String(pushResult.cap_id)}@v${String(pushResult.version)} 已通过 Test Gate 并发布上线！`
+                  : `能力草稿 ${String(pushResult.cap_id)}@v${String(pushResult.version)} 已推送至主控端！`}
+              </div>
+              <p className="text-[11px] text-[var(--fg-secondary)]">
+                {pushResult.requires_admin_review
+                  ? '提示：Test Gate 已处理，因当前节点未开启直通上架白名单，请在主控台「多版本能力发布中心」点击最终上架。'
+                  : '你可在「我的发布与观测」页签实时查看该能力的下载量、调用统计、操作日志与智能体使用反馈。'}
+              </p>
+            </div>
+          )}
+        </div>
+
+        {/* 底栏动作 */}
+        <div className="px-5 py-3.5 border-t border-[var(--border-subtle)] flex items-center justify-between text-xs">
+          <div>
+            {step > 1 && step < 4 && (
+              <button
+                type="button"
+                onClick={() => setStep((prev) => (prev === 3 ? 2 : 1))}
+                className="px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] hover:bg-[var(--surface-hover)]"
+              >
+                上一步
+              </button>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] hover:bg-[var(--surface-hover)]"
+            >
+              {step === 4 ? '完成关闭' : '取消'}
+            </button>
+            {step === 1 && (
+              <button
+                type="button"
+                disabled={!selectedAsset}
+                onClick={() => setStep(2)}
+                className="px-4 py-1.5 rounded-xl bg-[var(--fg-primary)] text-[var(--bg-primary)] font-semibold disabled:opacity-40"
+              >
+                下一步：脱敏与扫描
+              </button>
+            )}
+            {step === 2 && (
+              <button
+                type="button"
+                disabled={!canProceedToStep3 || previewing}
+                onClick={() => setStep(3)}
+                className="px-4 py-1.5 rounded-xl bg-[var(--fg-primary)] text-[var(--bg-primary)] font-semibold disabled:opacity-40"
+              >
+                下一步：确认上传策略
+              </button>
+            )}
+            {step === 3 && (
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={handlePush}
+                className="px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-semibold disabled:opacity-50 flex items-center gap-1.5"
+              >
+                <Rocket className="w-3.5 h-3.5" />
+                <span>{submitting ? '正在流式打包上传...' : '立即推送至主控市场'}</span>
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+

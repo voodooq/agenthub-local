@@ -40,6 +40,8 @@ interface MasterNodeItem {
   catalog_scope_json: string;
   policy_version: number;
   last_heartbeat_at?: number | null;
+  can_publish_market?: number;
+  auto_publish_market?: number;
 }
 
 interface MarketRequestItem {
@@ -60,6 +62,13 @@ interface CapabilityVersionItem {
   change_log: string;
 }
 
+interface CapabilityStatsSummary {
+  download_count: number;
+  invocation_count: number;
+  active_grants: number;
+  open_feedbacks: number;
+}
+
 interface CapabilityItem {
   cap_id: string;
   cap_type: string;
@@ -70,6 +79,7 @@ interface CapabilityItem {
   latest_draft_version: string;
   status: string;
   versions: CapabilityVersionItem[];
+  stats?: CapabilityStatsSummary;
 }
 
 interface EntitlementItem {
@@ -246,6 +256,32 @@ export function NodeGateAdminPanel() {
       loadAll();
     } else {
       setStatusBanner(String(json?.detail || `删除节点 ${nodeId} 失败`));
+    }
+  };
+
+  const handleTogglePublisherRole = async (
+    node: MasterNodeItem,
+    nextCanPublish: boolean,
+    nextAutoPublish: boolean
+  ) => {
+    const res = await apiFetch(`/api/v1/master/admin/nodes/${node.node_id}/publisher-role`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        can_publish_market: nextCanPublish,
+        auto_publish_market: nextCanPublish ? nextAutoPublish : false,
+      }),
+    });
+    const json = await res.json().catch(() => ({}));
+    if (res.ok) {
+      setStatusBanner(
+        nextCanPublish
+          ? `已更新节点 ${node.node_name} 权限：允许开发上架${nextAutoPublish ? '（含直通白名单）' : '（仅提交草稿）'}`
+          : `已收回节点 ${node.node_name} 开发上架权`
+      );
+      loadAll();
+    } else {
+      setStatusBanner(String(json?.detail || '更新开发上架权限失败'));
     }
   };
 
@@ -538,9 +574,45 @@ export function NodeGateAdminPanel() {
                     {n.node_id} · {n.bound_role} · v{n.policy_version}
                   </div>
                 </div>
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
                   {n.status === 'ACTIVE' && (
                     <>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleTogglePublisherRole(
+                            n,
+                            !(Number(n.can_publish_market || 0) === 1),
+                            Number(n.auto_publish_market || 0) === 1
+                          )
+                        }
+                        className={`px-2.5 py-1 rounded-lg border text-[11px] transition-colors ${
+                          Number(n.can_publish_market || 0) === 1
+                            ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-500'
+                            : 'border-[var(--border-subtle)] text-[var(--fg-secondary)] hover:bg-[var(--surface-hover)]'
+                        }`}
+                      >
+                        {Number(n.can_publish_market || 0) === 1 ? '已授上架权' : '允许开发上架'}
+                      </button>
+                      {Number(n.can_publish_market || 0) === 1 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleTogglePublisherRole(
+                              n,
+                              true,
+                              !(Number(n.auto_publish_market || 0) === 1)
+                            )
+                          }
+                          className={`px-2.5 py-1 rounded-lg border text-[11px] transition-colors ${
+                            Number(n.auto_publish_market || 0) === 1
+                              ? 'border-indigo-500/40 bg-indigo-500/10 text-indigo-400'
+                              : 'border-[var(--border-subtle)] text-[var(--fg-secondary)] hover:bg-[var(--surface-hover)]'
+                          }`}
+                        >
+                          {Number(n.auto_publish_market || 0) === 1 ? '直通上架白名单' : '仅传草稿'}
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => handleKillSwitch(n.node_id, 'SUSPEND')}
@@ -789,8 +861,15 @@ export function NodeGateAdminPanel() {
                     </span>
                     <span className="text-[11px] text-[var(--fg-secondary)]">域：{cap.domain}</span>
                   </div>
-                  <div className="font-mono text-[11px] text-[var(--fg-secondary)]">
-                    线上生效：{cap.published_version ? `v${cap.published_version}` : '未发布'}
+                  <div className="font-mono text-[11px] text-[var(--fg-secondary)] flex flex-wrap items-center gap-2">
+                    {cap.stats && (
+                      <span>
+                        授权:{cap.stats.active_grants} · 下载:{cap.stats.download_count} · 调用:{cap.stats.invocation_count} · 反馈:{cap.stats.open_feedbacks}
+                      </span>
+                    )}
+                    <span>
+                      线上：{cap.published_version ? `v${cap.published_version}` : '未发布'}
+                    </span>
                   </div>
                 </div>
 

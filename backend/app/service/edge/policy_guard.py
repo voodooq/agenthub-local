@@ -331,7 +331,8 @@ class EdgePolicyGuard:
         node_id: str,
         method: str,
         path: str,
-        body_bytes: bytes,
+        body_bytes: bytes = b"",
+        body_sha_override: str | None = None,
         fingerprint_hash: str | None = None,
         timestamp_override: float | None = None,
         nonce_override: str | None = None,
@@ -343,15 +344,22 @@ class EdgePolicyGuard:
         )
         ts_str = f"{(timestamp_override if timestamp_override is not None else time.time()):.3f}"
         nonce = nonce_override or secrets.token_urlsafe(16)
-        body_sha = hashlib.sha256(body_bytes).hexdigest()
+        body_sha = (
+            body_sha_override.strip().lower()
+            if body_sha_override
+            else hashlib.sha256(body_bytes).hexdigest()
+        )
         signing_str = f"{method.upper()}\n{path}\n{ts_str}\n{nonce}\n{body_sha}".encode("utf-8")
         sig = sign_priv.sign(signing_str)
-        return {
+        headers = {
             "X-Node-Id": node_id,
             "X-Timestamp": ts_str,
             "X-Nonce": nonce,
             "X-Signature": base64.b64encode(sig).decode("ascii"),
         }
+        if body_sha_override:
+            headers["X-Content-SHA256"] = body_sha
+        return headers
 
     @staticmethod
     def unseal_secrets(

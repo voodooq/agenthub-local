@@ -99,6 +99,24 @@ class EdgeHeartbeatAgent:
             from .runbook_runner import runbook_runner
 
             await runbook_runner.sync_managed_cron_tasks(eval_res.entitlements)
+            if eval_res.valid:
+                try:
+                    from .capability_installer import capability_installer
+
+                    await capability_installer.sync_entitlements(
+                        eval_res.entitlements,
+                        node_id=node_id,
+                        master_base_url=raw_master_url,
+                    )
+                except Exception as inst_err:
+                    logger.warning(f"[EdgeHeartbeat] 同步托管能力增量包跳过: {inst_err}")
+
+        try:
+            from .telemetry_flusher import telemetry_flusher
+
+            await telemetry_flusher.flush_pending_batch(limit=100)
+        except Exception as flush_err:
+            logger.debug(f"[EdgeHeartbeat] 批量刷新审计日志跳过: {flush_err}")
         return data
 
     async def force_sync_now(self, *, debounce_seconds: float = 30.0) -> bool:

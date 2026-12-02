@@ -118,6 +118,53 @@ class EdgeRetroDistiller:
             resp = await client.post(url, headers=headers, content=body_bytes)
             return resp.status_code == 200
 
+    @staticmethod
+    async def submit_capability_feedback(
+        *,
+        cap_id: str,
+        cap_version: str = "",
+        source_type: str = "user_rating",
+        rating: int = 0,
+        category: str = "general",
+        comment: str = "",
+        context_digest: str = "",
+    ) -> bool:
+        """经三重 PII 擦除后将客户端人工评价或智能体自动反馈签名提交至主控端。"""
+        from ...repository.edge_repository import EdgeRepository
+        from .policy_guard import parse_master_url_auth
+
+        state = await EdgeRepository.get_edge_state()
+        if not state or not state.get("node_id") or not state.get("master_base_url"):
+            return False
+
+        payload_obj = {
+            "cap_id": str(cap_id).strip(),
+            "cap_version": str(cap_version or "").strip(),
+            "source_type": source_type,
+            "rating": max(-1, min(1, int(rating))),
+            "category": str(category or "general").strip()[:64],
+            "comment": scrub_pii(comment)[:1000],
+            "context_digest": anonymize_sql_skeleton(context_digest)[:1000],
+        }
+        path = "/api/v1/master/edge/capabilities/feedback"
+        body_bytes = json.dumps(payload_obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        fp = get_stable_device_fingerprint()
+        headers = edge_policy_guard.build_signed_edge_headers(
+            node_id=str(state["node_id"]),
+            method="POST",
+            path=path,
+            body_bytes=body_bytes,
+            fingerprint_hash=fp,
+        )
+        headers["Content-Type"] = "application/json"
+        base_url, basic_auth = parse_master_url_auth(str(state["master_base_url"]))
+        try:
+            async with httpx.AsyncClient(timeout=15.0, trust_env=False, auth=basic_auth) as client:
+                resp = await client.post(f"{base_url}{path}", headers=headers, content=body_bytes)
+                return resp.status_code == 200
+        except httpx.RequestError:
+            return False
+
 
 edge_retro_distiller = EdgeRetroDistiller()
 

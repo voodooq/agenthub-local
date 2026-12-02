@@ -66,6 +66,10 @@ class AuditRiskService:
         accepted = 0
         deduplicated = 0
         high_risk_hits = 0
+        audit_rows: list[tuple[Any, ...]] = []
+        metric_deltas: dict[tuple[str, str], dict[str, Any]] = {}
+        installed_updates: dict[str, tuple[str, float]] = {}
+        tamper_detail: dict[str, Any] | None = None
 
         for ev in sorted_events:
             seq = int(ev.get("chain_seq") or 0)
@@ -83,68 +87,65 @@ class AuditRiskService:
             expected_prev = last_hash if last_seq > 0 else ("0" * 64)
             expected_hash = _compute_expected_hash(expected_prev, seq, level, payload_json)
             if seq != last_seq + 1 or prev_hash != expected_prev or curr_hash != expected_hash:
-                await MasterRepository.record_security_audit_event(
-                    node_id=node_id,
-                    level="L3",
-                    event_type="AUDIT_CHAIN_TAMPERED",
-                    summary={
-                        "expected_seq": last_seq + 1,
-                        "received_seq": seq,
-                        "expected_hash_prefix": expected_hash[:12],
-                        "received_hash_prefix": curr_hash[:12],
-                    },
-                )
-                await MasterRepository.update_node_status(
-                    node_id,
-                    status="SUSPENDED",
-                    market_access_status="SUSPENDED",
-                    bump_policy=True,
-                )
-                asyncio.create_task(self._push_admin_risk_alert(node_name, "审计日志哈希断链（AUDIT_CHAIN_TAMPERED）"))
-                return {
-                    "accepted": accepted,
-                    "deduplicated": deduplicated,
-                    "chain_broken": True,
-                    "suspended": True,
+                tamper_detail = {
+                    "expected_seq": last_seq + 1,
+                    "received_seq": seq,
+                    "expected_hash_prefix": expected_hash[:12],
+                    "received_hash_prefix": curr_hash[:12],
                 }
+                break
 
             try:
                 payload_obj = json.loads(payload_json)
             except json.JSONDecodeError:
                 payload_obj = {}
             ev_type = str(payload_obj.get("event_type") or "EDGE_AUDIT")
+            summary_obj = payload_obj.get("summary") if isinstance(payload_obj.get("summary"), dict) else {}
+            cap_id = str(payload_obj.get("cap_id") or summary_obj.get("cap_id") or "").strip()
+            cap_version = str(
+                payload_obj.get("cap_version") or summary_obj.get("cap_version") or summary_obj.get("version") or ""
+            ).strip()
+            ev_created_at = float(ev.get("created_at") or time.time())
 
-            async with db_manager.get_connection() as conn:
-                await conn.execute(
-                    """
-                    INSERT INTO master_edge_audit_logs (
-                        log_id, node_id, chain_seq, level, event_type,
-                        summary_json, prev_hash, curr_hash, chain_valid,
-                        client_created_at, ingested_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-                    """,
-                    (
-                        f"log_{uuid.uuid4().hex[:12]}",
-                        node_id,
-                        seq,
-                        level,
-                        ev_type,
-                        payload_json,
-                        prev_hash,
-                        curr_hash,
-                        float(ev.get("created_at") or time.time()),
-                        time.time(),
-                    ),
+            audit_rows.append(
+                (
+                    f"log_{uuid.uuid4().hex[:12]}",
+                    node_id,
+                    seq,
+                    level,
+                    ev_type,
+                    cap_id,
+                    cap_version,
+                    payload_json,
+                    prev_hash,
+                    curr_hash,
+                    ev_created_at,
+                    time.time(),
                 )
-                await conn.execute(
-                    """
-                    UPDATE master_client_nodes
-                    SET last_audit_seq = ?, last_audit_hash = ?, updated_at = ?
-                    WHERE node_id = ?
-                    """,
-                    (seq, curr_hash, time.time(), node_id),
+            )
+
+            # 内存聚合能力使用/下载计数与节点实际安装版本，避免 SQLite 逐条锁竞争
+            if cap_id:
+                m_key = (cap_id, cap_version or "unknown")
+                bucket = metric_deltas.setdefault(
+                    m_key,
+                    {"downloads": 0, "invocations": 0, "success": 0, "errors": 0, "last_used_at": None},
                 )
-                await conn.commit()
+                if ev_type in ("CAP_DOWNLOADED", "CAP_UPGRADED") and summary_obj.get("success", True):
+                    bucket["downloads"] += 1
+                if ev_type in ("CAP_INSTALLED", "CAP_UPGRADED") and summary_obj.get("success", True) and cap_version:
+                    installed_updates[cap_id] = (cap_version, ev_created_at)
+                if ev_type == "CAP_INVOKED":
+                    bucket["invocations"] += 1
+                    if summary_obj.get("success", True):
+                        bucket["success"] += 1
+                    else:
+                        bucket["errors"] += 1
+                    bucket["last_used_at"] = max(float(bucket["last_used_at"] or 0.0), ev_created_at)
+                elif ev_type == "CAP_EXEC_ERROR":
+                    bucket["invocations"] += 1
+                    bucket["errors"] += 1
+                    bucket["last_used_at"] = max(float(bucket["last_used_at"] or 0.0), ev_created_at)
 
             last_seq = seq
             last_hash = curr_hash
@@ -152,6 +153,37 @@ class AuditRiskService:
 
             if level == "L3" or any(code in ev_type for code in ("P001", "P002", "P003", "SQL_VIOLATION")):
                 high_risk_hits += 1
+
+        if audit_rows:
+            await MasterRepository.batch_ingest_audit_and_metrics(
+                node_id=node_id,
+                audit_rows=audit_rows,
+                last_seq=last_seq,
+                last_hash=last_hash,
+                metric_deltas=metric_deltas,
+                installed_updates=installed_updates,
+            )
+
+        if tamper_detail is not None:
+            await MasterRepository.record_security_audit_event(
+                node_id=node_id,
+                level="L3",
+                event_type="AUDIT_CHAIN_TAMPERED",
+                summary=tamper_detail,
+            )
+            await MasterRepository.update_node_status(
+                node_id,
+                status="SUSPENDED",
+                market_access_status="SUSPENDED",
+                bump_policy=True,
+            )
+            asyncio.create_task(self._push_admin_risk_alert(node_name, "审计日志哈希断链（AUDIT_CHAIN_TAMPERED）"))
+            return {
+                "accepted": accepted,
+                "deduplicated": deduplicated,
+                "chain_broken": True,
+                "suspended": True,
+            }
 
         # 检查 5 分钟内 P001-P003 高危越权次数 >= 3 则自动挂起节点
         recent_violations = await self._count_recent_policy_violations(node_id, window_seconds=300)

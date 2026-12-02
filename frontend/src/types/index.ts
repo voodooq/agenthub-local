@@ -509,6 +509,7 @@ export interface SkillItem {
   sop_content?: string;
   experience_highlights?: string;
   compatible?: boolean;
+  managed_by_master?: boolean;
   env_badge?: string;
   environment?: {
     os?: string[];
@@ -542,6 +543,7 @@ export interface ExtensionSkillItem {
   content?: string;
   body?: string;
   compatible?: boolean;
+  managed_by_master?: boolean;
   env_badge?: string;
   environment?: {
     os?: string[];
@@ -685,6 +687,9 @@ export interface AgentItem {
   allowed_tools?: string[];
   allowed_write_dirs?: string[];
   grounding_config?: GroundingConfig;
+  managed_by_master?: number | boolean;
+  source_cap_id?: string;
+  master_version?: string;
   created_at: string;
   updated_at: string;
 }

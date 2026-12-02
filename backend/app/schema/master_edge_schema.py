@@ -49,6 +49,7 @@ class CreateCapabilityRequest(BaseModel):
     version: str = Field(default="1.0.0", min_length=1, max_length=32)
     oss_object_key: str = Field(default="", max_length=512)
     artifact_sha256: str = Field(default="", max_length=128)
+    artifact_size_bytes: int = Field(default=0, ge=0)
     sanitized_meta: dict[str, Any] = Field(default_factory=dict)
     access_policies: dict[str, Any] = Field(default_factory=dict)
     readonly_conn_secret: dict[str, Any] | None = Field(default=None)
@@ -62,6 +63,7 @@ class CreateCapabilityVersionRequest(BaseModel):
     version: str = Field(..., min_length=1, max_length=32)
     oss_object_key: str = Field(default="", max_length=512)
     artifact_sha256: str = Field(default="", max_length=128)
+    artifact_size_bytes: int = Field(default=0, ge=0)
     sanitized_meta: dict[str, Any] = Field(default_factory=dict)
     access_policies: dict[str, Any] = Field(default_factory=dict)
     source_retro_ids: list[str] = Field(default_factory=list)
@@ -80,6 +82,92 @@ class ReviewEntitlementRequest(BaseModel):
     approved: bool
     expires_days: int = Field(default=365, ge=1, le=3650)
     pin_version: bool = Field(default=False, description="是否锁定当前版本号不随后续发布自动升级")
+    grant_dependencies: bool = Field(default=True, description="批准时是否同步连带授权底层依赖能力")
+
+
+class UpdateNodePublisherRoleRequest(BaseModel):
+    """主控管理员配置节点开发上架权与直通上架白名单。"""
+
+    can_publish_market: bool
+    auto_publish_market: bool = False
+
+
+class EdgePublisherPushRequest(BaseModel):
+    """开发端推送新能力或升级已有能力版本请求。"""
+
+    cap_id: str | None = Field(default=None, max_length=64)
+    cap_type: Literal["wiki", "kb", "schema", "expert", "skill", "mcp", "runbook"]
+    name: str = Field(..., min_length=1, max_length=120)
+    domain: str = Field(default="general", min_length=1, max_length=64)
+    description: str = Field(default="", max_length=1000)
+    version: str = Field(default="1.0.0", min_length=1, max_length=32)
+    oss_object_key: str = Field(default="", max_length=512)
+    artifact_sha256: str = Field(default="", max_length=128)
+    artifact_size_bytes: int = Field(default=0, ge=0)
+    sanitized_meta: dict[str, Any] = Field(default_factory=dict)
+    access_policies: dict[str, Any] = Field(default_factory=dict)
+    readonly_conn_secret: dict[str, Any] | None = Field(default=None)
+    conn_type: str = Field(default="ontology_api", max_length=32)
+    change_log: str = Field(default="", max_length=500)
+    source_feedback_ids: list[str] = Field(default_factory=list)
+    overwrite_draft: bool = True
+    run_test_gate: bool = True
+    publish_immediately: bool = False
+
+
+class EdgeCapabilityFeedbackRequest(BaseModel):
+    """边缘端提交能力人工评分或智能体使用反馈请求。"""
+
+    cap_id: str = Field(..., min_length=1, max_length=64)
+    cap_version: str = Field(default="", max_length=32)
+    source_type: Literal["user_rating", "agent_auto_retro", "agent_runtime_error"] = "user_rating"
+    rating: int = Field(default=0, ge=-1, le=1)
+    category: str = Field(default="general", max_length=64)
+    comment: str = Field(default="", max_length=1000)
+    context_digest: str = Field(default="", max_length=1000)
+
+
+class LocalPublishDependencyItem(BaseModel):
+    """本地向导预选的关联依赖能力项。"""
+
+    cap_type: Literal["wiki", "kb", "schema", "expert", "skill", "mcp", "runbook"]
+    local_id: str = Field(..., min_length=1, max_length=120)
+    cap_id: str | None = Field(default=None, max_length=64)
+    version: str = Field(default="1.0.0", min_length=1, max_length=32)
+    domain: str = Field(default="general", min_length=1, max_length=64)
+
+
+class LocalPublishPreviewRequest(BaseModel):
+    """开发端本地打包预览与静态 Secret/PII 扫描请求。"""
+
+    cap_type: Literal["wiki", "kb", "schema", "expert", "skill", "mcp"]
+    local_id: str = Field(..., min_length=1, max_length=120)
+    version: str = Field(default="1.0.0", min_length=1, max_length=32)
+    auto_sanitize: bool = False
+    include_secret: bool = False
+    dependencies: list[LocalPublishDependencyItem] = Field(default_factory=list)
+
+
+class LocalPublishPushRequest(BaseModel):
+    """开发端一键打包并推送至远程主控能力市场请求。"""
+
+    cap_id: str | None = Field(default=None, max_length=64)
+    cap_type: Literal["wiki", "kb", "schema", "expert", "skill", "mcp", "runbook"]
+    local_id: str = Field(default="", max_length=120)
+    name: str = Field(..., min_length=1, max_length=120)
+    domain: str = Field(default="general", min_length=1, max_length=64)
+    description: str = Field(default="", max_length=1000)
+    version: str = Field(default="1.0.0", min_length=1, max_length=32)
+    change_log: str = Field(default="", max_length=500)
+    auto_sanitize: bool = False
+    confirm_warn_lint: bool = False
+    include_secret: bool = False
+    run_test_gate: bool = True
+    publish_immediately: bool = False
+    source_feedback_ids: list[str] = Field(default_factory=list)
+    dependencies: list[LocalPublishDependencyItem] = Field(default_factory=list)
+    sanitized_meta_override: dict[str, Any] | None = None
+    readonly_conn_secret_override: dict[str, Any] | None = None
 
 
 class EdgeActivateRequest(BaseModel):

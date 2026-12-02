@@ -373,7 +373,27 @@ class MarketGateService:
 
     # ────────────────────────── 第二道门：多版本能力发布与申请 ──────────────────────────
 
-    async def create_capability(self, payload: CreateCapabilityRequest) -> dict[str, Any]:
+    @staticmethod
+    def assert_publisher_permission(node: dict[str, Any]) -> None:
+        """校验边缘研发节点是否已被主控授予开发上架权。"""
+        status = str(node.get("status") or "")
+        role = str(node.get("bound_role") or "guest")
+        can_pub = int(node.get("can_publish_market") or 0) == 1
+        if status != "ACTIVE" or (not can_pub and role != "hq_admin"):
+            raise HTTPException(status_code=403, detail="PUBLISHER_PERMISSION_DENIED")
+
+    @staticmethod
+    def can_node_auto_publish(node: dict[str, Any]) -> bool:
+        """草稿提交权与直接上架权分离：仅 hq_admin 或显式白名单节点可跳过终审直接上架。"""
+        role = str(node.get("bound_role") or "guest")
+        return role == "hq_admin" or int(node.get("auto_publish_market") or 0) == 1
+
+    async def create_capability(
+        self,
+        payload: CreateCapabilityRequest,
+        *,
+        owner_node_id: str = "",
+    ) -> dict[str, Any]:
         cap_id = payload.cap_id.strip() if payload.cap_id else f"{payload.cap_type}_{_slugify_cap_id(payload.name)}"
         vault_id = ""
         if payload.readonly_conn_secret:
@@ -399,10 +419,12 @@ class MarketGateService:
                 version=payload.version.strip(),
                 oss_object_key=payload.oss_object_key.strip(),
                 artifact_sha256=payload.artifact_sha256.strip(),
+                artifact_size_bytes=int(getattr(payload, "artifact_size_bytes", 0) or 0),
                 sanitized_meta_json=json.dumps(payload.sanitized_meta, ensure_ascii=False),
                 access_policies_json=json.dumps(payload.access_policies, ensure_ascii=False),
                 readonly_vault_ref=vault_id,
                 change_log=payload.change_log.strip(),
+                owner_node_id=owner_node_id,
             )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"创建能力失败: {exc}") from exc
@@ -411,6 +433,8 @@ class MarketGateService:
         self,
         cap_id: str,
         payload: CreateCapabilityVersionRequest,
+        *,
+        overwrite_draft: bool = False,
     ) -> dict[str, Any]:
         try:
             return await MasterRepository.add_capability_version(
@@ -418,10 +442,12 @@ class MarketGateService:
                 version=payload.version.strip(),
                 oss_object_key=payload.oss_object_key.strip(),
                 artifact_sha256=payload.artifact_sha256.strip(),
+                artifact_size_bytes=int(getattr(payload, "artifact_size_bytes", 0) or 0),
                 sanitized_meta_json=json.dumps(payload.sanitized_meta, ensure_ascii=False),
                 access_policies_json=json.dumps(payload.access_policies, ensure_ascii=False),
                 source_retro_ids_json=json.dumps(payload.source_retro_ids, ensure_ascii=False),
                 change_log=payload.change_log.strip(),
+                overwrite_draft=overwrite_draft,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -442,18 +468,41 @@ class MarketGateService:
             meta = {}
 
         issues: list[str] = []
+        oss_key = str(ver_row.get("oss_object_key") or "").strip()
+        if oss_key.startswith("local://"):
+            from .artifact_storage_service import artifact_storage_service
+
+            local_file = artifact_storage_service.resolve_local_artifact_path(oss_key)
+            if not local_file:
+                issues.append(f"托管资产包文件不存在: {oss_key}")
+            else:
+                expected_sha = str(ver_row.get("artifact_sha256") or "").strip().lower()
+                if expected_sha:
+                    actual_hasher = hashlib.sha256()
+                    with local_file.open("rb") as fh:
+                        while True:
+                            chunk = fh.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            actual_hasher.update(chunk)
+                    if actual_hasher.hexdigest().lower() != expected_sha:
+                        issues.append("托管资产包 SHA-256 校验与版本声明不匹配")
+
         if cap_type in ("wiki", "kb"):
-            if not str(ver_row.get("oss_object_key") or "").strip() and not meta:
-                issues.append("wiki/kb 能力缺少 OSS 归档路径或元信息摘要")
+            if not oss_key and not meta:
+                issues.append("wiki/kb 能力缺少资产包归档路径或元信息摘要")
+        elif cap_type == "skill":
+            if not oss_key and not meta.get("sop_content") and not meta.get("description"):
+                issues.append("skill 能力缺少 .ahskill 资产包或 SOP 规程定义")
         elif cap_type == "schema":
             if not meta.get("entities") and not meta.get("tables") and not meta.get("target_db"):
                 issues.append("schema 能力缺少 entities/tables/target_db 结构定义")
         elif cap_type == "mcp":
             vault = await MasterRepository.get_active_vault_for_cap(cap_id, "*")
-            if not vault and not meta.get("endpoint"):
-                issues.append("mcp 能力缺少托管只读凭据或端点定义")
+            if not vault and not meta.get("endpoint") and not meta.get("command"):
+                issues.append("mcp 能力缺少托管只读凭据或端点/命令定义")
         elif cap_type == "expert":
-            if not meta.get("system_prompt") and not meta.get("description"):
+            if not meta.get("system_prompt") and not meta.get("context_prompt") and not meta.get("description"):
                 issues.append("expert 能力缺少人设 system_prompt 或说明")
         elif cap_type == "runbook":
             from ...scheduler.task_scheduler import CronExpression
@@ -504,12 +553,143 @@ class MarketGateService:
 
     async def publish_capability_version(self, cap_id: str, target_version: str) -> dict[str, Any]:
         try:
-            return await MasterRepository.publish_capability_version(cap_id, target_version.strip())
+            res = await MasterRepository.publish_capability_version(cap_id, target_version.strip())
         except ValueError as exc:
             msg = str(exc)
             if "未找到" in msg:
                 raise HTTPException(status_code=404, detail=msg) from exc
             raise HTTPException(status_code=400, detail=msg) from exc
+
+        try:
+            from .artifact_storage_service import artifact_storage_service
+
+            await artifact_storage_service.prune_old_artifacts(cap_id)
+        except Exception as exc:
+            logger.warning(f"[MarketGate] 清理历史废弃大包跳过 cap={cap_id}: {exc}")
+        return res
+
+    async def publisher_push_capability(
+        self,
+        node: dict[str, Any],
+        payload: Any,
+    ) -> dict[str, Any]:
+        """受控开发节点推送新能力或迭代版本草稿，严格区分提交权与直通上架权。"""
+        self.assert_publisher_permission(node)
+        node_id = str(node["node_id"])
+        role = str(node.get("bound_role") or "guest")
+        cap_id = (payload.cap_id or "").strip() or f"{payload.cap_type}_{_slugify_cap_id(payload.name)}"
+
+        existing = await MasterRepository.get_capability(cap_id)
+        if existing:
+            owner = str(existing.get("owner_node_id") or "")
+            if owner and owner != node_id and role != "hq_admin":
+                raise HTTPException(status_code=403, detail="NOT_CAPABILITY_OWNER")
+            if payload.readonly_conn_secret:
+                if payload.conn_type == "ssh_ops":
+                    validate_ssh_ops_secret(payload.readonly_conn_secret)
+                vault_id = f"vault_{cap_id}"
+                enc_blob = crypto_issuer.encrypt_vault_secret(payload.readonly_conn_secret)
+                await MasterRepository.upsert_readonly_vault(
+                    vault_id=vault_id,
+                    cap_id=cap_id,
+                    node_id="*",
+                    conn_type=payload.conn_type,
+                    encrypted_conn_json=enc_blob,
+                )
+            ver_req = CreateCapabilityVersionRequest(
+                version=payload.version.strip(),
+                oss_object_key=payload.oss_object_key.strip(),
+                artifact_sha256=payload.artifact_sha256.strip(),
+                artifact_size_bytes=int(getattr(payload, "artifact_size_bytes", 0) or 0),
+                sanitized_meta=payload.sanitized_meta,
+                access_policies=payload.access_policies,
+                source_retro_ids=list(payload.source_feedback_ids or []),
+                change_log=payload.change_log.strip(),
+            )
+            await self.create_capability_version(
+                cap_id,
+                ver_req,
+                overwrite_draft=bool(getattr(payload, "overwrite_draft", True)),
+            )
+        else:
+            create_req = CreateCapabilityRequest(
+                cap_id=cap_id,
+                cap_type=payload.cap_type,
+                name=payload.name.strip(),
+                domain=payload.domain.strip(),
+                description=payload.description.strip(),
+                version=payload.version.strip(),
+                oss_object_key=payload.oss_object_key.strip(),
+                artifact_sha256=payload.artifact_sha256.strip(),
+                artifact_size_bytes=int(getattr(payload, "artifact_size_bytes", 0) or 0),
+                sanitized_meta=payload.sanitized_meta,
+                access_policies=payload.access_policies,
+                readonly_conn_secret=payload.readonly_conn_secret,
+                conn_type=payload.conn_type,
+                change_log=payload.change_log.strip(),
+            )
+            await self.create_capability(create_req, owner_node_id=node_id)
+
+        ver_str = payload.version.strip()
+        test_res: dict[str, Any] | None = None
+        if payload.run_test_gate:
+            test_res = await self.run_capability_version_test(cap_id, ver_str)
+
+        if payload.source_feedback_ids:
+            await MasterRepository.mark_feedbacks_adopted(cap_id, list(payload.source_feedback_ids), ver_str)
+
+        published = False
+        requires_admin_review = False
+        if payload.publish_immediately:
+            if not test_res or not test_res.get("passed"):
+                requires_admin_review = True
+            elif self.can_node_auto_publish(node):
+                await self.publish_capability_version(cap_id, ver_str)
+                published = True
+            else:
+                requires_admin_review = True
+
+        cap_after = await MasterRepository.get_capability(cap_id)
+        return {
+            "cap_id": cap_id,
+            "version": ver_str,
+            "published": published,
+            "requires_admin_review": requires_admin_review,
+            "test_result": test_res,
+            "capability": cap_after,
+        }
+
+    async def ingest_capability_feedback(
+        self,
+        node: dict[str, Any],
+        payload: Any,
+    ) -> dict[str, Any]:
+        """接收下游节点的用户评价与智能体自动复盘反馈，服务端二次脱敏后落盘。"""
+        from ..edge.retro_distiller import scrub_pii
+
+        cap_id = str(payload.cap_id).strip()
+        cap = await MasterRepository.get_capability(cap_id)
+        if not cap:
+            raise HTTPException(status_code=404, detail="CAPABILITY_NOT_FOUND")
+
+        clean_comment = scrub_pii(str(payload.comment or ""))[:1000]
+        clean_digest = scrub_pii(str(payload.context_digest or ""))[:1000]
+        category = str(payload.category or "general").strip()[:64]
+        ver = str(payload.cap_version or cap.get("published_version") or "").strip()[:32]
+        seed = f"{cap_id}|{ver}|{payload.source_type}|{category}|{clean_digest[:120]}"
+        cluster_key = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
+
+        return await MasterRepository.record_capability_feedback(
+            cap_id=cap_id,
+            cap_version=ver,
+            node_id=str(node["node_id"]),
+            source_type=str(payload.source_type),
+            rating=int(payload.rating),
+            category=category,
+            comment=clean_comment,
+            context_digest=clean_digest,
+            cluster_key=cluster_key,
+        )
 
     async def list_visible_catalog(self, node: dict[str, Any]) -> list[dict[str, Any]]:
         await self.assert_market_approved(node)
@@ -557,7 +737,7 @@ class MarketGateService:
     ) -> dict[str, Any]:
         exp_ts = time.time() + payload.expires_days * 86400.0 if payload.approved else None
         try:
-            return await MasterRepository.review_entitlement(
+            updated = await MasterRepository.review_entitlement(
                 entitlement_id=entitlement_id,
                 approved=payload.approved,
                 expires_at=exp_ts,
@@ -566,6 +746,40 @@ class MarketGateService:
             )
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        auto_granted: list[str] = []
+        missing_deps: list[str] = []
+        if payload.approved and getattr(payload, "grant_dependencies", True):
+            cap_id = str(updated.get("cap_id") or "")
+            ver = str(updated.get("granted_version") or "")
+            node_id = str(updated.get("node_id") or "")
+            ver_row = await MasterRepository.get_capability_version(cap_id, ver) if (cap_id and ver) else None
+            if ver_row:
+                try:
+                    meta = json.loads(ver_row.get("sanitized_meta_json") or "{}")
+                except json.JSONDecodeError:
+                    meta = {}
+                deps = meta.get("dependencies") if isinstance(meta.get("dependencies"), list) else []
+                for dep in deps:
+                    dep_id = str(dep.get("cap_id") if isinstance(dep, dict) else dep).strip()
+                    if not dep_id or dep_id == cap_id:
+                        continue
+                    dep_cap = await MasterRepository.get_capability(dep_id)
+                    if not dep_cap or dep_cap.get("status") != "PUBLISHED" or not dep_cap.get("published_version"):
+                        missing_deps.append(dep_id)
+                        continue
+                    await MasterRepository.grant_entitlement_direct(
+                        node_id=node_id,
+                        cap_id=dep_id,
+                        granted_version=str(dep_cap["published_version"]),
+                        granted_by=granted_by,
+                        expires_at=exp_ts,
+                    )
+                    auto_granted.append(dep_id)
+
+        updated["auto_granted_dependencies"] = auto_granted
+        updated["missing_dependencies"] = missing_deps
+        return updated
 
 
 market_gate_service = MarketGateService()

@@ -1,10 +1,26 @@
 'use client';
 
 import React, { useState, useEffect, useCallback } from 'react';
-import { ShieldCheck, Lock, Clock, RefreshCw, KeyRound, Send, CheckCircle2 } from 'lucide-react';
+import {
+  ShieldCheck,
+  Lock,
+  Clock,
+  RefreshCw,
+  KeyRound,
+  Send,
+  CheckCircle2,
+  Upload,
+  ThumbsUp,
+  ThumbsDown,
+} from 'lucide-react';
 import { apiFetch, isLoopbackHostname } from '@/utils/apiClient';
 import { EdgeActivationModal } from './EdgeActivationModal';
 import { NodeGateAdminPanel } from '../master/NodeGateAdminPanel';
+import {
+  CapabilityPublishWizardModal,
+  PublishWizardInitialAsset,
+} from './CapabilityPublishWizardModal';
+import { MyPublishedCapabilitiesPanel } from './MyPublishedCapabilitiesPanel';
 
 interface EdgeStatusData {
   connected: boolean;
@@ -30,10 +46,10 @@ interface CatalogItem {
 }
 
 /**
- * 能力发布市场与零信任主控中枢视图（v1.8.0）
+ * 能力发布市场与零信任主控中枢视图（v1.9.0）
  */
 export function CapabilityMarketView() {
-  const [viewMode, setViewMode] = useState<'edge' | 'master'>(() =>
+  const [viewMode, setViewMode] = useState<'edge' | 'publisher' | 'master'>(() =>
     !isLoopbackHostname() ? 'master' : 'edge'
   );
   const [edgeStatus, setEdgeStatus] = useState<EdgeStatusData | null>(null);
@@ -41,6 +57,13 @@ export function CapabilityMarketView() {
   const [applyReason, setApplyReason] = useState('');
   const [banner, setBanner] = useState('');
   const [showActivateModal, setShowActivateModal] = useState(false);
+  const [showPublishWizard, setShowPublishWizard] = useState(false);
+  const [wizardInitialAsset, setWizardInitialAsset] = useState<PublishWizardInitialAsset | null>(null);
+  const [autoPublishAllowed, setAutoPublishAllowed] = useState(false);
+  const [publisherRefreshSig, setPublisherRefreshSig] = useState(0);
+  const [feedbackTargetCap, setFeedbackTargetCap] = useState<CatalogItem | null>(null);
+  const [feedbackComment, setFeedbackComment] = useState('');
+  const [feedbackRating, setFeedbackRating] = useState<1 | -1>(1);
   const [busy, setBusy] = useState(false);
 
   const loadEdgeStatusAndCatalog = useCallback(async () => {
@@ -136,6 +159,31 @@ export function CapabilityMarketView() {
     }
   };
 
+  const handleSubmitCapFeedback = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!feedbackTargetCap) return;
+    const res = await apiFetch('/api/v1/edge/capabilities/feedback', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        cap_id: feedbackTargetCap.cap_id,
+        cap_version: feedbackTargetCap.published_version,
+        source_type: 'user_rating',
+        rating: feedbackRating,
+        category: feedbackRating > 0 ? 'praise' : 'prompt_issue',
+        comment: feedbackComment.trim() || (feedbackRating > 0 ? '使用效果良好' : '建议进一步补充优化'),
+      }),
+    });
+    const json = await res.json().catch(() => ({}));
+    if (res.ok) {
+      setBanner(String(json.message || '反馈已提交主控市场'));
+      setFeedbackTargetCap(null);
+      setFeedbackComment('');
+    } else {
+      setBanner(String(json.detail || '提交反馈失败'));
+    }
+  };
+
   const leaseHours = edgeStatus ? Math.floor((edgeStatus.lease_remaining_seconds || 0) / 3600) : 0;
 
   return (
@@ -154,6 +202,19 @@ export function CapabilityMarketView() {
           </div>
 
           <div className="flex items-center gap-2">
+            {edgeStatus?.connected && edgeStatus.valid && (
+              <button
+                type="button"
+                onClick={() => {
+                  setWizardInitialAsset(null);
+                  setShowPublishWizard(true);
+                }}
+                className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                <span>推送能力上架</span>
+              </button>
+            )}
             <div className="inline-flex rounded-xl border border-[var(--border-subtle)] p-0.5 bg-[var(--card-bg)] text-xs">
               <button
                 type="button"
@@ -165,6 +226,17 @@ export function CapabilityMarketView() {
                 }`}
               >
                 边缘能力市场
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('publisher')}
+                className={`px-3 py-1 rounded-lg font-medium ${
+                  viewMode === 'publisher'
+                    ? 'bg-[var(--fg-primary)] text-[var(--bg-primary)]'
+                    : 'text-[var(--fg-secondary)]'
+                }`}
+              >
+                我的发布与观测
               </button>
               <button
                 type="button"
@@ -189,6 +261,25 @@ export function CapabilityMarketView() {
 
         {viewMode === 'master' ? (
           <NodeGateAdminPanel />
+        ) : viewMode === 'publisher' ? (
+          !edgeStatus?.connected ? (
+            <div className="p-8 rounded-2xl border border-[var(--border-subtle)] bg-[var(--card-bg)] text-center space-y-2 text-xs">
+              <Lock className="w-7 h-7 mx-auto text-[var(--fg-secondary)]" />
+              <div className="text-sm font-semibold">尚未连接远程主控端</div>
+              <p className="text-[var(--fg-secondary)]">
+                请先在「边缘能力市场」连接并激活主控节点，获授开发上架权限后即可推送本地能力并查看观测日志。
+              </p>
+            </div>
+          ) : (
+            <MyPublishedCapabilitiesPanel
+              refreshSignal={publisherRefreshSig}
+              onPermissionDetected={setAutoPublishAllowed}
+              onOpenWizard={(initial) => {
+                setWizardInitialAsset(initial || null);
+                setShowPublishWizard(true);
+              }}
+            />
+          )
         ) : (
           <div className="space-y-4">
             {/* 节点租约与连接状态卡 */}
@@ -311,10 +402,25 @@ export function CapabilityMarketView() {
                           授权状态：{item.entitlement_status}
                         </span>
                         {item.entitlement_status === 'ACTIVE' ? (
-                          <span className="text-emerald-500 font-medium flex items-center gap-1">
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                            <span>已授权</span>
-                          </span>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setFeedbackTargetCap(item);
+                                setFeedbackRating(1);
+                                setFeedbackComment('');
+                              }}
+                              className="px-2 py-0.5 rounded-lg border border-[var(--border-subtle)] text-[11px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] flex items-center gap-1"
+                              title="向主控与能力开发者发送使用评价"
+                            >
+                              <ThumbsUp className="w-3 h-3" />
+                              <span>评价</span>
+                            </button>
+                            <span className="text-emerald-500 font-medium flex items-center gap-1">
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              <span>已授权</span>
+                            </span>
+                          </div>
                         ) : item.entitlement_status === 'PENDING' ? (
                           <span className="text-amber-500 font-medium">审批中</span>
                         ) : (
@@ -332,6 +438,66 @@ export function CapabilityMarketView() {
                 )}
               </div>
             )}
+
+            {feedbackTargetCap && (
+              <form
+                onSubmit={handleSubmitCapFeedback}
+                className="p-4 rounded-2xl border border-[var(--border-subtle)] bg-[var(--card-bg)] space-y-2.5 text-xs"
+              >
+                <div className="flex items-center justify-between">
+                  <div className="font-semibold">
+                    为能力「{feedbackTargetCap.name}」提交使用反馈（v{feedbackTargetCap.published_version}）
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setFeedbackRating(1)}
+                      className={`px-2.5 py-1 rounded-lg border flex items-center gap-1 ${
+                        feedbackRating === 1
+                          ? 'bg-emerald-600 text-white border-transparent'
+                          : 'border-[var(--border-subtle)]'
+                      }`}
+                    >
+                      <ThumbsUp className="w-3 h-3" />
+                      <span>好用</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setFeedbackRating(-1)}
+                      className={`px-2.5 py-1 rounded-lg border flex items-center gap-1 ${
+                        feedbackRating === -1
+                          ? 'bg-rose-600 text-white border-transparent'
+                          : 'border-[var(--border-subtle)]'
+                      }`}
+                    >
+                      <ThumbsDown className="w-3 h-3" />
+                      <span>待改进</span>
+                    </button>
+                  </div>
+                </div>
+                <div className="flex gap-2">
+                  <input
+                    value={feedbackComment}
+                    onChange={(e) => setFeedbackComment(e.target.value)}
+                    placeholder="填写具体建议或未命中的场景（提交前自动执行 PII 脱敏）"
+                    className="flex-1 px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)]"
+                  />
+                  <button
+                    type="submit"
+                    className="px-3.5 py-1.5 rounded-xl bg-[var(--fg-primary)] text-[var(--bg-primary)] font-semibold"
+                  >
+                    提交主控
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFeedbackTargetCap(null)}
+                    className="px-3 py-1.5 rounded-xl border border-[var(--border-subtle)]"
+                  >
+                    取消
+                  </button>
+                </div>
+              </form>
+            )}
           </div>
         )}
       </div>
@@ -342,6 +508,17 @@ export function CapabilityMarketView() {
         lockReason={edgeStatus?.lock_reason || ''}
         onClose={() => setShowActivateModal(false)}
         onActivated={loadEdgeStatusAndCatalog}
+      />
+
+      <CapabilityPublishWizardModal
+        open={showPublishWizard}
+        initialAsset={wizardInitialAsset}
+        autoPublishAllowed={autoPublishAllowed}
+        onClose={() => setShowPublishWizard(false)}
+        onPublished={() => {
+          setPublisherRefreshSig((n) => n + 1);
+          setViewMode('publisher');
+        }}
       />
     </div>
   );

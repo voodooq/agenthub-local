@@ -15,9 +15,12 @@ from fastapi import APIRouter, HTTPException
 from ...core.config import settings
 from ...repository.edge_repository import EdgeRepository
 from ...schema.master_edge_schema import (
+    EdgeCapabilityFeedbackRequest,
     LocalCapSubscribeRequest,
     LocalConnectMasterRequest,
     LocalMarketApplyRequest,
+    LocalPublishPreviewRequest,
+    LocalPublishPushRequest,
 )
 from ...service.edge.policy_guard import (
     KeystoreDriftError,
@@ -227,6 +230,18 @@ async def trigger_edge_heartbeat_now() -> dict[str, Any]:
             bundle=hb_data["policy_bundle"],
             fingerprint_hash=fp_hash,
         )
+        if eval_new.valid:
+            try:
+                from ...service.edge.capability_installer import capability_installer
+
+                state_cur = await EdgeRepository.get_edge_state()
+                await capability_installer.sync_entitlements(
+                    eval_new.entitlements,
+                    node_id=eval_new.node_id,
+                    master_base_url=str((state_cur or {}).get("master_base_url") or ""),
+                )
+            except Exception:
+                pass
         return {"success": True, "action": action, "data": asdict(eval_new)}
     if action in ("SUSPEND", "REVOKE"):
         lock_code = f"NODE_{hb_data.get('status') or action}"
@@ -234,6 +249,12 @@ async def trigger_edge_heartbeat_now() -> dict[str, Any]:
         eval_locked = await edge_policy_guard.evaluate_edge_runtime_gate()
         return {"success": True, "action": action, "data": asdict(eval_locked)}
 
+    try:
+        from ...service.edge.telemetry_flusher import telemetry_flusher
+
+        await telemetry_flusher.flush_pending_batch(limit=100)
+    except Exception:
+        pass
     return {"success": True, "action": action or "NOOP", "data": asdict(eval_cur)}
 
 
@@ -320,4 +341,326 @@ async def local_subscribe_capability(payload: LocalCapSubscribeRequest) -> dict[
         path="/api/v1/master/edge/market/apply",
         payload={"cap_id": payload.cap_id, "reason": payload.reason},
     )
+
+
+# ────────────────────────── v1.9.0 开发端图形化发布与观测代理路由 ──────────────────────────
+
+
+async def _stream_upload_artifact_to_master(
+    *,
+    cap_id: str,
+    version: str,
+    bundle_path_str: str,
+    artifact_sha256: str,
+) -> dict[str, Any]:
+    """将本地打包好的归档包流式上传至主控资产仓库（Ed25519 + X-Content-SHA256 签名，零内存堆积）。"""
+    from pathlib import Path
+    from urllib.parse import urlencode
+
+    bundle_path = Path(bundle_path_str)
+    if not bundle_path.is_file():
+        raise HTTPException(status_code=400, detail="待上传资产包文件不存在")
+
+    state = await EdgeRepository.get_edge_state()
+    if not state or not state.get("master_base_url") or not state.get("node_id"):
+        raise HTTPException(status_code=400, detail="当前客户端尚未激活连接主控端")
+
+    base_url, basic_auth = parse_master_url_auth(str(state["master_base_url"]))
+    node_id = str(state["node_id"])
+    api_path = "/api/v1/master/edge/publisher/artifacts/upload"
+    query_str = urlencode({"cap_id": cap_id, "version": version, "filename": bundle_path.name})
+    headers = edge_policy_guard.build_signed_edge_headers(
+        node_id=node_id,
+        method="POST",
+        path=api_path,
+        body_bytes=b"",
+        body_sha_override=artifact_sha256,
+    )
+    headers["Content-Type"] = "application/octet-stream"
+
+    async def _file_chunks():
+        with bundle_path.open("rb") as fh:
+            while True:
+                chunk = fh.read(1024 * 1024)
+                if not chunk:
+                    break
+                yield chunk
+
+    try:
+        async with httpx.AsyncClient(timeout=300.0, trust_env=False, auth=basic_auth) as client:
+            resp = await client.post(
+                f"{base_url}{api_path}?{query_str}",
+                headers=headers,
+                content=_file_chunks(),
+            )
+    except httpx.RequestError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"流式上传至主控失败（{exc.__class__.__name__}: {base_url}）",
+        ) from exc
+
+    if resp.status_code >= 400:
+        raise HTTPException(status_code=resp.status_code, detail=_format_master_http_error(resp.status_code, resp.text))
+    return dict((resp.json() or {}).get("data") or {})
+
+
+def _cleanup_staging_file(bundle_path_str: str) -> None:
+    from pathlib import Path
+
+    if not bundle_path_str:
+        return
+    try:
+        p = Path(bundle_path_str)
+        if p.is_file():
+            p.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+@router.get("/publisher/local-assets")
+async def list_local_publishable_assets() -> dict[str, Any]:
+    """列出开发端全部非托管可发布资产（含专家关联依赖解析）。"""
+    from ...service.edge.asset_packager import edge_asset_packager
+
+    assets = await edge_asset_packager.list_local_publishable_assets()
+    return {"success": True, "data": assets}
+
+
+@router.post("/publisher/preview")
+async def preview_local_asset_package(payload: LocalPublishPreviewRequest) -> dict[str, Any]:
+    """预览本地资产脱敏元数据并执行静态 Secret/PII Lint 扫描。"""
+    from ...service.edge.asset_packager import edge_asset_packager
+
+    dep_list = [d.model_dump() for d in payload.dependencies]
+    try:
+        packaged = await edge_asset_packager.package_local_asset(
+            cap_type=payload.cap_type,
+            local_id=payload.local_id,
+            version=payload.version,
+            auto_sanitize=payload.auto_sanitize,
+            include_secret=payload.include_secret,
+            dependencies_override=dep_list,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # 预览生成的临时归档包若存在则立即清掉（正式推送时会再构建或复用）
+    _cleanup_staging_file(str(packaged.get("bundle_path") or ""))
+    packaged.pop("bundle_path", None)
+    # 绝不向前端明文回传 readonly_conn_secret 明文内容，只提示包含与否
+    has_secret = bool(packaged.pop("readonly_conn_secret", None))
+    packaged["has_readonly_secret"] = has_secret
+    return {"success": True, "data": packaged}
+
+
+@router.post("/publisher/push")
+async def push_local_asset_to_master(payload: LocalPublishPushRequest) -> dict[str, Any]:
+    """一键打包、静扫描校验、上传二进制包并推送草稿/版本至远程主控市场。"""
+    from ...service.edge.asset_packager import edge_asset_packager
+
+    pushed_deps: list[dict[str, Any]] = []
+    # 若连带勾选了专家关联依赖，先按非 expert 类型逐个推送，确保线上具备依赖记录
+    for dep in payload.dependencies:
+        if dep.cap_type == "expert":
+            continue
+        dep_pkg = await edge_asset_packager.package_local_asset(
+            cap_type=dep.cap_type,
+            local_id=dep.local_id,
+            version=dep.version,
+            auto_sanitize=payload.auto_sanitize,
+            include_secret=payload.include_secret,
+        )
+        try:
+            dep_lint = dep_pkg["lint_report"]
+            if not dep_lint["passed_hard_gate"]:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"关联依赖 [{dep.local_id}] 静态扫描命中高危密钥，已拦截：{dep_lint['findings']}",
+                )
+            if dep_lint["warn_count"] > 0 and not payload.confirm_warn_lint and not payload.auto_sanitize:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"关联依赖 [{dep.local_id}] 包含内网地址或 PII 提示，请先确认或开启一键脱敏",
+                )
+            dep_cap_id = (dep.cap_id or "").strip() or f"{dep.cap_type}_{dep.local_id}"[:48].lower()
+            dep_cap_id = "".join(ch if (ch.isalnum() or ch in "_-") else "_" for ch in dep_cap_id).strip("_-")
+            dep_oss = ""
+            dep_sha = ""
+            dep_size = 0
+            if dep_pkg.get("bundle_path"):
+                up_dep = await _stream_upload_artifact_to_master(
+                    cap_id=dep_cap_id,
+                    version=dep.version,
+                    bundle_path_str=str(dep_pkg["bundle_path"]),
+                    artifact_sha256=str(dep_pkg["artifact_sha256"]),
+                )
+                dep_oss = str(up_dep.get("oss_object_key") or "")
+                dep_sha = str(up_dep.get("artifact_sha256") or "")
+                dep_size = int(up_dep.get("artifact_size_bytes") or 0)
+            dep_push_res = await _post_or_get_master(
+                method="POST",
+                path="/api/v1/master/edge/publisher/capabilities",
+                payload={
+                    "cap_id": dep_cap_id,
+                    "cap_type": dep.cap_type,
+                    "name": str(dep_pkg.get("name") or dep.local_id),
+                    "domain": dep.domain or payload.domain,
+                    "description": str(dep_pkg.get("description") or ""),
+                    "version": dep.version,
+                    "oss_object_key": dep_oss,
+                    "artifact_sha256": dep_sha,
+                    "artifact_size_bytes": dep_size,
+                    "sanitized_meta": dep_pkg["sanitized_meta"],
+                    "readonly_conn_secret": dep_pkg.get("readonly_conn_secret"),
+                    "conn_type": str(dep_pkg.get("conn_type") or "ontology_api"),
+                    "change_log": f"随专家 {payload.name} 联动发布",
+                    "run_test_gate": payload.run_test_gate,
+                    "publish_immediately": payload.publish_immediately,
+                },
+            )
+            pushed_deps.append(
+                {
+                    "cap_id": (dep_push_res.get("data") or {}).get("cap_id") or dep_cap_id,
+                    "cap_type": dep.cap_type,
+                    "version": dep.version,
+                }
+            )
+        finally:
+            _cleanup_staging_file(str(dep_pkg.get("bundle_path") or ""))
+
+    if payload.cap_type == "runbook":
+        main_meta = dict(payload.sanitized_meta_override or {})
+        oss_key = ""
+        sha256 = ""
+        size_bytes = 0
+        secret_obj = payload.readonly_conn_secret_override
+        conn_type = "ssh_ops" if secret_obj else "ontology_api"
+        main_pkg: dict[str, Any] = {}
+    else:
+        local_id = payload.local_id.strip() or (payload.cap_id or "").strip()
+        main_pkg = await edge_asset_packager.package_local_asset(
+            cap_type=payload.cap_type,
+            local_id=local_id,
+            version=payload.version,
+            auto_sanitize=payload.auto_sanitize,
+            include_secret=payload.include_secret,
+            dependencies_override=pushed_deps or [d.model_dump() for d in payload.dependencies],
+        )
+        lint = main_pkg["lint_report"]
+        if not lint["passed_hard_gate"]:
+            _cleanup_staging_file(str(main_pkg.get("bundle_path") or ""))
+            raise HTTPException(
+                status_code=400,
+                detail=f"静态扫描拦截：检测到未脱敏的高危凭据（{lint['block_count']} 处），请剔除或开启一键脱敏",
+            )
+        if lint["warn_count"] > 0 and not payload.confirm_warn_lint and not payload.auto_sanitize:
+            _cleanup_staging_file(str(main_pkg.get("bundle_path") or ""))
+            raise HTTPException(
+                status_code=400,
+                detail=f"静态扫描发现 {lint['warn_count']} 处内网地址/PII 提醒，请在向导确认或开启自动脱敏",
+            )
+        main_meta = dict(payload.sanitized_meta_override or main_pkg["sanitized_meta"])
+        if pushed_deps and payload.cap_type == "expert":
+            main_meta["dependencies"] = pushed_deps
+        secret_obj = payload.readonly_conn_secret_override or main_pkg.get("readonly_conn_secret")
+        conn_type = str(main_pkg.get("conn_type") or "ontology_api")
+        oss_key = ""
+        sha256 = ""
+        size_bytes = 0
+
+    try:
+        resolved_cap_id = (payload.cap_id or "").strip() or (
+            f"{payload.cap_type}_{''.join(c.lower() if (c.isalnum() or c in '_-') else '_' for c in payload.name).strip('_-')[:48]}"
+        )
+        if main_pkg.get("bundle_path"):
+            up_res = await _stream_upload_artifact_to_master(
+                cap_id=resolved_cap_id,
+                version=payload.version,
+                bundle_path_str=str(main_pkg["bundle_path"]),
+                artifact_sha256=str(main_pkg["artifact_sha256"]),
+            )
+            oss_key = str(up_res.get("oss_object_key") or "")
+            sha256 = str(up_res.get("artifact_sha256") or "")
+            size_bytes = int(up_res.get("artifact_size_bytes") or 0)
+
+        push_res = await _post_or_get_master(
+            method="POST",
+            path="/api/v1/master/edge/publisher/capabilities",
+            payload={
+                "cap_id": resolved_cap_id,
+                "cap_type": payload.cap_type,
+                "name": payload.name.strip(),
+                "domain": payload.domain.strip() or "general",
+                "description": payload.description.strip(),
+                "version": payload.version.strip(),
+                "oss_object_key": oss_key,
+                "artifact_sha256": sha256,
+                "artifact_size_bytes": size_bytes,
+                "sanitized_meta": main_meta,
+                "readonly_conn_secret": secret_obj,
+                "conn_type": conn_type,
+                "change_log": payload.change_log.strip(),
+                "source_feedback_ids": list(payload.source_feedback_ids or []),
+                "run_test_gate": payload.run_test_gate,
+                "publish_immediately": payload.publish_immediately,
+            },
+        )
+        if isinstance(push_res, dict) and isinstance(push_res.get("data"), dict):
+            push_res["data"]["pushed_dependencies"] = pushed_deps
+        return push_res
+    finally:
+        _cleanup_staging_file(str(main_pkg.get("bundle_path") or ""))
+
+
+@router.get("/publisher/capabilities")
+async def list_my_published_capabilities() -> dict[str, Any]:
+    """查询本开发端节点在主控端的已推送能力及下载/调用统计。"""
+    return await _post_or_get_master(method="GET", path="/api/v1/master/edge/publisher/capabilities")
+
+
+@router.get("/publisher/capabilities/{cap_id}/insights")
+async def get_my_published_capability_insights(cap_id: str) -> dict[str, Any]:
+    """查询己方能力在主控端的状态、节点版本分布、客户端操作日志及反馈详情。"""
+    return await _post_or_get_master(
+        method="GET",
+        path=f"/api/v1/master/edge/publisher/capabilities/{cap_id}/insights",
+    )
+
+
+@router.post("/publisher/capabilities/{cap_id}/versions/{version}/test")
+async def trigger_my_published_test_gate(cap_id: str, version: str) -> dict[str, Any]:
+    """触发己方能力指定版本的 Test Gate 门禁校验。"""
+    return await _post_or_get_master(
+        method="POST",
+        path=f"/api/v1/master/edge/publisher/capabilities/{cap_id}/versions/{version}/test",
+        payload={},
+    )
+
+
+@router.get("/installed")
+async def list_edge_installed_capabilities() -> dict[str, Any]:
+    """查询本机已从主控下载安装的托管能力列表与版本状态。"""
+    items = await EdgeRepository.list_installed_capabilities()
+    return {"success": True, "data": items}
+
+
+@router.post("/capabilities/feedback")
+async def submit_local_capability_feedback(payload: EdgeCapabilityFeedbackRequest) -> dict[str, Any]:
+    """边缘端提交托管能力的人工点赞/点踩或改进意见至主控端。"""
+    from ...service.edge.retro_distiller import edge_retro_distiller
+
+    ok = await edge_retro_distiller.submit_capability_feedback(
+        cap_id=payload.cap_id,
+        cap_version=payload.cap_version,
+        source_type=payload.source_type,
+        rating=payload.rating,
+        category=payload.category,
+        comment=payload.comment,
+        context_digest=payload.context_digest,
+    )
+    if not ok:
+        raise HTTPException(status_code=503, detail="提交能力反馈至主控失败，请检查主控连通性")
+    return {"success": True, "message": "反馈已脱敏上报至主控市场，感谢协助改进！"}
 

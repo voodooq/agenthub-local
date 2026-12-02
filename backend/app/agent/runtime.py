@@ -16,6 +16,50 @@ from pathlib import Path
 from typing import Any, AsyncGenerator, Awaitable, Callable
 
 from ..core.logging_config import logger
+
+
+async def _emit_managed_cap_telemetry(
+    *,
+    managed_cap: dict[str, str] | None,
+    confidence_score: float,
+    requires_confirmation: bool,
+    critique_notes: str,
+    user_query: str,
+) -> None:
+    """异步上报主控托管能力的运行调用日志（CAP_INVOKED）与低置信度盲区自检反馈。"""
+    if not managed_cap or not managed_cap.get("cap_id"):
+        return
+    try:
+        from ..service.edge.retro_distiller import edge_retro_distiller
+        from ..service.edge.telemetry_flusher import telemetry_flusher
+
+        cap_id = str(managed_cap["cap_id"])
+        cap_ver = str(managed_cap.get("version") or "1.0.0")
+        await telemetry_flusher.record_edge_audit(
+            level="L1",
+            event_type="CAP_INVOKED",
+            cap_id=cap_id,
+            summary={
+                "cap_type": str(managed_cap.get("cap_type") or "expert"),
+                "cap_version": cap_ver,
+                "confidence": round(float(confidence_score), 3),
+                "success": True,
+            },
+        )
+        if requires_confirmation or confidence_score < 0.60 or critique_notes:
+            category = "kb_gap" if confidence_score < 0.60 else "prompt_issue"
+            comment = critique_notes or f"智能体回答置信度较低 ({confidence_score:.2f})，建议补充关联知识或优化提示词。"
+            await edge_retro_distiller.submit_capability_feedback(
+                cap_id=cap_id,
+                cap_version=cap_ver,
+                source_type="agent_auto_retro",
+                rating=0,
+                category=category,
+                comment=comment,
+                context_digest=user_query[:240],
+            )
+    except Exception as exc:
+        logger.debug(f"[AgentRuntime] 托管能力遥测上报跳过: {exc}")
 from ..repository.conversation_repository import ConversationRepository
 from ..repository.db import db_manager
 from ..repository.message_repository import ConversationDeletedError, MessageRepository
@@ -1545,6 +1589,7 @@ class AgentRuntime:
             except Exception as kb_anchor_err:
                 logger.debug(f"[KBAnchor] 注入实时知识库锚点跳过: {kb_anchor_err}")
         current_agent_name = ""
+        managed_cap_info: dict[str, str] | None = None
         pending_clarification_followups: list[dict[str, Any]] = []
         if active_scene == "agent" and agent_id:
             try:
@@ -1559,6 +1604,12 @@ class AgentRuntime:
                 agent_row = await AgentProfileRepository.get_agent(agent_id)
                 if agent_row:
                     current_agent_name = str(agent_row.get("name") or "")
+                    if int(agent_row.get("managed_by_master") or 0) == 1 and agent_row.get("source_cap_id"):
+                        managed_cap_info = {
+                            "cap_id": str(agent_row.get("source_cap_id") or ""),
+                            "version": str(agent_row.get("master_version") or "1.0.0"),
+                            "cap_type": "expert",
+                        }
                 if agent_row and int(agent_row.get("allow_biz_sql") or 0) == 1:
                     ao_client = await resolve_agent_ontology_client(agent_id)
                     if ao_client is not None:
@@ -3053,9 +3104,11 @@ class AgentRuntime:
                             draft_response=final_saved_text or accumulated_visible_text,
                             has_version_conflict=False,
                         )
+                        critique_notes_str = ""
                         if not critique_res.is_passed and critique_res.critique_points:
                             # 遵循用户决策：系统自审提示不在用户输入气泡中呈现，而是作为回答结尾的小字标注提醒
                             critique_notes = "；".join(critique_res.critique_points)
+                            critique_notes_str = critique_notes
                             critique_footnote = f"\n\n> 💡 *注：{critique_notes}，本回答仅供参考，请以实际核实为准。*"
                             if final_saved_text and critique_footnote not in final_saved_text:
                                 final_saved_text += critique_footnote
@@ -3067,6 +3120,16 @@ class AgentRuntime:
                             tools_executed=executed_tools_record,
                             strict_mode=False,
                         )
+                        if managed_cap_info:
+                            asyncio.create_task(
+                                _emit_managed_cap_telemetry(
+                                    managed_cap=managed_cap_info,
+                                    confidence_score=float(conf_rep.score),
+                                    requires_confirmation=bool(conf_rep.requires_confirmation),
+                                    critique_notes=critique_notes_str,
+                                    user_query=effective_user_message,
+                                )
+                            )
                         yield {
                             "type": "confidence_report",
                             "score": conf_rep.score,
@@ -3074,6 +3137,7 @@ class AgentRuntime:
                             "reasons": conf_rep.reasons,
                             "requires_confirmation": conf_rep.requires_confirmation,
                             "evidence_sources": conf_rep.evidence_sources,
+                            **({"managed_cap": managed_cap_info} if managed_cap_info else {}),
                         }
                         if conf_rep.requires_confirmation:
                             is_waiting_user_decision = True
@@ -7153,8 +7217,10 @@ class AgentRuntime:
                             draft_response=clean_deliverable,
                             has_version_conflict=False,
                         )
+                        critique_notes_str = ""
                         if not critique_res.is_passed and critique_res.critique_points:
                             critique_notes = "；".join(critique_res.critique_points)
+                            critique_notes_str = critique_notes
                             critique_footnote = f"\n\n> 💡 *注：{critique_notes}，本回答仅供参考，请以实际核实为准。*"
                             if clean_deliverable and critique_footnote not in clean_deliverable:
                                 clean_deliverable += critique_footnote
@@ -7166,6 +7232,16 @@ class AgentRuntime:
                             tools_executed=executed_tools_record,
                             strict_mode=False,
                         )
+                        if managed_cap_info:
+                            asyncio.create_task(
+                                _emit_managed_cap_telemetry(
+                                    managed_cap=managed_cap_info,
+                                    confidence_score=float(conf_rep.score),
+                                    requires_confirmation=bool(conf_rep.requires_confirmation),
+                                    critique_notes=critique_notes_str,
+                                    user_query=effective_user_message,
+                                )
+                            )
                         conf_rep_event = {
                             "type": "confidence_report",
                             "score": conf_rep.score,
@@ -7173,6 +7249,7 @@ class AgentRuntime:
                             "reasons": conf_rep.reasons,
                             "requires_confirmation": conf_rep.requires_confirmation,
                             "evidence_sources": conf_rep.evidence_sources,
+                            **({"managed_cap": managed_cap_info} if managed_cap_info else {}),
                         }
                     except Exception as conf_err:
                         logger.debug(f"[AgentRuntime] 置信度治理自审跳过: {conf_err}")

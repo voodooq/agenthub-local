@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 
 from ...repository.master_repository import MasterRepository
 from ...schema.master_edge_schema import (
@@ -17,7 +17,9 @@ from ...schema.master_edge_schema import (
     PublishCapabilityVersionRequest,
     ReviewEntitlementRequest,
     ReviewMarketRequest,
+    UpdateNodePublisherRoleRequest,
 )
+from ...service.master.artifact_storage_service import artifact_storage_service
 from ...service.master.edge_auth_guard import verify_master_admin_access
 from ...service.master.market_gate_service import market_gate_service
 from ...service.master.retro_inbox_service import retro_inbox_service
@@ -78,6 +80,23 @@ async def delete_master_node(node_id: str) -> dict[str, Any]:
     return {"success": True, "data": res}
 
 
+@router.post("/nodes/{node_id}/publisher-role")
+async def update_node_publisher_role(
+    node_id: str,
+    payload: UpdateNodePublisherRoleRequest,
+) -> dict[str, Any]:
+    """为指定边缘节点授予或收回开发上架权（can_publish_market）及直通上架白名单（auto_publish_market）。"""
+    updated = await MasterRepository.update_node_publisher_role(
+        node_id,
+        can_publish_market=payload.can_publish_market,
+        auto_publish_market=payload.auto_publish_market,
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="目标节点不存在")
+    updated.pop("activation_token_hash", None)
+    return {"success": True, "data": updated}
+
+
 @router.get("/market/requests")
 async def list_market_access_requests(status: str | None = Query(default=None)) -> dict[str, Any]:
     """查询市场准入申请列表。"""
@@ -135,6 +154,32 @@ async def publish_master_capability_version(
     """原子发布指定版本或回滚至历史稳定版。"""
     res = await market_gate_service.publish_capability_version(cap_id, payload.version)
     return {"success": True, "data": res}
+
+
+@router.post("/capabilities/artifacts/upload")
+async def upload_master_capability_artifact(
+    cap_id: str = Form(...),
+    version: str = Form(...),
+    expected_sha256: str = Form(default=""),
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    """主控管理员直接流式上传能力二进制归档包（.ahkb/.ahskill/.ahwiki/.zip）。"""
+    saved = await artifact_storage_service.save_uploaded_artifact(
+        cap_id=cap_id,
+        version=version,
+        upload_file=file,
+        expected_sha256=expected_sha256,
+    )
+    return {"success": True, "data": saved}
+
+
+@router.get("/capabilities/{cap_id}/insights")
+async def get_master_capability_insights(cap_id: str) -> dict[str, Any]:
+    """查看单能力主控状态、各版本下载/调用统计、下游版本分布、操作日志及反馈详情。"""
+    insights = await MasterRepository.get_capability_insights(cap_id)
+    if not insights:
+        raise HTTPException(status_code=404, detail="能力不存在")
+    return {"success": True, "data": insights}
 
 
 @router.get("/entitlements")
