@@ -152,6 +152,11 @@ jobs:
     # NOTE: 只要核心跨平台便携包与 Windows EXE 构建成功，即使 macOS 托管 Runner 排队超时取消，也不阻断线上 Linux/Windows 正常发版
     if: always() && startsWith(github.ref, 'refs/tags/') && needs.package-portable.result == 'success' && needs.build-windows-exe.result == 'success'
     steps:
+      - name: Checkout Git History For Current Changelog
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: Download All Built Artifacts
         uses: actions/download-artifact@v4
         with:
@@ -181,36 +186,91 @@ jobs:
             sleep 2
           fi
 
-      - name: Build Release Notes With SHA256
+      - name: Build Current Version Release Notes With SHA256
+        env:
+          CURRENT_TAG: ${{ github.ref_name }}
         run: |
-          {
-            echo "## 🚀 AgentHub Local ${{ github.ref_name }} 核心更新"
-            echo ""
-            echo "- **开发端图形化能力上传推送与全链路观测闭环（v1.8.9）**：新增四步可视化上架向导与「我的发布与观测」面板（并在专家/技能卡片新增「上架」直达按钮），支持 \`expert\`（含依赖联动打包）/ \`skill\`（\`.ahskill\`）/ \`kb\`（\`.ahkb\`）/ \`wiki\`（\`.ahwiki\`）/ \`schema\` / \`mcp\` 打包推送及正则 **Secret/PII Lint** 静态安全扫描。"
-            echo "- **主控自托管包仓库、Range 断点续传与原子热更新（v1.8.9）**：Linux 主控端本地直传存储支持 500 MB 上限校验、\`HTTP Range 206\` 断点续传及废弃版本大包配额自动清理；授权边缘节点采用 \`edge_managed/<cap_id>/versions/<ver>/\` 版本隔离 + \`os.replace\` 原子指针切换与失败自动回滚；主控授权支持自动连带激活依赖项。"
-            echo "- **跨客户端操作日志与智能体使用反馈聚合（v1.8.9）**：单事务批量聚合落盘 \`CAP_DOWNLOADED\` / \`CAP_INSTALLED\` / \`CAP_UPGRADED\` / \`CAP_INVOKED\` / \`CAP_EXEC_ERROR\` 下载与调用统计；收集边缘人工评分及低置信度/Critic 智能体自检盲区反馈，支持「基于此反馈升级新版」一键迭代。"
-            echo "- **Google Antigravity 2026-12-01 新版条款合规适配与原生运行时探测（v1.8.8）**：在不修改原版 \`agy\` / \`gemini\` CLI 无头运行时与单并发串行保护的前提下，合法放行个人本地定时任务（\`scheduled_task\`）、运维对账（\`scheduled_runbook\`）与主人本人私用 IM 遥控（\`owner_mode=True\`）；新增只读探测接口 \`GET /api/v1/accounts/antigravity/status\` 并全面更新前端接入向导与新条款边界说明，同时仍严格禁抽 OAuth 凭据、禁改裸模型网关及禁拼池共享。"
-            echo "- **GitHub Releases 自动瘦身（v1.8.8）**：CI 发版流水线新增历史版本自动清理策略，每次发版完成后自动删掉多余历史版本与旧版本标签，固定保留最近 3 个版本。"
-            echo "- **服务端网页在线升级与自动重启全面修复（v1.8.7）**：修复容器沙盒（如 Instabox）内手动运行便携包被误判为 \`docker\` PID 1 退出不重启的问题；修复 \`python -m uvicorn\`（\`uvicorn/__main__.py\`）与 \`--app-dir backend\` 参数规范化及重启自动加载 \`.env\` 与续写 \`master.log\`。"
-            echo "- **主控台节点安全删除与按钮语义修复（v1.8.6）**：新增 \`DELETE /api/v1/master/admin/nodes/{node_id}\` 接口与前端行内二次确认删除交互，允许清理 \`PENDING_ACTIVATE\` / \`REVOKED\` 节点（活跃/暂停节点须先吊销熔断）；同时修复未激活节点误显示「恢复节点」导致误点后激活码作废的问题。"
-            echo "- **Edge 重绑主控信任公钥与异常高水位重置（v1.8.6）**：勾选「重置本地安全密钥箱并重新绑定」切换/重装主控时同步重建主控公钥钉扎与时间高水位，并在未勾选重置时提前拦截返回 \`409\` 防止误耗一次性激活码，彻底消除 \`POLICY_SIGNATURE_INVALID\` 与残余 \`CLOCK_ROLLBACK_DETECTED\`。"
-            echo "- **主控网页端与 Nginx Basic Auth 彻底兼容（v1.8.5）**：前端主控密钥改用独立自定义请求头 \`X-Master-Admin-Token\`（后端同时兼容 \`Authorization: Bearer\`），彻底解决 \`auth_basic\` 反代环境下登录密钥覆盖 \`Authorization: Basic\` 导致的循环弹出用户名密码框与登录失败问题。"
-            echo "- **在线检查更新容错与主控鉴权打通（v1.8.4）**：为 \`/api/v1/system/update/*\` 接入 \`MASTER_ADMIN_TOKEN\` 鉴权与前端安全 JSON 解析，消除非 JSON 403 文本解析崩溃。"
-            echo "- **主控端公网域名图形化登录 & Edge Basic Auth 穿透（v1.8.3）**：支持直接通过公网域名登录主控审批台，Edge 客户端全面支持带 Nginx Basic Auth 的反代域名及 Python 3.13 环境标记。"
-            echo "- **Google 账号防连坐封禁安全合规加固（v1.8.2）**：物理禁用非官方 OAuth 借壳与 \`daily-cloudcode-pa\` 直连，锁定本机单实例 CLI 单并发串行保护并隔离自动化 Bot 流量。"
-            echo ""
-            echo "### 🔐 GitHub Release 云端构建产物 SHA256 校验值"
-            echo ""
-            echo "| 文件名 | SHA256 |"
-            echo "| :--- | :--- |"
-            for f in release_staging/AgentHub-Local-*; do
-              h="$(sha256sum "$f" | awk '{print toupper($1)}')"
-              b="$(basename "$f")"
-              echo "| \`$b\` | \`$h\` |"
-            done
-            echo ""
-          } > release_notes.md
-          cat release_notes.md
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import pathlib
+          import re
+          import subprocess
+
+          current_tag = os.environ["CURRENT_TAG"].strip()
+
+          def semver_tuple(tag: str) -> tuple[int, ...]:
+              m = re.match(r"^v?(\d+(?:\.\d+)*)", tag.strip())
+              return tuple(int(x) for x in m.group(1).split(".")) if m else (0,)
+
+          # 1. 解析紧邻的上一个版本标签，严格只提取本次版本增量变更
+          tags_raw = subprocess.check_output(["git", "tag", "-l", "v*"], text=True).splitlines()
+          cur_ver = semver_tuple(current_tag)
+          prev_candidates = [
+              t.strip() for t in tags_raw
+              if t.strip() and t.strip() != current_tag and semver_tuple(t.strip()) < cur_ver
+          ]
+          prev_candidates.sort(key=semver_tuple, reverse=True)
+          prev_tag = prev_candidates[0] if prev_candidates else ""
+
+          # 2. 读取当前标签附注说明（若有）与区间提交列表
+          tag_msg = subprocess.check_output(
+              ["git", "for-each-ref", "--format=%(contents)", f"refs/tags/{current_tag}"],
+              text=True,
+          ).strip()
+          tag_lines = [ln.strip() for ln in tag_msg.splitlines() if ln.strip() and not ln.strip().startswith("-----BEGIN ")]
+
+          rev_range = f"{prev_tag}..{current_tag}" if prev_tag else current_tag
+          log_args = ["git", "log", "--no-merges", "--pretty=format:%h\t%s", rev_range]
+          if not prev_tag:
+              log_args.extend(["-n", "20"])
+          commits_raw = subprocess.check_output(log_args, text=True).splitlines()
+
+          lines: list[str] = [f"## 🚀 AgentHub Local {current_tag} 本次更新", ""]
+          if prev_tag:
+              lines.append(f"> 对比上一版本：`{prev_tag}` → `{current_tag}`")
+              lines.append("")
+
+          if tag_lines:
+              for ln in tag_lines:
+                  if ln.startswith(("- ", "* ", "• ")):
+                      lines.append(ln)
+                  else:
+                      lines.append(f"- {ln}")
+              lines.append("")
+
+          commit_items = []
+          for entry in commits_raw:
+              if "\t" not in entry:
+                  continue
+              sha, subj = entry.split("\t", 1)
+              subj = subj.strip()
+              if subj:
+                  commit_items.append(f"- {subj} (`{sha}`)")
+
+          if commit_items:
+              lines.append("### 📝 本次版本提交明细")
+              lines.append("")
+              lines.extend(commit_items)
+              lines.append("")
+
+          lines.extend([
+              "### 🔐 GitHub Release 云端构建产物 SHA256 校验值",
+              "",
+              "| 文件名 | SHA256 |",
+              "| :--- | :--- |",
+          ])
+          for pkg in sorted(pathlib.Path("release_staging").glob("AgentHub-Local-*")):
+              if not pkg.is_file():
+                  continue
+              digest = hashlib.sha256(pkg.read_bytes()).hexdigest().upper()
+              lines.append(f"| `{pkg.name}` | `{digest}` |")
+          lines.append("")
+
+          notes_text = "\n".join(lines)
+          pathlib.Path("release_notes.md").write_text(notes_text, encoding="utf-8")
+          print(notes_text)
+          PY
 
       - name: Create GitHub Release & Upload Assets
         uses: softprops/action-gh-release@v2
@@ -218,7 +278,7 @@ jobs:
           name: "AgentHub Local ${{ github.ref_name }}"
           draft: false
           prerelease: false
-          generate_release_notes: true
+          generate_release_notes: false
           body_path: release_notes.md
           files: release_staging/AgentHub-Local-*
 
