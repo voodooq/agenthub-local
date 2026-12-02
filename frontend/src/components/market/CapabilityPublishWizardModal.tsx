@@ -101,6 +101,23 @@ function suggestNextVersion(cur?: string): string {
   return clean ? `${clean}.1` : '1.0.0';
 }
 
+function formatApiErrorDetail(detail: unknown, fallback: string): string {
+  if (!detail) return fallback;
+  if (typeof detail === 'string') return detail;
+  if (Array.isArray(detail)) {
+    const msgs = detail.slice(0, 4).map((item) => {
+      if (item && typeof item === 'object') {
+        const obj = item as { loc?: unknown[]; msg?: string };
+        const locStr = Array.isArray(obj.loc) ? obj.loc.join('.') : '';
+        return locStr ? `${locStr}: ${obj.msg || '校验失败'}` : String(obj.msg || '校验失败');
+      }
+      return String(item);
+    });
+    return `参数校验失败：${msgs.join('；')}`;
+  }
+  return String(detail);
+}
+
 export function CapabilityPublishWizardModal({
   open,
   initialAsset,
@@ -322,7 +339,7 @@ export function CapabilityPublishWizardModal({
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json.success) {
-        setErrorMsg(String(json?.detail || '推送主控市场失败'));
+        setErrorMsg(formatApiErrorDetail(json?.detail, '推送主控市场失败'));
         return;
       }
       const data = json.data || {};
@@ -565,12 +582,20 @@ export function CapabilityPublishWizardModal({
               </div>
 
               <div className="space-y-1">
-                <label className="text-[11px] font-medium text-[var(--fg-secondary)]">能力介绍与变更日志</label>
-                <input
+                <div className="flex items-center justify-between">
+                  <label className="text-[11px] font-medium text-[var(--fg-secondary)]">能力介绍与变更日志</label>
+                  {descInput.trim().length > 980 && (
+                    <span className="text-[10px] text-amber-500">
+                      当前介绍 {descInput.trim().length} 字，将自动摘要至市场卡片并在元数据中保留全文
+                    </span>
+                  )}
+                </div>
+                <textarea
+                  rows={3}
                   value={descInput}
                   onChange={(e) => setDescInput(e.target.value)}
-                  placeholder="简要描述能力适用场景"
-                  className="w-full px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] mb-1.5"
+                  placeholder="简要描述能力适用场景（支持多行，长文本将自动摘要至卡片并保留完整元数据）"
+                  className="w-full px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] mb-1.5 resize-y"
                 />
                 <input
                   value={changeLogInput}

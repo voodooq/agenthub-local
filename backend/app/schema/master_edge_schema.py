@@ -45,7 +45,7 @@ class CreateCapabilityRequest(BaseModel):
     cap_type: Literal["wiki", "kb", "schema", "expert", "skill", "mcp", "runbook"]
     name: str = Field(..., min_length=1, max_length=120)
     domain: str = Field(default="general", min_length=1, max_length=64)
-    description: str = Field(default="", max_length=1000)
+    description: str = Field(default="", max_length=32000)
     version: str = Field(default="1.0.0", min_length=1, max_length=32)
     oss_object_key: str = Field(default="", max_length=512)
     artifact_sha256: str = Field(default="", max_length=128)
@@ -54,7 +54,7 @@ class CreateCapabilityRequest(BaseModel):
     access_policies: dict[str, Any] = Field(default_factory=dict)
     readonly_conn_secret: dict[str, Any] | None = Field(default=None)
     conn_type: str = Field(default="ontology_api", max_length=32)
-    change_log: str = Field(default="", max_length=500)
+    change_log: str = Field(default="", max_length=4000)
 
 
 class CreateCapabilityVersionRequest(BaseModel):
@@ -67,7 +67,7 @@ class CreateCapabilityVersionRequest(BaseModel):
     sanitized_meta: dict[str, Any] = Field(default_factory=dict)
     access_policies: dict[str, Any] = Field(default_factory=dict)
     source_retro_ids: list[str] = Field(default_factory=list)
-    change_log: str = Field(default="", max_length=500)
+    change_log: str = Field(default="", max_length=4000)
 
 
 class PublishCapabilityVersionRequest(BaseModel):
@@ -99,7 +99,7 @@ class EdgePublisherPushRequest(BaseModel):
     cap_type: Literal["wiki", "kb", "schema", "expert", "skill", "mcp", "runbook"]
     name: str = Field(..., min_length=1, max_length=120)
     domain: str = Field(default="general", min_length=1, max_length=64)
-    description: str = Field(default="", max_length=1000)
+    description: str = Field(default="", max_length=32000)
     version: str = Field(default="1.0.0", min_length=1, max_length=32)
     oss_object_key: str = Field(default="", max_length=512)
     artifact_sha256: str = Field(default="", max_length=128)
@@ -108,7 +108,7 @@ class EdgePublisherPushRequest(BaseModel):
     access_policies: dict[str, Any] = Field(default_factory=dict)
     readonly_conn_secret: dict[str, Any] | None = Field(default=None)
     conn_type: str = Field(default="ontology_api", max_length=32)
-    change_log: str = Field(default="", max_length=500)
+    change_log: str = Field(default="", max_length=4000)
     source_feedback_ids: list[str] = Field(default_factory=list)
     overwrite_draft: bool = True
     run_test_gate: bool = True
@@ -156,9 +156,9 @@ class LocalPublishPushRequest(BaseModel):
     local_id: str = Field(default="", max_length=120)
     name: str = Field(..., min_length=1, max_length=120)
     domain: str = Field(default="general", min_length=1, max_length=64)
-    description: str = Field(default="", max_length=1000)
+    description: str = Field(default="", max_length=32000)
     version: str = Field(default="1.0.0", min_length=1, max_length=32)
-    change_log: str = Field(default="", max_length=500)
+    change_log: str = Field(default="", max_length=4000)
     auto_sanitize: bool = False
     confirm_warn_lint: bool = False
     include_secret: bool = False

@@ -41,13 +41,48 @@ router = APIRouter(
 )
 
 
+def _build_master_card_description(
+    raw_desc: str,
+    meta: dict[str, Any],
+    *,
+    max_card_len: int = 980,
+) -> str:
+    """将长业务介绍完整保留在 sanitized_meta 中，同时为外层能力卡片生成 <= 1000 字摘要以兼容各版本主控。"""
+    clean_desc = (raw_desc or "").strip()
+    if len(clean_desc) <= max_card_len:
+        return clean_desc
+    if len(str(meta.get("description") or "")) < len(clean_desc):
+        meta["description"] = clean_desc
+    meta.setdefault("full_description", clean_desc)
+    return f"{clean_desc[:max_card_len - 3].rstrip()}..."
+
+
+def _truncate_change_log(raw_log: str, *, max_len: int = 480) -> str:
+    clean_log = (raw_log or "").strip()
+    if len(clean_log) <= max_len:
+        return clean_log
+    return f"{clean_log[:max_len - 3].rstrip()}..."
+
+
 def _format_master_http_error(status_code: int, raw_text: str) -> str:
-    """将反代网关（如 Nginx 401 Basic Auth）或主控旧版本 404 HTML 错误转为可读中文提示。"""
+    """将反代网关（如 Nginx 401 Basic Auth）、422 校验错误或主控旧版本 404 HTML 转为可读中文提示。"""
     detail = raw_text
     try:
         parsed_json = json.loads(raw_text)
-        if isinstance(parsed_json, dict) and parsed_json.get("detail"):
-            detail = str(parsed_json["detail"])
+        if isinstance(parsed_json, dict) and parsed_json.get("detail") is not None:
+            raw_detail = parsed_json["detail"]
+            if isinstance(raw_detail, list) and raw_detail:
+                parts: list[str] = []
+                for err in raw_detail[:4]:
+                    if isinstance(err, dict):
+                        loc = ".".join(str(p) for p in (err.get("loc") or []))
+                        msg = str(err.get("msg") or "校验失败")
+                        parts.append(f"{loc}: {msg}" if loc else msg)
+                    else:
+                        parts.append(str(err))
+                detail = f"参数校验未通过（{'; '.join(parts)}）"
+            else:
+                detail = str(raw_detail)
     except (ValueError, TypeError):
         pass
     lowered = raw_text.lower()
@@ -560,6 +595,8 @@ async def push_local_asset_to_master(payload: LocalPublishPushRequest) -> dict[s
                 dep_oss = str(up_dep.get("oss_object_key") or "")
                 dep_sha = str(up_dep.get("artifact_sha256") or "")
                 dep_size = int(up_dep.get("artifact_size_bytes") or 0)
+            dep_meta = dict(dep_pkg["sanitized_meta"])
+            dep_card_desc = _build_master_card_description(str(dep_pkg.get("description") or ""), dep_meta)
             dep_push_res = await _post_or_get_master(
                 method="POST",
                 path="/api/v1/master/edge/publisher/capabilities",
@@ -568,15 +605,15 @@ async def push_local_asset_to_master(payload: LocalPublishPushRequest) -> dict[s
                     "cap_type": dep.cap_type,
                     "name": str(dep_pkg.get("name") or dep.local_id),
                     "domain": dep.domain or payload.domain,
-                    "description": str(dep_pkg.get("description") or ""),
+                    "description": dep_card_desc,
                     "version": dep.version,
                     "oss_object_key": dep_oss,
                     "artifact_sha256": dep_sha,
                     "artifact_size_bytes": dep_size,
-                    "sanitized_meta": dep_pkg["sanitized_meta"],
+                    "sanitized_meta": dep_meta,
                     "readonly_conn_secret": dep_pkg.get("readonly_conn_secret"),
                     "conn_type": str(dep_pkg.get("conn_type") or "ontology_api"),
-                    "change_log": f"随专家 {payload.name} 联动发布",
+                    "change_log": _truncate_change_log(f"随专家 {payload.name} 联动发布"),
                     "run_test_gate": payload.run_test_gate,
                     "publish_immediately": payload.publish_immediately,
                 },
@@ -657,6 +694,7 @@ async def push_local_asset_to_master(payload: LocalPublishPushRequest) -> dict[s
             sha256 = str(up_res.get("artifact_sha256") or "")
             size_bytes = int(up_res.get("artifact_size_bytes") or 0)
 
+        main_card_desc = _build_master_card_description(payload.description, main_meta)
         push_res = await _post_or_get_master(
             method="POST",
             path="/api/v1/master/edge/publisher/capabilities",
@@ -665,7 +703,7 @@ async def push_local_asset_to_master(payload: LocalPublishPushRequest) -> dict[s
                 "cap_type": payload.cap_type,
                 "name": payload.name.strip(),
                 "domain": payload.domain.strip() or "general",
-                "description": payload.description.strip(),
+                "description": main_card_desc,
                 "version": payload.version.strip(),
                 "oss_object_key": oss_key,
                 "artifact_sha256": sha256,
@@ -673,7 +711,7 @@ async def push_local_asset_to_master(payload: LocalPublishPushRequest) -> dict[s
                 "sanitized_meta": main_meta,
                 "readonly_conn_secret": secret_obj,
                 "conn_type": conn_type,
-                "change_log": payload.change_log.strip(),
+                "change_log": _truncate_change_log(payload.change_log),
                 "source_feedback_ids": list(payload.source_feedback_ids or []),
                 "run_test_gate": payload.run_test_gate,
                 "publish_immediately": payload.publish_immediately,
