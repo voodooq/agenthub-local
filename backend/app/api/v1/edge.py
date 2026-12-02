@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from ...core.cap_id_utils import resolve_cap_id
 from ...core.config import normalize_agenthub_role, settings
+from ...core.proxy_helper import build_master_httpx_kwargs
 from ...repository.edge_repository import EdgeRepository
 from ...schema.master_edge_schema import (
     EdgeCapabilityFeedbackRequest,
@@ -105,7 +106,9 @@ async def _post_or_get_master(
         headers["Content-Type"] = "application/json"
 
     try:
-        async with httpx.AsyncClient(timeout=15.0, trust_env=False, auth=basic_auth) as client:
+        async with httpx.AsyncClient(
+            **build_master_httpx_kwargs(base_url, timeout=25.0, connect_timeout=20.0, auth=basic_auth)
+        ) as client:
             resp = await client.request(
                 method=method,
                 url=f"{base_url}{path}",
@@ -189,7 +192,9 @@ async def connect_and_activate_master(payload: LocalConnectMasterRequest) -> dic
     headers["Content-Type"] = "application/json"
 
     try:
-        async with httpx.AsyncClient(timeout=15.0, trust_env=False, auth=basic_auth) as client:
+        async with httpx.AsyncClient(
+            **build_master_httpx_kwargs(clean_base_url, timeout=25.0, connect_timeout=20.0, auth=basic_auth)
+        ) as client:
             resp = await client.post(f"{clean_base_url}{api_path}", content=body_bytes, headers=headers)
     except httpx.RequestError as exc:
         raise HTTPException(
@@ -225,7 +230,10 @@ async def trigger_edge_heartbeat_now() -> dict[str, Any]:
     if not eval_cur.connected:
         raise HTTPException(status_code=400, detail="当前尚未连接主控端")
 
+    from ...service.edge.heartbeat_agent import collect_edge_activity_snapshot
+
     fp_hash = get_stable_device_fingerprint()
+    active_sessions_count, current_activity_type = await collect_edge_activity_snapshot()
     try:
         res = await _post_or_get_master(
             method="POST",
@@ -234,6 +242,8 @@ async def trigger_edge_heartbeat_now() -> dict[str, Any]:
                 "device_fingerprint_hash": fp_hash,
                 "client_version": settings.app_version,
                 "policy_version": eval_cur.policy_version,
+                "active_sessions_count": active_sessions_count,
+                "current_activity_type": current_activity_type,
             },
         )
     except HTTPException as exc:
@@ -410,7 +420,9 @@ async def _stream_upload_artifact_to_master(
                 yield chunk
 
     try:
-        async with httpx.AsyncClient(timeout=300.0, trust_env=False, auth=basic_auth) as client:
+        async with httpx.AsyncClient(
+            **build_master_httpx_kwargs(base_url, timeout=300.0, connect_timeout=20.0, auth=basic_auth)
+        ) as client:
             resp = await client.post(
                 f"{base_url}{api_path}?{query_str}",
                 headers=headers,

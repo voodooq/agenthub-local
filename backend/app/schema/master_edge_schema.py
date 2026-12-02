@@ -181,11 +181,13 @@ class EdgeActivateRequest(BaseModel):
 
 
 class EdgeHeartbeatRequest(BaseModel):
-    """客户端 60 秒轻量心跳请求。"""
+    """客户端 60 秒轻量心跳请求（仅包含脱敏活跃态摘要，不传对话标题或正文）。"""
 
     device_fingerprint_hash: str = Field(..., min_length=16, max_length=128)
     client_version: str = Field(..., min_length=1, max_length=32)
     policy_version: int = Field(default=0, ge=0)
+    active_sessions_count: int = Field(default=0, ge=0, le=9999)
+    current_activity_type: str = Field(default="idle", max_length=32)
 
 
 class EdgeMarketAccessApplyRequest(BaseModel):

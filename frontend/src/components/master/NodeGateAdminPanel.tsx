@@ -18,6 +18,7 @@ import {
   Eye,
   EyeOff,
   Trash2,
+  Monitor,
 } from 'lucide-react';
 import {
   apiFetch,
@@ -461,6 +462,15 @@ export function NodeGateAdminPanel() {
         </div>
 
         <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => window.dispatchEvent(new CustomEvent('agenthub:open-master-screen'))}
+            className="px-3 py-1.5 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-cyan-600 dark:text-cyan-300 text-xs font-semibold flex items-center gap-1.5 transition-colors"
+            title="切换至主控端独立全屏全局态势大屏（支持 #master-screen 直达投屏）"
+          >
+            <Monitor className="w-3.5 h-3.5" />
+            <span>全局态势大屏</span>
+          </button>
           {(authActor === 'remote_master_admin' || Boolean(getMasterAdminToken())) && (
             <button
               type="button"

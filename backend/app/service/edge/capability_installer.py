@@ -22,6 +22,7 @@ import httpx
 
 from ...core.config import settings
 from ...core.logging_config import logger
+from ...core.proxy_helper import build_master_httpx_kwargs
 from ...repository.db import db_manager
 from ...repository.edge_repository import EdgeRepository
 from .policy_guard import (
@@ -118,7 +119,9 @@ class CapabilityInstaller:
             if existing_bytes > 0:
                 headers["Range"] = f"bytes={existing_bytes}-"
 
-            async with httpx.AsyncClient(timeout=120.0, trust_env=False, auth=basic_auth) as client:
+            async with httpx.AsyncClient(
+                **build_master_httpx_kwargs(url, timeout=120.0, connect_timeout=20.0, auth=basic_auth)
+            ) as client:
                 async with client.stream("GET", url, headers=headers) as resp:
                     if resp.status_code == 416 and existing_bytes > 0:
                         part_file.unlink(missing_ok=True)

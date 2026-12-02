@@ -174,7 +174,13 @@ class MarketGateService:
             )
             return {"action": "SUSPEND", "status": "SUSPENDED", "server_unix_ts": now_ts}
 
-        await MasterRepository.touch_node_heartbeat(node_id, payload.client_version.strip())
+        clean_activity = (payload.current_activity_type or "idle").strip()[:32] or "idle"
+        await MasterRepository.touch_node_heartbeat(
+            node_id,
+            payload.client_version.strip(),
+            active_sessions_count=int(payload.active_sessions_count or 0),
+            current_activity_type=clean_activity,
+        )
         latest_ver = int(node.get("policy_version") or 1)
         if int(payload.policy_version or 0) < latest_ver:
             bundle = await crypto_issuer.issue_policy_bundle(node_id)

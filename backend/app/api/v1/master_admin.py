@@ -21,6 +21,7 @@ from ...schema.master_edge_schema import (
 )
 from ...core.config import normalize_agenthub_role
 from ...service.master.artifact_storage_service import artifact_storage_service
+from ...service.master.dashboard_service import master_dashboard_service
 from ...service.master.edge_auth_guard import verify_master_admin_role_and_access
 from ...service.master.market_gate_service import market_gate_service
 from ...service.master.retro_inbox_service import retro_inbox_service
@@ -236,4 +237,31 @@ async def adopt_retro_cluster_to_draft(payload: dict[str, Any]) -> dict[str, Any
         change_log=str(payload.get("change_log") or ""),
     )
     return {"success": True, "data": res}
+
+
+@router.get("/dashboard/overview")
+async def get_master_dashboard_overview(
+    node_id: str | None = Query(default=None, max_length=64),
+    category: str = Query(default="all", max_length=32),
+    level: str | None = Query(default=None, max_length=16),
+    limit: int = Query(default=80, ge=1, le=150),
+) -> dict[str, Any]:
+    """获取主控端全局态势大屏聚合数据（含三态节点矩阵、24h 趋势与四类消息详情流）。"""
+    data = await master_dashboard_service.get_overview(
+        node_id=node_id,
+        category=category,
+        level=level,
+        limit=limit,
+    )
+    return {"success": True, "data": data}
+
+
+@router.get("/dashboard/nodes/{node_id}")
+async def get_master_dashboard_node_detail(node_id: str) -> dict[str, Any]:
+    """获取单个边缘客户端节点全息详情、已授权能力列表与专属历史消息。"""
+    data = await master_dashboard_service.get_node_detail(node_id)
+    if not data:
+        raise HTTPException(status_code=404, detail="目标客户端节点不存在")
+    return {"success": True, "data": data}
+
 

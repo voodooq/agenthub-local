@@ -17,6 +17,7 @@ from typing import Any
 import httpx
 
 from ...core.logging_config import logger
+from ...core.proxy_helper import build_master_httpx_kwargs
 from ...repository.db import db_manager
 from .policy_guard import edge_policy_guard, get_stable_device_fingerprint
 
@@ -181,7 +182,9 @@ class TelemetryFlusher:
 
         base_url, basic_auth = parse_master_url_auth(str(state["master_base_url"]))
         url = f"{base_url}{path}"
-        async with httpx.AsyncClient(timeout=15.0, trust_env=False, auth=basic_auth) as client:
+        async with httpx.AsyncClient(
+            **build_master_httpx_kwargs(url, timeout=25.0, connect_timeout=20.0, auth=basic_auth)
+        ) as client:
             resp = await client.post(url, headers=headers, content=body_gz)
             resp.raise_for_status()
 
@@ -212,7 +215,9 @@ class TelemetryFlusher:
         base_url, basic_auth = parse_master_url_auth(str(state["master_base_url"]))
         url = f"{base_url}{path}"
         try:
-            async with httpx.AsyncClient(timeout=8.0, trust_env=False, auth=basic_auth) as client:
+            async with httpx.AsyncClient(
+                **build_master_httpx_kwargs(url, timeout=15.0, connect_timeout=15.0, auth=basic_auth)
+            ) as client:
                 resp = await client.post(url, headers=headers, content=body_bytes)
                 return resp.status_code == 200
         except Exception as exc:

@@ -54,6 +54,8 @@ import { FollowupAndSnapshotBar } from '@/components/chat/FollowupAndSnapshotBar
 import { Sidebar, MainNavHub } from '@/components/Sidebar';
 import { AgentsView, AgentItem } from '@/components/AgentsView';
 import { CapabilityMarketView } from '@/components/market/CapabilityMarketView';
+import { MasterCommandScreen } from '@/components/master/MasterCommandScreen';
+import { useAgentHubRole } from '@/utils/roleAccess';
 import { LibraryView } from '@/components/LibraryView';
 import { LLMWikiView } from '@/components/LLMWikiView';
 import { ScheduledView } from '@/components/ScheduledView';
@@ -164,6 +166,46 @@ import {
 
 export default function Page() {
   const { mode, setForceDesktop } = useDeviceProfile();
+  const { loaded: roleLoaded, canMasterControl } = useAgentHubRole();
+  const [masterScreenOpen, setMasterScreenOpen] = useState(false);
+
+  useEffect(() => {
+    const syncScreenFlag = () => {
+      if (typeof window === 'undefined') return;
+      const hashHit = window.location.hash === '#master-screen';
+      const queryHit = new URLSearchParams(window.location.search).get('view') === 'master-screen';
+      setMasterScreenOpen(hashHit || queryHit);
+    };
+    syncScreenFlag();
+    const handleOpenScreen = () => {
+      if (window.location.hash !== '#master-screen') {
+        window.history.replaceState(null, '', '#master-screen');
+      }
+      setMasterScreenOpen(true);
+    };
+    const handleCloseScreen = () => {
+      if (window.location.hash === '#master-screen') {
+        window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
+      }
+      setMasterScreenOpen(false);
+    };
+    window.addEventListener('hashchange', syncScreenFlag);
+    window.addEventListener('agenthub:open-master-screen', handleOpenScreen);
+    window.addEventListener('agenthub:close-master-screen', handleCloseScreen);
+    return () => {
+      window.removeEventListener('hashchange', syncScreenFlag);
+      window.removeEventListener('agenthub:open-master-screen', handleOpenScreen);
+      window.removeEventListener('agenthub:close-master-screen', handleCloseScreen);
+    };
+  }, []);
+
+  if (masterScreenOpen && roleLoaded && canMasterControl) {
+    return (
+      <MasterCommandScreen
+        onBack={() => window.dispatchEvent(new CustomEvent('agenthub:close-master-screen'))}
+      />
+    );
+  }
 
   if (mode === 'mobile') {
     return <MobileShell onSwitchToDesktop={() => setForceDesktop(true)} />;

@@ -17,8 +17,57 @@ import httpx
 
 from ...core.config import settings
 from ...core.logging_config import logger
+from ...core.proxy_helper import build_master_httpx_kwargs
+from ...repository.db import db_manager
+from ...repository.db import db_manager
 from ...repository.edge_repository import EdgeRepository
 from .policy_guard import edge_policy_guard, edge_secret_vault, parse_master_url_auth
+
+
+async def collect_edge_activity_snapshot() -> tuple[int, str]:
+    """轻量只读采集当前客户端活跃会话数与活动类型（严禁采集任何对话标题或正文）。
+
+    Returns:
+        tuple[int, str]: (active_sessions_count, current_activity_type)
+    """
+    try:
+        async with db_manager.get_connection() as conn:
+            loop_cur = await conn.execute(
+                """
+                SELECT
+                    SUM(CASE WHEN loop_status IN ('planning', 'executing', 'verifying', 'reflecting') THEN 1 ELSE 0 END) AS running_cnt,
+                    SUM(CASE WHEN loop_status = 'waiting_approval' THEN 1 ELSE 0 END) AS wait_cnt
+                FROM task_loop_runs
+                """
+            )
+            loop_row = await loop_cur.fetchone()
+            running_loops = int((loop_row["running_cnt"] if loop_row else 0) or 0)
+            waiting_loops = int((loop_row["wait_cnt"] if loop_row else 0) or 0)
+
+            sched_cur = await conn.execute(
+                "SELECT COUNT(*) AS cnt FROM scheduled_tasks WHERE status = 'running'"
+            )
+            sched_row = await sched_cur.fetchone()
+            running_scheds = int((sched_row["cnt"] if sched_row else 0) or 0)
+
+            msg_cur = await conn.execute(
+                "SELECT COUNT(DISTINCT conversation_id) AS cnt FROM messages WHERE created_at >= datetime('now', '-2 minutes')"
+            )
+            msg_row = await msg_cur.fetchone()
+            recent_chats = int((msg_row["cnt"] if msg_row else 0) or 0)
+
+        total_active = max(running_loops + waiting_loops + running_scheds, recent_chats)
+        if running_loops > 0:
+            return total_active, "task_running"
+        if waiting_loops > 0:
+            return total_active, "waiting_approval"
+        if running_scheds > 0:
+            return total_active, "scheduled_running"
+        if recent_chats > 0:
+            return total_active, "chat_active"
+        return 0, "idle"
+    except Exception:
+        return 0, "idle"
 
 
 class EdgeHeartbeatAgent:
@@ -55,6 +104,7 @@ class EdgeHeartbeatAgent:
         from .policy_guard import get_stable_device_fingerprint
 
         fp = get_stable_device_fingerprint()
+        active_sessions_count, current_activity_type = await collect_edge_activity_snapshot()
         import json
 
         body_bytes = json.dumps(
@@ -62,6 +112,8 @@ class EdgeHeartbeatAgent:
                 "device_fingerprint_hash": fp,
                 "client_version": settings.app_version if hasattr(settings, "app_version") else "1.8.0",
                 "policy_version": policy_ver,
+                "active_sessions_count": active_sessions_count,
+                "current_activity_type": current_activity_type,
             },
             separators=(",", ":"),
         ).encode("utf-8")
@@ -75,7 +127,9 @@ class EdgeHeartbeatAgent:
         )
         headers["Content-Type"] = "application/json"
 
-        async with httpx.AsyncClient(timeout=15.0, trust_env=False, auth=basic_auth) as client:
+        async with httpx.AsyncClient(
+            **build_master_httpx_kwargs(master_url, timeout=25.0, connect_timeout=20.0, auth=basic_auth)
+        ) as client:
             resp = await client.post(f"{master_url}{path}", headers=headers, content=body_bytes)
             resp.raise_for_status()
             data = (resp.json() or {}).get("data") or {}

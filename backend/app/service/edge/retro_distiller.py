@@ -15,6 +15,7 @@ from typing import Any
 
 import httpx
 
+from ...core.proxy_helper import build_master_httpx_kwargs
 from .policy_guard import edge_policy_guard, get_stable_device_fingerprint
 
 _SQL_STR_RE = re.compile(r"'[^']*'|\"[^\"]*\"")
@@ -114,7 +115,9 @@ class EdgeRetroDistiller:
 
         base_url, basic_auth = parse_master_url_auth(str(state["master_base_url"]))
         url = f"{base_url}{path}"
-        async with httpx.AsyncClient(timeout=15.0, trust_env=False, auth=basic_auth) as client:
+        async with httpx.AsyncClient(
+            **build_master_httpx_kwargs(url, timeout=25.0, connect_timeout=20.0, auth=basic_auth)
+        ) as client:
             resp = await client.post(url, headers=headers, content=body_bytes)
             return resp.status_code == 200
 
@@ -159,7 +162,9 @@ class EdgeRetroDistiller:
         headers["Content-Type"] = "application/json"
         base_url, basic_auth = parse_master_url_auth(str(state["master_base_url"]))
         try:
-            async with httpx.AsyncClient(timeout=15.0, trust_env=False, auth=basic_auth) as client:
+            async with httpx.AsyncClient(
+                **build_master_httpx_kwargs(base_url, timeout=25.0, connect_timeout=20.0, auth=basic_auth)
+            ) as client:
                 resp = await client.post(f"{base_url}{path}", headers=headers, content=body_bytes)
                 return resp.status_code == 200
         except httpx.RequestError:

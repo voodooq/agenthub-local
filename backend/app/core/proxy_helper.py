@@ -3,11 +3,13 @@
 自动探测 Windows 注册表、macOS scutil 与系统环境变量，
 实现 Go CLI 子进程与后端 HTTP 客户端在代理网络环境下的秒级连通。
 """
+import ipaddress
 import os
 import re
 import subprocess
 import sys
-from typing import Optional
+from typing import Any, Optional
+from urllib.parse import urlparse
 from .logging_config import logger
 
 
@@ -102,4 +104,51 @@ def apply_system_proxy_to_process() -> None:
             if k not in os.environ:
                 os.environ[k] = v
         logger.info(f"已自动加载并注入系统网络代理: {proxy_env.get('HTTP_PROXY')}")
+
+
+_EDGE_LOCAL_BYPASS_HOSTS = frozenset(
+    {"localhost", "127.0.0.1", "0.0.0.0", "::1", "host.docker.internal"}
+)
+
+
+def is_local_or_private_host(target_url: str) -> bool:
+    """判断目标 URL 主机是否为本机回环或局域网私有 IP（直连免代理）。"""
+    host = (urlparse((target_url or "").strip()).hostname or "").strip().lower()
+    if not host:
+        return True
+    if host in _EDGE_LOCAL_BYPASS_HOSTS or host.endswith(".local"):
+        return True
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        return ip_obj.is_loopback or ip_obj.is_private or ip_obj.is_link_local
+    except ValueError:
+        return False
+
+
+def build_master_httpx_kwargs(
+    target_url: str,
+    *,
+    timeout: float = 30.0,
+    connect_timeout: float = 20.0,
+    auth: Any = None,
+) -> dict[str, Any]:
+    """构建边缘端连接主控端/下载直链的 httpx.AsyncClient 参数：
+    - 内网或本机回环强制关闭系统代理 (trust_env=False)，防止被本地代理软件劫持；
+    - 公网域名自动探测并复用系统 HTTP/HTTPS 代理，避免屏蔽代理造成 ConnectTimeout。
+    """
+    import httpx
+
+    eff_timeout = httpx.Timeout(timeout, connect=min(float(timeout), float(connect_timeout)))
+    kwargs: dict[str, Any] = {"timeout": eff_timeout}
+    if auth is not None:
+        kwargs["auth"] = auth
+
+    if is_local_or_private_host(target_url):
+        kwargs["trust_env"] = False
+    else:
+        proxy_url = get_system_proxy_url()
+        if proxy_url:
+            kwargs["proxy"] = proxy_url
+    return kwargs
+
 

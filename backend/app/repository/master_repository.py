@@ -253,6 +253,8 @@ class MasterRepository:
             "master_client_nodes": [
                 ("can_publish_market", "INTEGER NOT NULL DEFAULT 0"),
                 ("auto_publish_market", "INTEGER NOT NULL DEFAULT 0"),
+                ("active_sessions_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("current_activity_type", "TEXT NOT NULL DEFAULT 'idle'"),
             ],
             "master_capabilities": [
                 ("owner_node_id", "TEXT NOT NULL DEFAULT ''"),
@@ -277,9 +279,18 @@ class MasterRepository:
                 if col_name not in existing_cols:
                     await conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col_name} {col_ddl}")
 
-        await conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_master_audit_cap_time ON master_edge_audit_logs(cap_id, ingested_at DESC)"
+        dashboard_indexes = (
+            "CREATE INDEX IF NOT EXISTS idx_master_audit_cap_time ON master_edge_audit_logs(cap_id, ingested_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_master_nodes_heartbeat ON master_client_nodes(last_heartbeat_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_master_audit_ingested ON master_edge_audit_logs(ingested_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_master_market_req_created ON master_market_requests(created_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_master_entitlements_updated ON master_node_entitlements(updated_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_master_cap_fb_created ON master_capability_feedbacks(created_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_master_retro_created ON master_retrospectives(created_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_master_cap_ver_created ON master_capability_versions(created_at DESC)",
         )
+        for idx_sql in dashboard_indexes:
+            await conn.execute(idx_sql)
         await conn.commit()
 
     # ────────────────────────── 节点管理 CRUD ──────────────────────────
@@ -401,16 +412,28 @@ class MasterRepository:
         return await MasterRepository.get_node_by_id(node_id) or {}
 
     @staticmethod
-    async def touch_node_heartbeat(node_id: str, client_version: str) -> None:
+    async def touch_node_heartbeat(
+        node_id: str,
+        client_version: str,
+        *,
+        active_sessions_count: int = 0,
+        current_activity_type: str = "idle",
+    ) -> None:
         now = time.time()
+        clean_sessions = max(0, min(9999, active_sessions_count or 0))
+        clean_activity = (current_activity_type or "idle").strip()[:32] or "idle"
         async with db_manager.get_connection() as conn:
             await conn.execute(
                 """
                 UPDATE master_client_nodes
-                SET client_version = ?, last_heartbeat_at = ?, updated_at = ?
+                SET client_version = ?,
+                    active_sessions_count = ?,
+                    current_activity_type = ?,
+                    last_heartbeat_at = ?,
+                    updated_at = ?
                 WHERE node_id = ?
                 """,
-                (client_version, now, now, node_id),
+                (client_version, clean_sessions, clean_activity, now, now, node_id),
             )
             await conn.commit()
 
@@ -1609,4 +1632,234 @@ class MasterRepository:
             "audit_logs": audit_logs,
             "feedbacks": feedbacks,
         }
+
+    @staticmethod
+    async def fetch_dashboard_raw_snapshot(
+        *,
+        node_id: str | None = None,
+        per_table_limit: int = 60,
+        since_ts: float = 0.0,
+    ) -> dict[str, Any]:
+        """为全局态势大屏单次批量提取各核心主控表限流切片数据（强制单表 ORDER BY DESC + LIMIT 防慢查）。"""
+        safe_limit = max(1, min(150, per_table_limit or 60))
+        clean_node = (node_id or "").strip() or None
+        node_alias_l = " WHERE l.node_id = ?" if clean_node else ""
+        node_alias_r = " WHERE r.node_id = ?" if clean_node else ""
+        node_alias_e = " WHERE e.node_id = ?" if clean_node else ""
+        node_alias_f = " WHERE f.node_id = ?" if clean_node else ""
+        node_alias_c = " WHERE c.owner_node_id = ?" if clean_node else ""
+
+        async with db_manager.get_connection() as conn:
+            await MasterRepository.ensure_tables(conn)
+
+            # 1. 客户端节点清单（剥离 activation_token_hash 与非必要大公钥）
+            n_cur = await conn.execute(
+                """
+                SELECT node_id, node_name, org_name, device_fingerprint_hash, client_version,
+                       bound_role, bound_scope_json, status, market_access_status,
+                       market_access_expires_at, catalog_scope_json, policy_version,
+                       can_publish_market, auto_publish_market, active_sessions_count,
+                       current_activity_type, last_audit_seq, last_audit_hash,
+                       last_heartbeat_at, created_at, updated_at
+                FROM master_client_nodes
+                ORDER BY last_heartbeat_at DESC, created_at DESC
+                LIMIT 500
+                """
+            )
+            nodes = [dict(r) for r in await n_cur.fetchall()]
+
+            # 2. 各节点授权与近 24h 审计汇总
+            ent_agg_cur = await conn.execute(
+                """
+                SELECT node_id,
+                       SUM(CASE WHEN status = 'ACTIVE' THEN 1 ELSE 0 END) AS active_cap_cnt,
+                       SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END) AS pending_cap_cnt
+                FROM master_node_entitlements
+                GROUP BY node_id
+                """
+            )
+            entitlement_counts = [dict(r) for r in await ent_agg_cur.fetchall()]
+
+            aud_agg_cur = await conn.execute(
+                """
+                SELECT node_id,
+                       COUNT(*) AS total_24h_cnt,
+                       SUM(CASE WHEN level = 'L3' THEN 1 ELSE 0 END) AS l3_24h_cnt,
+                       SUM(CASE WHEN chain_valid = 0 THEN 1 ELSE 0 END) AS broken_24h_cnt
+                FROM master_edge_audit_logs
+                WHERE ingested_at >= ?
+                GROUP BY node_id
+                """,
+                (since_ts,),
+            )
+            audit_counts = [dict(r) for r in await aud_agg_cur.fetchall()]
+
+            # 3. 四类限流明细切片（全部走索引倒序 LIMIT）
+            audit_params: tuple[Any, ...] = (clean_node, safe_limit) if clean_node else (safe_limit,)
+            audit_cur = await conn.execute(
+                f"""
+                SELECT l.log_id, l.node_id, n.node_name, n.org_name, l.chain_seq,
+                       l.level, l.event_type, l.cap_id, l.cap_version, l.summary_json,
+                       l.sql_text, l.rule_hits_json, l.prev_hash, l.curr_hash,
+                       l.chain_valid, l.client_created_at, l.ingested_at
+                FROM master_edge_audit_logs l
+                LEFT JOIN master_client_nodes n ON l.node_id = n.node_id
+                {node_alias_l}
+                ORDER BY l.ingested_at DESC
+                LIMIT ?
+                """,
+                audit_params,
+            )
+            audit_logs = [dict(r) for r in await audit_cur.fetchall()]
+
+            mr_cur = await conn.execute(
+                f"""
+                SELECT r.*, n.node_name, n.org_name
+                FROM master_market_requests r
+                LEFT JOIN master_client_nodes n ON r.node_id = n.node_id
+                {node_alias_r}
+                ORDER BY r.created_at DESC
+                LIMIT ?
+                """,
+                audit_params,
+            )
+            market_requests = [dict(r) for r in await mr_cur.fetchall()]
+
+            ent_cur = await conn.execute(
+                f"""
+                SELECT e.*, n.node_name, n.org_name, c.name AS cap_name, c.cap_type
+                FROM master_node_entitlements e
+                LEFT JOIN master_client_nodes n ON e.node_id = n.node_id
+                LEFT JOIN master_capabilities c ON e.cap_id = c.cap_id
+                {node_alias_e}
+                ORDER BY e.updated_at DESC
+                LIMIT ?
+                """,
+                audit_params,
+            )
+            entitlements = [dict(r) for r in await ent_cur.fetchall()]
+
+            fb_cur = await conn.execute(
+                f"""
+                SELECT f.*, n.node_name, n.org_name, c.name AS cap_name
+                FROM master_capability_feedbacks f
+                LEFT JOIN master_client_nodes n ON f.node_id = n.node_id
+                LEFT JOIN master_capabilities c ON f.cap_id = c.cap_id
+                {node_alias_f}
+                ORDER BY f.created_at DESC
+                LIMIT ?
+                """,
+                audit_params,
+            )
+            feedbacks = [dict(r) for r in await fb_cur.fetchall()]
+
+            retro_cur = await conn.execute(
+                f"""
+                SELECT r.*, n.node_name, n.org_name, c.name AS cap_name
+                FROM master_retrospectives r
+                LEFT JOIN master_client_nodes n ON r.node_id = n.node_id
+                LEFT JOIN master_capabilities c ON r.cap_id = c.cap_id
+                {node_alias_r}
+                ORDER BY r.created_at DESC
+                LIMIT ?
+                """,
+                audit_params,
+            )
+            retrospectives = [dict(r) for r in await retro_cur.fetchall()]
+
+            ver_cur = await conn.execute(
+                f"""
+                SELECT v.version_id, v.cap_id, v.version, v.status, v.test_passed,
+                       v.test_report_json, v.artifact_sha256, v.artifact_size_bytes,
+                       v.change_log, v.created_at, v.published_at,
+                       c.name AS cap_name, c.cap_type, c.domain, c.owner_node_id,
+                       n.node_name AS owner_node_name
+                FROM master_capability_versions v
+                JOIN master_capabilities c ON v.cap_id = c.cap_id
+                LEFT JOIN master_client_nodes n ON c.owner_node_id = n.node_id
+                {node_alias_c}
+                ORDER BY v.created_at DESC
+                LIMIT ?
+                """,
+                audit_params,
+            )
+            cap_versions = [dict(r) for r in await ver_cur.fetchall()]
+
+            # 4. 近 24h 小时级趋势桶（走 idx_master_audit_ingested 索引）
+            trend_cur = await conn.execute(
+                f"""
+                SELECT CAST(ingested_at / 3600 AS INTEGER) AS hour_bucket,
+                       COUNT(*) AS total_cnt,
+                       SUM(CASE WHEN level = 'L3' THEN 1 ELSE 0 END) AS l3_cnt
+                FROM master_edge_audit_logs
+                WHERE ingested_at >= ?{(' AND node_id = ?' if clean_node else '')}
+                GROUP BY hour_bucket
+                ORDER BY hour_bucket ASC
+                LIMIT 48
+                """,
+                (since_ts, clean_node) if clean_node else (since_ts,),
+            )
+            trend_buckets = [dict(r) for r in await trend_cur.fetchall()]
+
+            # 5. 全局聚合精确计数
+            async def _scalar_count(sql: str) -> int:
+                cur_cnt = await conn.execute(sql)
+                row_cnt = await cur_cnt.fetchone()
+                return int(row_cnt[0]) if row_cnt is not None else 0
+
+            pending_mr_cnt = await _scalar_count("SELECT COUNT(*) FROM master_market_requests WHERE status = 'PENDING'")
+            pending_ent_cnt = await _scalar_count("SELECT COUNT(*) FROM master_node_entitlements WHERE status = 'PENDING'")
+            open_retro_cnt = await _scalar_count("SELECT COUNT(*) FROM master_retrospectives WHERE triage_status = 'OPEN'")
+            open_fb_cnt = await _scalar_count("SELECT COUNT(*) FROM master_capability_feedbacks WHERE triage_status = 'OPEN'")
+            cap_total_cnt = await _scalar_count("SELECT COUNT(*) FROM master_capabilities")
+            metrics_row = await (
+                await conn.execute(
+                    "SELECT COALESCE(SUM(download_count), 0) AS dl, COALESCE(SUM(invocation_count), 0) AS inv FROM master_capability_metrics"
+                )
+            ).fetchone()
+
+        return {
+            "nodes": nodes,
+            "entitlement_counts": entitlement_counts,
+            "audit_counts": audit_counts,
+            "audit_logs": audit_logs,
+            "market_requests": market_requests,
+            "entitlements": entitlements,
+            "feedbacks": feedbacks,
+            "retrospectives": retrospectives,
+            "cap_versions": cap_versions,
+            "trend_buckets": trend_buckets,
+            "totals": {
+                "pending_market_requests": pending_mr_cnt,
+                "pending_entitlements": pending_ent_cnt,
+                "open_retrospectives": open_retro_cnt,
+                "open_feedbacks": open_fb_cnt,
+                "total_capabilities": cap_total_cnt,
+                "total_downloads": int(metrics_row["dl"] if metrics_row else 0),
+                "total_invocations": int(metrics_row["inv"] if metrics_row else 0),
+            },
+        }
+
+    @staticmethod
+    async def fetch_node_entitlements(node_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
+        """获取指定客户端节点的能力授权清单（受 LIMIT 保护）。"""
+        async with db_manager.get_connection() as conn:
+            await MasterRepository.ensure_tables(conn)
+            cur = await conn.execute(
+                """
+                SELECT e.id, e.node_id, e.cap_id, e.granted_version, e.installed_version,
+                       e.pin_version, e.status, e.apply_reason, e.granted_by,
+                       e.last_installed_at, e.updated_at,
+                       c.name AS cap_name, c.cap_type, c.domain
+                FROM master_node_entitlements e
+                LEFT JOIN master_capabilities c ON e.cap_id = c.cap_id
+                WHERE e.node_id = ?
+                ORDER BY e.updated_at DESC
+                LIMIT ?
+                """,
+                (node_id, max(1, min(200, limit or 100))),
+            )
+            rows = await cur.fetchall()
+        return [dict(r) for r in rows]
+
 
