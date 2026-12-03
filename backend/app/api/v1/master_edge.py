@@ -14,6 +14,7 @@ from fastapi.responses import StreamingResponse
 from ...repository.master_repository import MasterRepository
 from ...schema.master_edge_schema import (
     EdgeActivateRequest,
+    EdgeArtifactUploadCompleteRequest,
     EdgeCapabilityApplyRequest,
     EdgeCapabilityFeedbackRequest,
     EdgeHeartbeatRequest,
@@ -172,6 +173,65 @@ async def publisher_upload_artifact(
         filename=filename,
         chunk_iter=request.stream(),
         expected_sha256=expected_sha,
+    )
+    return {"success": True, "data": saved}
+
+
+@router.post("/publisher/artifacts/upload-part")
+async def publisher_upload_artifact_part(
+    request: Request,
+    upload_id: str = Query(..., min_length=6, max_length=64),
+    cap_id: str = Query(..., min_length=1, max_length=64),
+    version: str = Query(..., min_length=1, max_length=32),
+    part_index: int = Query(..., ge=0, le=4999),
+    total_parts: int = Query(..., ge=1, le=5000),
+    filename: str = Query(default="bundle.zip", min_length=1, max_length=180),
+    stream_auth: tuple[dict[str, Any], str] = Depends(verify_edge_stream_request),
+) -> dict[str, Any]:
+    """受控研发节点分片上传单个资产分块（每片独立 Ed25519 + SHA-256 验签，防代理/隧道大包断流）。"""
+    node, expected_part_sha = stream_auth
+    market_gate_service.assert_publisher_permission(node)
+    existing = await MasterRepository.get_capability(cap_id)
+    if existing:
+        owner = str(existing.get("owner_node_id") or "")
+        if owner and owner != str(node["node_id"]) and str(node.get("bound_role") or "") != "hq_admin":
+            raise HTTPException(status_code=403, detail="NOT_CAPABILITY_OWNER")
+
+    res = await artifact_storage_service.save_artifact_part(
+        upload_id=upload_id,
+        node_id=str(node["node_id"]),
+        cap_id=cap_id,
+        version=version,
+        part_index=part_index,
+        total_parts=total_parts,
+        filename=filename,
+        chunk_iter=request.stream(),
+        expected_part_sha256=expected_part_sha,
+    )
+    return {"success": True, "data": res}
+
+
+@router.post("/publisher/artifacts/upload-complete")
+async def publisher_complete_multipart_artifact(
+    payload: EdgeArtifactUploadCompleteRequest,
+    node: dict[str, Any] = Depends(verify_edge_node_request),
+) -> dict[str, Any]:
+    """合并分片上传的所有分块并校验整包 SHA-256 完整性。"""
+    market_gate_service.assert_publisher_permission(node)
+    existing = await MasterRepository.get_capability(payload.cap_id)
+    if existing:
+        owner = str(existing.get("owner_node_id") or "")
+        if owner and owner != str(node["node_id"]) and str(node.get("bound_role") or "") != "hq_admin":
+            raise HTTPException(status_code=403, detail="NOT_CAPABILITY_OWNER")
+
+    saved = await artifact_storage_service.complete_multipart_upload(
+        upload_id=payload.upload_id,
+        node_id=str(node["node_id"]),
+        cap_id=payload.cap_id,
+        version=payload.version,
+        filename=payload.filename,
+        total_parts=payload.total_parts,
+        expected_sha256=payload.expected_sha256,
     )
     return {"success": True, "data": saved}
 

@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -214,6 +215,249 @@ class ArtifactStorageService:
         oss_key = f"local://{safe_cap}/{safe_ver}/{safe_name}"
         logger.info(
             f"[MasterArtifact] 已保存托管资产包: cap={safe_cap}@{safe_ver}, size={total_size}, sha256={actual_sha[:12]}"
+        )
+        return {
+            "oss_object_key": oss_key,
+            "artifact_sha256": actual_sha,
+            "artifact_size_bytes": total_size,
+            "filename": safe_name,
+        }
+
+    @staticmethod
+    def _cleanup_stale_multipart_dirs(mp_root: Path, max_age_seconds: float = 86400.0) -> None:
+        """顺带清理超过 24 小时的未完成分片临时目录，防止孤儿分片占满磁盘。"""
+        now = time.time()
+        try:
+            for item in mp_root.iterdir():
+                if not item.is_dir():
+                    continue
+                try:
+                    if now - item.stat().st_mtime > max_age_seconds:
+                        shutil.rmtree(item, ignore_errors=True)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    @classmethod
+    async def save_artifact_part(
+        cls,
+        *,
+        upload_id: str,
+        node_id: str,
+        cap_id: str,
+        version: str,
+        part_index: int,
+        total_parts: int,
+        filename: str,
+        chunk_iter: AsyncIterator[bytes],
+        expected_part_sha256: str = "",
+    ) -> dict[str, Any]:
+        """接收并幂等落盘单个资产包分片（支持单片重试与独立 SHA-256 校验）。"""
+        safe_upload_id = _sanitize_segment(upload_id, field_name="upload_id")
+        safe_cap = _sanitize_segment(cap_id, field_name="cap_id")
+        safe_ver = _sanitize_segment(version, field_name="version")
+        safe_name = _safe_filename(filename or "artifact.zip")
+        if total_parts < 1 or total_parts > 5000:
+            raise HTTPException(status_code=400, detail="INVALID_TOTAL_PARTS")
+        if part_index < 0 or part_index >= total_parts:
+            raise HTTPException(status_code=400, detail="INVALID_PART_INDEX")
+
+        root = get_artifacts_root_dir()
+        mp_root = (root / ".multipart").resolve()
+        mp_root.mkdir(parents=True, exist_ok=True)
+        cls._cleanup_stale_multipart_dirs(mp_root)
+
+        upload_dir = (mp_root / safe_upload_id).resolve()
+        if not upload_dir.is_relative_to(mp_root):
+            raise HTTPException(status_code=400, detail="INVALID_UPLOAD_PATH")
+        upload_dir.mkdir(parents=True, exist_ok=True)
+
+        meta_file = upload_dir / "meta.json"
+        if meta_file.is_file():
+            try:
+                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                meta = {}
+            if (
+                meta.get("node_id") != node_id
+                or meta.get("cap_id") != safe_cap
+                or meta.get("version") != safe_ver
+                or int(meta.get("total_parts") or 0) != total_parts
+            ):
+                raise HTTPException(status_code=409, detail="UPLOAD_SESSION_MISMATCH")
+        else:
+            meta_file.write_text(
+                json.dumps(
+                    {
+                        "upload_id": safe_upload_id,
+                        "node_id": node_id,
+                        "cap_id": safe_cap,
+                        "version": safe_ver,
+                        "filename": safe_name,
+                        "total_parts": total_parts,
+                        "created_at": time.time(),
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+
+        part_path = upload_dir / f"part_{part_index:05d}"
+        tmp_part = upload_dir / f".part_{part_index:05d}.{int(time.time() * 1000)}.tmp"
+        max_bytes = _get_max_artifact_bytes()
+        hasher = hashlib.sha256()
+        part_size = 0
+
+        try:
+            from starlette.requests import ClientDisconnect
+        except ImportError:  # pragma: no cover
+            ClientDisconnect = tuple()  # type: ignore[misc,assignment]
+
+        try:
+            with tmp_part.open("wb") as out:
+                async for chunk in chunk_iter:
+                    if not chunk:
+                        continue
+                    part_size += len(chunk)
+                    if part_size > max_bytes:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=f"ARTIFACT_TOO_LARGE: 分片体积超过限制 ({max_bytes // (1024 * 1024)} MB)",
+                        )
+                    hasher.update(chunk)
+                    out.write(chunk)
+
+            if part_size == 0:
+                raise HTTPException(status_code=400, detail="EMPTY_ARTIFACT_PART")
+
+            actual_part_sha = hasher.hexdigest().lower()
+            expected_clean = (expected_part_sha256 or "").strip().lower()
+            if expected_clean and actual_part_sha != expected_clean:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"PART_SHA256_MISMATCH: part={part_index}, expected={expected_clean}, actual={actual_part_sha}",
+                )
+
+            os.replace(tmp_part, part_path)
+        except ClientDisconnect as exc:
+            tmp_part.unlink(missing_ok=True)
+            raise HTTPException(
+                status_code=400,
+                detail="UPLOAD_STREAM_DISCONNECTED: 分片上传连接在传输完成前中断，请自动重试该分片",
+            ) from exc
+        except Exception:
+            tmp_part.unlink(missing_ok=True)
+            raise
+
+        return {
+            "upload_id": safe_upload_id,
+            "part_index": part_index,
+            "part_size": part_size,
+            "part_sha256": actual_part_sha,
+        }
+
+    @classmethod
+    async def complete_multipart_upload(
+        cls,
+        *,
+        upload_id: str,
+        node_id: str,
+        cap_id: str,
+        version: str,
+        filename: str,
+        total_parts: int,
+        expected_sha256: str = "",
+    ) -> dict[str, Any]:
+        """校验分片完整性、流式合并至版本隔离仓库、验证整包 SHA-256 并清理分片缓存。"""
+        safe_upload_id = _sanitize_segment(upload_id, field_name="upload_id")
+        safe_cap = _sanitize_segment(cap_id, field_name="cap_id")
+        safe_ver = _sanitize_segment(version, field_name="version")
+        safe_name = _safe_filename(filename or "artifact.zip")
+
+        root = get_artifacts_root_dir()
+        mp_root = (root / ".multipart").resolve()
+        upload_dir = (mp_root / safe_upload_id).resolve()
+        if not upload_dir.is_relative_to(mp_root) or not upload_dir.is_dir():
+            raise HTTPException(status_code=404, detail="UPLOAD_SESSION_NOT_FOUND")
+
+        meta_file = upload_dir / "meta.json"
+        if not meta_file.is_file():
+            raise HTTPException(status_code=404, detail="UPLOAD_META_NOT_FOUND")
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=400, detail="UPLOAD_META_CORRUPTED") from exc
+
+        if (
+            meta.get("node_id") != node_id
+            or meta.get("cap_id") != safe_cap
+            or meta.get("version") != safe_ver
+            or int(meta.get("total_parts") or 0) != total_parts
+        ):
+            raise HTTPException(status_code=409, detail="UPLOAD_SESSION_MISMATCH")
+
+        part_paths: list[Path] = []
+        for idx in range(total_parts):
+            p = upload_dir / f"part_{idx:05d}"
+            if not p.is_file():
+                raise HTTPException(status_code=400, detail=f"UPLOAD_PART_MISSING: part_index={idx}")
+            part_paths.append(p)
+
+        target_dir = (root / safe_cap / safe_ver).resolve()
+        if not target_dir.is_relative_to(root):
+            raise HTTPException(status_code=400, detail="INVALID_ARTIFACT_PATH")
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target_path = (target_dir / safe_name).resolve()
+        tmp_merged = target_dir / f".{safe_name}.{int(time.time() * 1000)}.merge.tmp"
+
+        max_bytes = _get_max_artifact_bytes()
+        hasher = hashlib.sha256()
+        total_size = 0
+        try:
+            with tmp_merged.open("wb") as out:
+                for p in part_paths:
+                    with p.open("rb") as pf:
+                        while True:
+                            buf = pf.read(CHUNK_SIZE)
+                            if not buf:
+                                break
+                            total_size += len(buf)
+                            if total_size > max_bytes:
+                                raise HTTPException(
+                                    status_code=413,
+                                    detail=f"ARTIFACT_TOO_LARGE: 单包体积超过限制 ({max_bytes // (1024 * 1024)} MB)",
+                                )
+                            hasher.update(buf)
+                            out.write(buf)
+
+            if total_size == 0:
+                raise HTTPException(status_code=400, detail="EMPTY_ARTIFACT_FILE")
+
+            actual_sha = hasher.hexdigest().lower()
+            expected_clean = (expected_sha256 or "").strip().lower()
+            if expected_clean and actual_sha != expected_clean:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"ARTIFACT_SHA256_MISMATCH: expected={expected_clean}, actual={actual_sha}",
+                )
+
+            for old_item in target_dir.iterdir():
+                if old_item != tmp_merged and old_item.is_file() and not old_item.name.startswith("."):
+                    try:
+                        old_item.unlink()
+                    except OSError:
+                        pass
+
+            os.replace(tmp_merged, target_path)
+        except Exception:
+            tmp_merged.unlink(missing_ok=True)
+            raise
+
+        shutil.rmtree(upload_dir, ignore_errors=True)
+        oss_key = f"local://{safe_cap}/{safe_ver}/{safe_name}"
+        logger.info(
+            f"[MasterArtifact] 分片合并完成并落盘: cap={safe_cap}@{safe_ver}, parts={total_parts}, size={total_size}, sha256={actual_sha[:12]}"
         )
         return {
             "oss_object_key": oss_key,

@@ -426,7 +426,10 @@ async def _stream_upload_artifact_to_master(
     artifact_sha256: str,
     on_bytes_progress: Callable[[int, int], Awaitable[None]] | None = None,
 ) -> dict[str, Any]:
-    """将本地打包好的归档包流式上传至主控资产仓库（Ed25519 + X-Content-SHA256 签名，零内存堆积）。"""
+    """将本地归档包安全上传至主控资产仓库：>2MB 自动切分为 2MB 分片并支持单片断流重传，兼容旧版单请求回退。"""
+    import hashlib
+    import math
+    import uuid
     from pathlib import Path
     from urllib.parse import urlencode
 
@@ -436,7 +439,7 @@ async def _stream_upload_artifact_to_master(
 
     exact_bytes = bundle_path.stat().st_size
     total_bytes = max(1, exact_bytes)
-    chunk_size = min(256 * 1024, max(32 * 1024, total_bytes // 30))
+    part_size_bytes = 2 * 1024 * 1024  # 2 MB 分片，彻底避开代理与 Cloudflare 长流断流及百兆上限
 
     state = await EdgeRepository.get_edge_state()
     if not state or not state.get("master_base_url") or not state.get("node_id"):
@@ -444,48 +447,203 @@ async def _stream_upload_artifact_to_master(
 
     base_url, basic_auth = parse_master_url_auth(str(state["master_base_url"]))
     node_id = str(state["node_id"])
-    api_path = "/api/v1/master/edge/publisher/artifacts/upload"
-    query_str = urlencode({"cap_id": cap_id, "version": version, "filename": bundle_path.name})
-    headers = edge_policy_guard.build_signed_edge_headers(
-        node_id=node_id,
-        method="POST",
-        path=api_path,
-        body_bytes=b"",
-        body_sha_override=artifact_sha256,
-    )
-    headers["Content-Type"] = "application/octet-stream"
-    headers["Content-Length"] = str(exact_bytes)
 
-    async def _file_chunks():
-        sent_bytes = 0
-        with bundle_path.open("rb") as fh:
-            while True:
-                chunk = fh.read(chunk_size)
-                if not chunk:
-                    break
-                sent_bytes += len(chunk)
-                if on_bytes_progress is not None:
-                    await on_bytes_progress(sent_bytes, total_bytes)
-                yield chunk
-
-    try:
-        async with httpx.AsyncClient(
-            **build_master_httpx_kwargs(base_url, timeout=300.0, connect_timeout=20.0, auth=basic_auth)
-        ) as client:
-            resp = await client.post(
-                f"{base_url}{api_path}?{query_str}",
-                headers=headers,
-                content=_file_chunks(),
+    async def _single_shot_upload() -> dict[str, Any]:
+        chunk_size = min(256 * 1024, max(32 * 1024, total_bytes // 30))
+        api_path = "/api/v1/master/edge/publisher/artifacts/upload"
+        query_str = urlencode({"cap_id": cap_id, "version": version, "filename": bundle_path.name})
+        max_attempts = 3
+        for attempt in range(1, max_attempts + 1):
+            headers = edge_policy_guard.build_signed_edge_headers(
+                node_id=node_id,
+                method="POST",
+                path=api_path,
+                body_bytes=b"",
+                body_sha_override=artifact_sha256,
             )
-    except httpx.RequestError as exc:
-        raise HTTPException(
-            status_code=503,
-            detail=f"流式上传至主控失败（{exc.__class__.__name__}: {base_url}）",
-        ) from exc
+            headers["Content-Type"] = "application/octet-stream"
+            headers["Content-Length"] = str(exact_bytes)
 
-    if resp.status_code >= 400:
-        raise HTTPException(status_code=resp.status_code, detail=_format_master_http_error(resp.status_code, resp.text))
-    return dict((resp.json() or {}).get("data") or {})
+            async def _file_chunks():
+                sent_bytes = 0
+                with bundle_path.open("rb") as fh:
+                    while True:
+                        chunk = fh.read(chunk_size)
+                        if not chunk:
+                            break
+                        sent_bytes += len(chunk)
+                        if on_bytes_progress is not None:
+                            await on_bytes_progress(sent_bytes, total_bytes)
+                        yield chunk
+
+            try:
+                async with httpx.AsyncClient(
+                    **build_master_httpx_kwargs(base_url, timeout=300.0, connect_timeout=20.0, auth=basic_auth)
+                ) as client:
+                    resp = await client.post(
+                        f"{base_url}{api_path}?{query_str}",
+                        headers=headers,
+                        content=_file_chunks(),
+                    )
+            except httpx.RequestError as exc:
+                if attempt < max_attempts:
+                    logger.warning(f"[EdgeUpload] 单包上传网络抖动({exc.__class__.__name__})，第 {attempt} 次重试...")
+                    await asyncio.sleep(0.6 * attempt)
+                    continue
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"流式上传至主控失败（{exc.__class__.__name__}: {base_url}）",
+                ) from exc
+
+            if resp.status_code in (502, 503, 504) and attempt < max_attempts:
+                logger.warning(f"[EdgeUpload] 主控网关暂不可用 HTTP {resp.status_code}，第 {attempt} 次重试...")
+                await asyncio.sleep(0.8 * attempt)
+                continue
+            if resp.status_code >= 400:
+                raise HTTPException(
+                    status_code=resp.status_code,
+                    detail=_format_master_http_error(resp.status_code, resp.text),
+                )
+            return dict((resp.json() or {}).get("data") or {})
+
+        raise HTTPException(status_code=503, detail=f"流式上传至主控失败: {base_url}")
+
+    if exact_bytes <= part_size_bytes:
+        return await _single_shot_upload()
+
+    # > 2 MB 大文件启用 2 MB 分片上传 + 单片自动重试
+    total_parts = math.ceil(exact_bytes / part_size_bytes)
+    upload_id = f"up_{uuid.uuid4().hex[:16]}"
+    part_api_path = "/api/v1/master/edge/publisher/artifacts/upload-part"
+    complete_api_path = "/api/v1/master/edge/publisher/artifacts/upload-complete"
+    sent_confirmed = 0
+
+    with bundle_path.open("rb") as fh:
+        for part_idx in range(total_parts):
+            part_bytes = fh.read(part_size_bytes)
+            if not part_bytes:
+                break
+            part_sha = hashlib.sha256(part_bytes).hexdigest()
+            part_query = urlencode(
+                {
+                    "upload_id": upload_id,
+                    "cap_id": cap_id,
+                    "version": version,
+                    "part_index": part_idx,
+                    "total_parts": total_parts,
+                    "filename": bundle_path.name,
+                }
+            )
+
+            part_done = False
+            max_part_attempts = 4
+            for attempt in range(1, max_part_attempts + 1):
+                headers = edge_policy_guard.build_signed_edge_headers(
+                    node_id=node_id,
+                    method="POST",
+                    path=part_api_path,
+                    body_bytes=b"",
+                    body_sha_override=part_sha,
+                )
+                headers["Content-Type"] = "application/octet-stream"
+                headers["Content-Length"] = str(len(part_bytes))
+
+                try:
+                    async with httpx.AsyncClient(
+                        **build_master_httpx_kwargs(base_url, timeout=90.0, connect_timeout=20.0, auth=basic_auth)
+                    ) as client:
+                        resp = await client.post(
+                            f"{base_url}{part_api_path}?{part_query}",
+                            headers=headers,
+                            content=part_bytes,
+                        )
+                except httpx.RequestError as exc:
+                    if attempt < max_part_attempts:
+                        logger.warning(
+                            f"[EdgeUpload] 分片 {part_idx + 1}/{total_parts} 网络异常({exc.__class__.__name__})，"
+                            f"第 {attempt} 次重传..."
+                        )
+                        await asyncio.sleep(0.5 * (2 ** (attempt - 1)))
+                        continue
+                    raise HTTPException(
+                        status_code=503,
+                        detail=f"分片 {part_idx + 1}/{total_parts} 上传失败（{exc.__class__.__name__}: {base_url}）",
+                    ) from exc
+
+                # 兼容未升级分片接口的老主控端：第 0 片返回 404 时平滑回退到单请求定长上传
+                if part_idx == 0 and resp.status_code == 404:
+                    logger.info("[EdgeUpload] 主控端暂未开启分片上传接口，回退单请求流式上传")
+                    return await _single_shot_upload()
+
+                if resp.status_code in (502, 503, 504) and attempt < max_part_attempts:
+                    logger.warning(
+                        f"[EdgeUpload] 分片 {part_idx + 1}/{total_parts} 网关返回 HTTP {resp.status_code}，第 {attempt} 次重传..."
+                    )
+                    await asyncio.sleep(0.8 * attempt)
+                    continue
+
+                if resp.status_code >= 400:
+                    raise HTTPException(
+                        status_code=resp.status_code,
+                        detail=_format_master_http_error(resp.status_code, resp.text),
+                    )
+                part_done = True
+                break
+
+            if not part_done:
+                raise HTTPException(status_code=503, detail=f"分片 {part_idx + 1}/{total_parts} 上传重试耗尽")
+
+            sent_confirmed = min(total_bytes, sent_confirmed + len(part_bytes))
+            if on_bytes_progress is not None:
+                await on_bytes_progress(sent_confirmed, total_bytes)
+
+    # 全部分片上传完毕，发送合并请求并验签整包 SHA-256
+    complete_payload = {
+        "upload_id": upload_id,
+        "cap_id": cap_id,
+        "version": version,
+        "filename": bundle_path.name,
+        "total_parts": total_parts,
+        "expected_sha256": artifact_sha256,
+    }
+    complete_body = json.dumps(complete_payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    for attempt in range(1, 4):
+        comp_headers = edge_policy_guard.build_signed_edge_headers(
+            node_id=node_id,
+            method="POST",
+            path=complete_api_path,
+            body_bytes=complete_body,
+        )
+        comp_headers["Content-Type"] = "application/json"
+        try:
+            async with httpx.AsyncClient(
+                **build_master_httpx_kwargs(base_url, timeout=120.0, connect_timeout=20.0, auth=basic_auth)
+            ) as client:
+                comp_resp = await client.post(
+                    f"{base_url}{complete_api_path}",
+                    headers=comp_headers,
+                    content=complete_body,
+                )
+        except httpx.RequestError as exc:
+            if attempt < 3:
+                await asyncio.sleep(0.8 * attempt)
+                continue
+            raise HTTPException(
+                status_code=503,
+                detail=f"分片合并确认失败（{exc.__class__.__name__}: {base_url}）",
+            ) from exc
+
+        if comp_resp.status_code in (502, 503, 504) and attempt < 3:
+            await asyncio.sleep(0.8 * attempt)
+            continue
+        if comp_resp.status_code >= 400:
+            raise HTTPException(
+                status_code=comp_resp.status_code,
+                detail=_format_master_http_error(comp_resp.status_code, comp_resp.text),
+            )
+        return dict((comp_resp.json() or {}).get("data") or {})
+
+    raise HTTPException(status_code=503, detail=f"分片合并确认失败: {base_url}")
 
 
 def _cleanup_staging_file(bundle_path_str: str) -> None:

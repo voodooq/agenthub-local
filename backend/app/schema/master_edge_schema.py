@@ -291,4 +291,15 @@ class LocalDistillDescriptionRequest(BaseModel):
     sanitized_meta: dict[str, Any] = Field(default_factory=dict)
 
 
+class EdgeArtifactUploadCompleteRequest(BaseModel):
+    """分片上传完成合并与整包 SHA-256 校验请求。"""
+
+    upload_id: str = Field(..., min_length=6, max_length=64)
+    cap_id: str = Field(..., min_length=1, max_length=64)
+    version: str = Field(..., min_length=1, max_length=32)
+    filename: str = Field(default="bundle.zip", min_length=1, max_length=180)
+    total_parts: int = Field(..., ge=1, le=5000)
+    expected_sha256: str = Field(default="", max_length=128)
+
+
 
