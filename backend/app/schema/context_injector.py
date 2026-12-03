@@ -121,30 +121,52 @@ async def resolve_agent_target_db(
         return None
 
 
+MANAGED_ONTOLOGY_EXPIRED_MSG = "托管授权已失效或未生效，请在「能力市场」检查门禁租约并同步策略"
+
+
+class ManagedOntologyAuthError(PermissionError):
+    """托管 Schema 的内存 Ontology 凭据已失效或未到达时抛出的明确授权错误。"""
+
+
 async def resolve_agent_ontology_client(
     agent_id: str | None,
     target_db: str | None = None,
 ) -> AutoOntologyClient | None:
-    """优先使用专家兼容 Schema Profile 的独立网关配置，未配置则回退全局默认，并绑定 target_db。"""
+    """优先使用专家兼容 Schema Profile 的独立/托管网关配置，未配置则回退全局默认，并绑定 target_db。"""
     resolved_db = await resolve_agent_target_db(agent_id, explicit_target_db=target_db)
+    managed_auth_failed = False
     if agent_id:
         bindings = await SchemaProfileRepository.get_agent_bindings(agent_id)
         for binding in bindings:
             primary_id = binding["profile_id"]
             prof = await SchemaProfileRepository.get_profile(primary_id, masked=False)
-            if not prof or not prof.get("ontology_base_url") or not prof.get("ontology_api_key"):
+            if not prof:
                 continue
             if not is_profile_compatible_with_target_db(prof, None, resolved_db):
                 continue
             profile_db = resolved_db or normalize_target_db(prof.get("target_db")) or infer_target_db(
                 f"{prof.get('id') or ''} {prof.get('name') or ''} {prof.get('domain_prefix') or ''}"
             )
+            # 托管 Schema 严格走纯内存 edge_secret_vault 透明直连（绝不落盘明文 API Key）
+            if int(prof.get("managed_by_master") or 0) == 1 and prof.get("source_cap_id"):
+                managed_client = AutoOntologyClient.from_managed_cap(
+                    str(prof["source_cap_id"]),
+                    target_db=profile_db,
+                )
+                if managed_client is not None:
+                    return managed_client
+                managed_auth_failed = True
+                continue
+            if not prof.get("ontology_base_url") or not prof.get("ontology_api_key"):
+                continue
             return AutoOntologyClient(
                 base_url=str(prof["ontology_base_url"]),
                 api_key=str(prof["ontology_api_key"]),
                 timeout_seconds=120,
                 target_db=profile_db,
             )
+    if managed_auth_failed:
+        raise ManagedOntologyAuthError(MANAGED_ONTOLOGY_EXPIRED_MSG)
     return await AutoOntologyClient.from_saved_config(target_db=resolved_db)
 
 

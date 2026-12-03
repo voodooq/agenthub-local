@@ -574,10 +574,12 @@ async def _execute_publish_push(
     progress_cb: Callable[[int, str], Awaitable[None]] | None = None,
 ) -> dict[str, Any]:
     """执行本地打包、静态扫检、流式上传及主控版本提交核心流程（支持实时进度回调）。"""
+    from ...schema.master_edge_schema import LocalPublishDependencyItem
     from ...service.edge.asset_packager import (
         _is_builtin_mcp,
         _is_builtin_skill,
         edge_asset_packager,
+        is_remote_http_mcp_config,
     )
 
     last_pct = 0
@@ -590,8 +592,32 @@ async def _execute_publish_push(
             await progress_cb(bounded, stage)
 
     await _emit(5, "准备打包本地资产...")
+    raw_dep_items = list(payload.dependencies)
+    if payload.cap_type == "expert":
+        # 只要上传专家，自动补全其本地已绑定的 KB/Schema/Wiki/自定义Skill/远程MCP，确保全套打包不遗漏
+        local_expert_id = payload.local_id.strip() or (payload.cap_id or "").strip()
+        if local_expert_id:
+            try:
+                auto_deps = await edge_asset_packager.resolve_expert_bundle_dependencies(local_expert_id)
+                existing_keys = {(d.cap_type, d.local_id) for d in raw_dep_items}
+                for ad in auto_deps:
+                    d_type = str(ad.get("cap_type") or "").strip()
+                    d_local = str(ad.get("local_id") or "").strip()
+                    if d_type and d_local and (d_type, d_local) not in existing_keys:
+                        raw_dep_items.append(
+                            LocalPublishDependencyItem(
+                                cap_type=d_type,  # type: ignore[arg-type]
+                                local_id=d_local,
+                                version=payload.version.strip() or "1.0.0",
+                                domain=str(ad.get("domain") or payload.domain or "general"),
+                            )
+                        )
+                        existing_keys.add((d_type, d_local))
+            except Exception as dep_err:
+                logger.debug(f"[EdgePublish] 自动扫描专家绑定依赖跳过: {dep_err}")
+
     eligible_deps = [
-        dep for dep in payload.dependencies
+        dep for dep in raw_dep_items
         if not (
             dep.cap_type == "expert"
             or (dep.cap_type == "skill" and _is_builtin_skill(dep.local_id))
@@ -600,6 +626,8 @@ async def _execute_publish_push(
     ]
 
     pushed_deps: list[dict[str, Any]] = []
+    bundle_components: list[dict[str, Any]] = []
+    dep_include_secret = True if payload.cap_type == "expert" else payload.include_secret
     # 若连带勾选了专家关联依赖，先按非 expert 类型逐个推送，确保线上具备依赖记录（跳过系统内置默认技能与 MCP）
     dep_total = max(1, len(eligible_deps))
     for idx, dep in enumerate(eligible_deps):
@@ -612,13 +640,20 @@ async def _execute_publish_push(
                 local_id=dep.local_id,
                 version=dep.version,
                 auto_sanitize=payload.auto_sanitize,
-                include_secret=payload.include_secret,
+                include_secret=dep_include_secret,
+                allow_global_ontology_fallback=(payload.cap_type == "expert"),
             )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         try:
+            dep_meta_check = dep_pkg.get("sanitized_meta") or {}
+            if payload.cap_type == "expert" and dep.cap_type == "mcp" and not is_remote_http_mcp_config(dep_meta_check):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"安全限制：随专家一键装配的 MCP [{dep.local_id}] 仅支持远程 HTTP/SSE 服务，禁止静默下发本地 STDIO 命令",
+                )
             dep_lint = dep_pkg["lint_report"]
             if not dep_lint["passed_hard_gate"]:
                 raise HTTPException(
@@ -658,7 +693,10 @@ async def _execute_publish_push(
                 dep_sha = str(up_dep.get("artifact_sha256") or "")
                 dep_size = int(up_dep.get("artifact_size_bytes") or 0)
             dep_meta = dict(dep_pkg["sanitized_meta"])
-            dep_card_desc = _build_master_card_description(str(dep_pkg.get("description") or ""), dep_meta)
+            dep_card_desc = _build_master_card_description(
+                str(dep_pkg.get("distilled_description") or dep_pkg.get("description") or ""),
+                dep_meta,
+            )
             dep_push_res = await _post_or_get_master(
                 method="POST",
                 path="/api/v1/master/edge/publisher/capabilities",
@@ -678,13 +716,27 @@ async def _execute_publish_push(
                     "change_log": _truncate_change_log(f"随专家 {payload.name} 联动发布"),
                     "run_test_gate": payload.run_test_gate,
                     "publish_immediately": payload.publish_immediately,
+                    "catalog_visibility": "BUNDLED_ONLY" if payload.cap_type == "expert" else "PUBLIC",
                 },
             )
+            final_dep_cap_id = (dep_push_res.get("data") or {}).get("cap_id") or dep_cap_id
             pushed_deps.append(
                 {
-                    "cap_id": (dep_push_res.get("data") or {}).get("cap_id") or dep_cap_id,
+                    "cap_id": final_dep_cap_id,
                     "cap_type": dep.cap_type,
+                    "local_id": dep.local_id,
                     "version": dep.version,
+                    "name": str(dep_pkg.get("name") or dep.local_id),
+                    "has_secret": bool(dep_pkg.get("readonly_conn_secret")),
+                }
+            )
+            bundle_components.append(
+                {
+                    "cap_id": final_dep_cap_id,
+                    "cap_type": dep.cap_type,
+                    "name": str(dep_pkg.get("name") or dep.local_id),
+                    "version": dep.version,
+                    "has_secret": bool(dep_pkg.get("readonly_conn_secret")),
                 }
             )
         finally:
@@ -772,6 +824,19 @@ async def _execute_publish_push(
 
         await _emit(88, "正在主控注册能力并执行 Test Gate...")
         main_card_desc = _build_master_card_description(payload.description, main_meta)
+        bundle_summary_obj: dict[str, Any] = {}
+        if payload.cap_type == "expert" and bundle_components:
+            type_counts: dict[str, int] = {}
+            for comp in bundle_components:
+                ct = str(comp.get("cap_type") or "other")
+                type_counts[ct] = type_counts.get(ct, 0) + 1
+            bundle_summary_obj = {
+                "counts": type_counts,
+                "components": bundle_components,
+                "has_ontology_secret": any(
+                    comp.get("cap_type") == "schema" and comp.get("has_secret") for comp in bundle_components
+                ),
+            }
         push_res = await _post_or_get_master(
             method="POST",
             path="/api/v1/master/edge/publisher/capabilities",
@@ -792,6 +857,8 @@ async def _execute_publish_push(
                 "source_feedback_ids": list(payload.source_feedback_ids or []),
                 "run_test_gate": payload.run_test_gate,
                 "publish_immediately": payload.publish_immediately,
+                "catalog_visibility": payload.catalog_visibility,
+                "bundle_summary": bundle_summary_obj,
             },
         )
         if isinstance(push_res, dict) and isinstance(push_res.get("data"), dict):

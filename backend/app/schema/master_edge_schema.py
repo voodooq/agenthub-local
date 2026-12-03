@@ -55,6 +55,8 @@ class CreateCapabilityRequest(BaseModel):
     readonly_conn_secret: dict[str, Any] | None = Field(default=None)
     conn_type: str = Field(default="ontology_api", max_length=32)
     change_log: str = Field(default="", max_length=4000)
+    catalog_visibility: Literal["PUBLIC", "BUNDLED_ONLY"] = "PUBLIC"
+    bundle_summary: dict[str, Any] = Field(default_factory=dict)
 
 
 class CreateCapabilityVersionRequest(BaseModel):
@@ -109,6 +111,8 @@ class EdgePublisherPushRequest(BaseModel):
     readonly_conn_secret: dict[str, Any] | None = Field(default=None)
     conn_type: str = Field(default="ontology_api", max_length=32)
     change_log: str = Field(default="", max_length=4000)
+    catalog_visibility: Literal["PUBLIC", "BUNDLED_ONLY"] = "PUBLIC"
+    bundle_summary: dict[str, Any] = Field(default_factory=dict)
     source_feedback_ids: list[str] = Field(default_factory=list)
     overwrite_draft: bool = True
     run_test_gate: bool = True
@@ -166,6 +170,7 @@ class LocalPublishPushRequest(BaseModel):
     publish_immediately: bool = False
     source_feedback_ids: list[str] = Field(default_factory=list)
     dependencies: list[LocalPublishDependencyItem] = Field(default_factory=list)
+    catalog_visibility: Literal["PUBLIC", "BUNDLED_ONLY"] = "PUBLIC"
     sanitized_meta_override: dict[str, Any] | None = None
     readonly_conn_secret_override: dict[str, Any] | None = None
 

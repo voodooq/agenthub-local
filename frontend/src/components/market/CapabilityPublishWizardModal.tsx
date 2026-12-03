@@ -22,6 +22,7 @@ export interface LocalAssetDep {
   local_id: string;
   name: string;
   cap_id?: string;
+  has_secret?: boolean;
 }
 
 export interface LocalPublishableAsset {
@@ -341,6 +342,11 @@ export function CapabilityPublishWizardModal({
     );
     setPreviewData(null);
     setConfirmWarnLint(false);
+    setIncludeSecret(
+      asset.cap_type === 'schema' ||
+        asset.cap_type === 'mcp' ||
+        (asset.cap_type === 'expert' && Boolean(asset.has_secret))
+    );
     setErrorMsg('');
   };
 
@@ -627,6 +633,11 @@ export function CapabilityPublishWizardModal({
                     <PackageCheck className="w-3.5 h-3.5 text-emerald-500" />
                     <span>勾选随「{selectedAsset.name}」联动打包上架的底层依赖</span>
                   </div>
+                  {selectedAsset.cap_type === 'expert' && (
+                    <div className="p-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-[11px] text-emerald-600 dark:text-emerald-400 leading-relaxed">
+                      上传数字专家将自动打包全套配套能力（人设、规则、Wiki 空间、知识库、数据结构及 Auto Ontology 连接凭据），并在客户端零配置开箱即用。随专家打包的子组件默认设为“仅随专家交付”不在市场主目录刷屏；开发机绝对路径与本地 STDIO 命令型 MCP 将自动安全隔离。
+                    </div>
+                  )}
                   <div className="flex flex-wrap gap-2">
                     {selectedAsset.dependencies.map((dep) => {
                       const key = `${dep.cap_type}:${dep.local_id}`;
@@ -646,6 +657,15 @@ export function CapabilityPublishWizardModal({
                             {dep.cap_type}
                           </span>
                           <span>{dep.name}</span>
+                          {dep.has_secret && (
+                            <span
+                              className="inline-flex items-center gap-0.5 text-[10px] text-amber-500"
+                              title="包含连接地址/密钥，将自动加密写入主控保险箱"
+                            >
+                              <Lock className="w-2.5 h-2.5" />
+                              <span>零明文托管</span>
+                            </span>
+                          )}
                         </label>
                       );
                     })}
@@ -758,7 +778,9 @@ export function CapabilityPublishWizardModal({
                 />
               </div>
 
-              {(selectedAsset.cap_type === 'schema' || selectedAsset.cap_type === 'mcp') && (
+              {(selectedAsset.cap_type === 'schema' ||
+                selectedAsset.cap_type === 'mcp' ||
+                (selectedAsset.cap_type === 'expert' && selectedAsset.has_secret)) && (
                 <label className="flex items-center gap-2 p-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] cursor-pointer">
                   <input
                     type="checkbox"
@@ -767,7 +789,9 @@ export function CapabilityPublishWizardModal({
                   />
                   <Lock className="w-3.5 h-3.5 text-amber-500" />
                   <span>
-                    同步将该能力的连接凭据交由主控保险箱密封托管（AES-256-GCM 入库，仅 X25519 密传授权节点内存）
+                    {selectedAsset.cap_type === 'expert'
+                      ? '同步将专家关联的 Auto Ontology / 远程 MCP 连接凭据交由主控保险箱零明文密封托管（客户端免配置内存直连）'
+                      : '同步将该能力的连接凭据交由主控保险箱密封托管（AES-256-GCM 入库，仅 X25519 密传授权节点内存）'}
                   </span>
                 </label>
               )}

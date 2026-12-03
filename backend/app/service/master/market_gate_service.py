@@ -442,6 +442,10 @@ class MarketGateService:
                 readonly_vault_ref=vault_id,
                 change_log=payload.change_log.strip(),
                 owner_node_id=owner_node_id,
+                catalog_visibility=getattr(payload, "catalog_visibility", "PUBLIC"),
+                bundle_summary_json=json.dumps(
+                    getattr(payload, "bundle_summary", {}) or {}, ensure_ascii=False
+                ),
             )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"创建能力失败: {exc}") from exc
@@ -760,6 +764,14 @@ class MarketGateService:
                 ver_req,
                 overwrite_draft=bool(getattr(payload, "overwrite_draft", True)),
             )
+            raw_sum = getattr(payload, "bundle_summary", None)
+            await MasterRepository.update_capability_bundle_meta(
+                cap_id,
+                catalog_visibility=getattr(payload, "catalog_visibility", None),
+                bundle_summary_json=json.dumps(raw_sum, ensure_ascii=False)
+                if isinstance(raw_sum, dict) and raw_sum
+                else None,
+            )
         else:
             create_req = CreateCapabilityRequest(
                 cap_id=cap_id,
@@ -776,6 +788,8 @@ class MarketGateService:
                 readonly_conn_secret=payload.readonly_conn_secret,
                 conn_type=payload.conn_type,
                 change_log=payload.change_log.strip(),
+                catalog_visibility=getattr(payload, "catalog_visibility", "PUBLIC"),
+                bundle_summary=dict(getattr(payload, "bundle_summary", {}) or {}),
             )
             await self.create_capability(create_req, owner_node_id=node_id)
 
@@ -875,6 +889,12 @@ class MarketGateService:
             deps = meta.get("dependencies") if isinstance(meta, dict) else None
             if isinstance(deps, list):
                 it["dependencies"] = deps
+            try:
+                bundle_sum = json.loads(it.get("bundle_summary_json") or "{}")
+            except (json.JSONDecodeError, TypeError):
+                bundle_sum = {}
+            it["bundle_summary"] = bundle_sum if isinstance(bundle_sum, dict) else {}
+            it["catalog_visibility"] = str(it.get("catalog_visibility") or "PUBLIC")
         return items
 
     async def apply_capability(self, node: dict[str, Any], cap_id: str, reason: str) -> dict[str, Any]:

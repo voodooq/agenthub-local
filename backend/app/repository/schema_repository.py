@@ -46,6 +46,9 @@ class SchemaProfileRepository:
             "is_active": bool(row["is_active"]),
             "entity_count": int(row["entity_count"]) if "entity_count" in row_keys else 0,
             "relation_count": int(row["relation_count"]) if "relation_count" in row_keys else 0,
+            "managed_by_master": int(row["managed_by_master"] or 0) if "managed_by_master" in row_keys else 0,
+            "source_cap_id": str(row["source_cap_id"] or "") if "source_cap_id" in row_keys else "",
+            "master_version": str(row["master_version"] or "") if "master_version" in row_keys else "",
             "created_at": str(row["created_at"] or ""),
             "updated_at": str(row["updated_at"] or ""),
         }

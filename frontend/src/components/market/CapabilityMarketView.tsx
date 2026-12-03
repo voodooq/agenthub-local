@@ -46,6 +46,20 @@ interface CatalogDependencyItem {
   version?: string;
 }
 
+interface BundleComponentItem {
+  cap_id?: string;
+  cap_type?: string;
+  name?: string;
+  has_secret?: boolean;
+}
+
+interface BundleSummaryInfo {
+  total_dependencies?: number;
+  has_ontology_secret?: boolean;
+  counts?: Record<string, number>;
+  components?: BundleComponentItem[];
+}
+
 interface CatalogItem {
   cap_id: string;
   cap_type: string;
@@ -55,6 +69,8 @@ interface CatalogItem {
   summary?: string;
   full_description?: string;
   dependencies?: CatalogDependencyItem[];
+  bundle_summary?: BundleSummaryInfo;
+  catalog_visibility?: string;
   published_version: string;
   entitlement_status: string;
 }
@@ -635,6 +651,29 @@ export function CapabilityMarketView() {
                             <p className="text-xs leading-relaxed text-[var(--fg-secondary)] line-clamp-3">
                               {summaryText}
                             </p>
+                            {item.cap_type === 'expert' &&
+                              (Number(item.bundle_summary?.total_dependencies || 0) > 0 ||
+                                (item.dependencies && item.dependencies.length > 0)) && (
+                                <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[10px]">
+                                  <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 font-medium">
+                                    开箱即用套件
+                                  </span>
+                                  {Object.entries(item.bundle_summary?.counts || {}).map(([cType, cnt]) => (
+                                    <span
+                                      key={cType}
+                                      className="px-1.5 py-0.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-primary)] text-[var(--fg-secondary)]"
+                                    >
+                                      {CAP_TYPE_LABELS[cType] || cType} ×{cnt}
+                                    </span>
+                                  ))}
+                                  {item.bundle_summary?.has_ontology_secret && (
+                                    <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400">
+                                      <Lock className="w-2.5 h-2.5" />
+                                      <span>含加密直连凭据</span>
+                                    </span>
+                                  )}
+                                </div>
+                              )}
                           </div>
                           <div className="flex items-center justify-between pt-2 border-t border-[var(--border-subtle)]">
                             <div className="flex items-center gap-2">
@@ -811,22 +850,52 @@ export function CapabilityMarketView() {
                     </p>
                   </div>
 
-                  {detailTargetCap.dependencies && detailTargetCap.dependencies.length > 0 && (
+                  {(detailTargetCap.bundle_summary?.components &&
+                    detailTargetCap.bundle_summary.components.length > 0) ||
+                  (detailTargetCap.dependencies && detailTargetCap.dependencies.length > 0) ? (
                     <div className="space-y-1.5">
-                      <div className="text-[11px] font-semibold text-[var(--fg-secondary)]">联动关联依赖</div>
-                      <div className="flex flex-wrap gap-1.5">
-                        {detailTargetCap.dependencies.map((dep, idx) => (
-                          <span
-                            key={`${dep.cap_id || idx}`}
-                            className="px-2 py-0.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-primary)] font-mono text-[11px]"
-                          >
-                            {dep.cap_type || 'cap'}:{dep.cap_id}
-                            {dep.version ? `@v${dep.version}` : ''}
+                      <div className="text-[11px] font-semibold text-[var(--fg-secondary)] flex items-center justify-between">
+                        <span>
+                          {detailTargetCap.cap_type === 'expert'
+                            ? '一站式随包自动装配组件（申请一次即全套部署就绪）'
+                            : '联动关联依赖'}
+                        </span>
+                        {detailTargetCap.bundle_summary?.has_ontology_secret && (
+                          <span className="inline-flex items-center gap-1 text-[10px] text-amber-500 font-normal">
+                            <Lock className="w-3 h-3" />
+                            <span>Ontology/远程服务凭据已零明文加密托管</span>
                           </span>
-                        ))}
+                        )}
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {detailTargetCap.bundle_summary?.components &&
+                        detailTargetCap.bundle_summary.components.length > 0
+                          ? detailTargetCap.bundle_summary.components.map((comp, idx) => (
+                              <span
+                                key={`${comp.cap_id || idx}`}
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-primary)] text-[11px]"
+                              >
+                                <span className="font-mono text-[10px] text-[var(--fg-secondary)]">
+                                  {CAP_TYPE_LABELS[comp.cap_type || ''] || comp.cap_type || 'cap'}
+                                </span>
+                                <span className="font-medium">{comp.name || comp.cap_id}</span>
+                                {comp.has_secret && (
+                                  <Lock className="w-3 h-3 text-amber-500" aria-label="零明文密钥托管直连" />
+                                )}
+                              </span>
+                            ))
+                          : detailTargetCap.dependencies?.map((dep, idx) => (
+                              <span
+                                key={`${dep.cap_id || idx}`}
+                                className="px-2 py-0.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-primary)] font-mono text-[11px]"
+                              >
+                                {dep.cap_type || 'cap'}:{dep.cap_id}
+                                {dep.version ? `@v${dep.version}` : ''}
+                              </span>
+                            ))}
                       </div>
                     </div>
-                  )}
+                  ) : null}
 
                   <div className="space-y-1.5">
                     <div className="text-[11px] font-semibold text-[var(--fg-secondary)]">完整业务规范与详细说明</div>

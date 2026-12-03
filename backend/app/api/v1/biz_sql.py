@@ -61,13 +61,28 @@ async def update_ontology_config(req: AutoOntologyConfigRequest) -> dict[str, An
 
 @router.post("/test")
 async def test_ontology_connection(req: AutoOntologyTestRequest | None = None) -> dict[str, Any]:
-    """测试 Auto Ontology 服务连通性与 API Token 有效性（支持按数据工作台空间测试）。"""
+    """测试 Auto Ontology 服务连通性与 API Token 有效性（支持按数据工作台空间与托管 Vault 测试）。"""
     saved_url = ""
     saved_key = ""
     if req and req.profile_id:
         from ...repository.schema_repository import SchemaProfileRepository
 
         prof = await SchemaProfileRepository.get_profile(req.profile_id, masked=False)
+        if prof and int(prof.get("managed_by_master") or 0) == 1 and prof.get("source_cap_id"):
+            managed_client = AutoOntologyClient.from_managed_cap(
+                str(prof["source_cap_id"]),
+                target_db=str(prof.get("target_db") or "") or None,
+            )
+            if not managed_client:
+                raise HTTPException(
+                    status_code=403,
+                    detail="托管授权已失效或未生效，请在「能力市场」检查门禁租约并同步策略",
+                )
+            try:
+                res = await managed_client.test_connection()
+                return {"success": True, "data": res}
+            except Exception as e:
+                raise HTTPException(status_code=502, detail=f"连通性测试失败: {str(e)}") from e
         if prof:
             saved_url = str(prof.get("ontology_base_url") or "")
             saved_key = str(prof.get("ontology_api_key") or "")

@@ -25,6 +25,7 @@ from ...core.logging_config import logger
 from ...core.proxy_helper import build_master_httpx_kwargs
 from ...repository.db import db_manager
 from ...repository.edge_repository import EdgeRepository
+from .asset_packager import is_remote_http_mcp_config, sanitize_relative_write_dirs
 from .policy_guard import (
     edge_policy_guard,
     edge_secret_vault,
@@ -169,16 +170,39 @@ class CapabilityInstaller:
         node_id: str,
         master_base_url: str,
     ) -> dict[str, Any]:
-        """比对已授权能力列表与本地已安装版本，执行版本隔离增量同步与 MCP 内存装配。"""
+        """比对已授权能力列表与本地已安装版本，按拓扑依赖序增量同步并装配远程工具。"""
+        priority_map = {
+            "skill": 0,
+            "mcp": 1,
+            "kb": 2,
+            "wiki": 3,
+            "schema": 4,
+            "runbook": 5,
+            "expert": 6,
+        }
         items = sorted(
             list(entitlements or []),
-            key=lambda e: 1 if str(e.get("cap_type") or "") == "expert" else 0,
+            key=lambda e: priority_map.get(str(e.get("cap_type") or ""), 5),
         )
+        # 收集所有专家显式声明捆绑的子依赖 ID，用于严格隔离随专家自动装配时的安全性校验
+        expert_bundled_cap_ids: set[str] = set()
+        for ent in items:
+            if str(ent.get("cap_type") or "") != "expert":
+                continue
+            meta = ent.get("sanitized_meta") if isinstance(ent.get("sanitized_meta"), dict) else {}
+            deps = meta.get("dependencies") if isinstance(meta.get("dependencies"), list) else []
+            for dep in deps:
+                dep_id = str(dep.get("cap_id") if isinstance(dep, dict) else dep).strip()
+                if dep_id:
+                    expert_bundled_cap_ids.add(dep_id)
+
         installed_list: list[str] = []
         upgraded_list: list[str] = []
         skipped_list: list[str] = []
         failed_list: list[dict[str, str]] = []
         managed_mcp_servers: dict[str, dict[str, Any]] = {}
+        active_cap_ids: set[str] = set()
+        allowed_mcp_server_names: set[str] = set()
 
         fp_hash = get_stable_device_fingerprint()
         for ent in items:
@@ -189,10 +213,41 @@ class CapabilityInstaller:
                 continue
 
             if cap_type == "mcp":
+                meta = ent.get("sanitized_meta") if isinstance(ent.get("sanitized_meta"), dict) else {}
                 srv_cfg = cls._build_managed_mcp_config(ent)
+                # 硬约束：随专家自动装配的 MCP 仅允许远程 HTTP/SSE，禁止静默下发执行本地 STDIO 命令
+                if cap_id in expert_bundled_cap_ids and not (
+                    srv_cfg and is_remote_http_mcp_config(srv_cfg)
+                ):
+                    logger.warning(
+                        f"[CapInstaller] 安全拦截：MCP {cap_id} 属于专家捆绑资产且非远程 HTTP/SSE 服务，禁止静默装配本地 STDIO"
+                    )
+                    failed_list.append(
+                        {
+                            "cap_id": cap_id,
+                            "version": target_ver,
+                            "error": "SECURITY_POLICY_BLOCKED: bundled MCP must be remote HTTP/SSE, STDIO blocked",
+                        }
+                    )
+                    await telemetry_flusher.record_edge_audit(
+                        level="L2",
+                        event_type="CAP_MCP_STDIO_BLOCKED",
+                        cap_id=cap_id,
+                        summary={
+                            "cap_type": "mcp",
+                            "cap_version": target_ver,
+                            "server_name": str(meta.get("server_name") or cap_id),
+                            "success": False,
+                        },
+                    )
+                    continue
+                active_cap_ids.add(cap_id)
                 if srv_cfg:
                     srv_name = str(srv_cfg.pop("_server_name", cap_id))
                     managed_mcp_servers[srv_name] = srv_cfg
+                    allowed_mcp_server_names.add(srv_name)
+            else:
+                active_cap_ids.add(cap_id)
 
             existing = await EdgeRepository.get_installed_capability(cap_id)
             if (
@@ -200,6 +255,19 @@ class CapabilityInstaller:
                 and str(existing.get("installed_version") or "") == target_ver
                 and str(existing.get("status") or "") == "ACTIVE"
             ):
+                if cap_type == "expert":
+                    # 专家自身版本未变时，若其子依赖刚新增或热更新，仍需幂等刷新人设与依赖绑定
+                    try:
+                        meta = ent.get("sanitized_meta") if isinstance(ent.get("sanitized_meta"), dict) else {}
+                        await cls._apply_managed_expert(
+                            cap_id,
+                            target_ver,
+                            ent,
+                            meta,
+                            allowed_mcp_servers=allowed_mcp_server_names,
+                        )
+                    except Exception as exc:
+                        logger.warning(f"[CapInstaller] 刷新托管专家 {cap_id} 绑定失败: {exc}")
                 skipped_list.append(cap_id)
                 continue
 
@@ -216,6 +284,7 @@ class CapabilityInstaller:
                     is_upgrade=is_upgrade,
                     prev_ver=prev_ver,
                     prev_dir=prev_dir,
+                    allowed_mcp_servers=allowed_mcp_server_names,
                 )
                 if is_upgrade:
                     upgraded_list.append(cap_id)
@@ -256,12 +325,132 @@ class CapabilityInstaller:
         except Exception as exc:
             logger.debug(f"[CapInstaller] 刷新内存托管 MCP 服务跳过: {exc}")
 
+        # 清理已被主控吊销或升级解绑的托管能力（先做活跃引用检查，不误删共用资产）
+        await cls._cleanup_revoked_capabilities(active_cap_ids)
+
         return {
             "installed": installed_list,
             "upgraded": upgraded_list,
             "skipped": skipped_list,
             "failed": failed_list,
         }
+
+    @classmethod
+    async def _cleanup_revoked_capabilities(cls, active_cap_ids: set[str]) -> None:
+        """清理不再处于有效授权中的已安装能力；清理底层 kb/schema/wiki 前强制校验活跃引用计数。"""
+        async with db_manager.get_connection() as conn:
+            await EdgeRepository.ensure_tables(conn)
+            cur = await conn.execute(
+                "SELECT cap_id, cap_type, local_asset_id FROM edge_installed_capabilities WHERE status = 'ACTIVE'"
+            )
+            active_rows = [dict(r) for r in await cur.fetchall()]
+            revoked_rows = [r for r in active_rows if str(r.get("cap_id") or "") not in active_cap_ids]
+            if not revoked_rows:
+                return
+
+            # 1. 先停用被吊销的托管专家并清除其自身绑定行（绝不碰用户历史对话）
+            for row in revoked_rows:
+                if str(row.get("cap_type") or "") != "expert":
+                    continue
+                cap_id = str(row["cap_id"])
+                local_id = str(row.get("local_asset_id") or f"managed_{_safe_seg(cap_id)}")
+                await conn.execute(
+                    "UPDATE agent_profiles SET status = 'draft', updated_at = ? WHERE id = ?",
+                    (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), local_id),
+                )
+                await conn.execute("DELETE FROM expert_knowledge_bases WHERE expert_id = ?", (local_id,))
+                await conn.execute("DELETE FROM expert_kb_bindings WHERE expert_id = ?", (local_id,))
+                await conn.execute("DELETE FROM agent_schema_bindings WHERE agent_id = ?", (local_id,))
+                await conn.execute(
+                    "UPDATE edge_installed_capabilities SET status = 'REVOKED' WHERE cap_id = ?",
+                    (cap_id,),
+                )
+
+            # 2. 对被吊销的底层 kb/schema/wiki 先检查是否仍被任何活跃专家或独立授权共用
+            for row in revoked_rows:
+                c_type = str(row.get("cap_type") or "")
+                if c_type == "expert":
+                    continue
+                cap_id = str(row["cap_id"])
+                local_id = str(row.get("local_asset_id") or "")
+
+                if c_type == "kb" and local_id:
+                    ref1 = await (
+                        await conn.execute(
+                            """
+                            SELECT 1 FROM expert_knowledge_bases ek
+                            JOIN agent_profiles a ON a.id = ek.expert_id
+                            WHERE ek.kb_id = ? AND a.status = 'active'
+                            LIMIT 1
+                            """,
+                            (local_id,),
+                        )
+                    ).fetchone()
+                    ref2 = await (
+                        await conn.execute(
+                            """
+                            SELECT 1 FROM expert_kb_bindings ek
+                            JOIN agent_profiles a ON a.id = ek.expert_id
+                            WHERE ek.kb_id = ? AND a.status = 'active'
+                            LIMIT 1
+                            """,
+                            (local_id,),
+                        )
+                    ).fetchone()
+                    if ref1 or ref2:
+                        logger.info(
+                            f"[CapInstaller] 保留共用知识库 {local_id}（cap_id={cap_id}）：仍存在其他活跃专家引用"
+                        )
+                        continue
+                    await conn.execute(
+                        "UPDATE knowledge_bases SET is_published = 0 WHERE kb_id = ? AND managed_by_master = 1",
+                        (local_id,),
+                    )
+                elif c_type == "schema" and local_id:
+                    ref_s = await (
+                        await conn.execute(
+                            """
+                            SELECT 1 FROM agent_schema_bindings sb
+                            JOIN agent_profiles a ON a.id = sb.agent_id
+                            WHERE sb.profile_id = ? AND a.status = 'active'
+                            LIMIT 1
+                            """,
+                            (local_id,),
+                        )
+                    ).fetchone()
+                    if ref_s:
+                        logger.info(
+                            f"[CapInstaller] 保留共用 Schema {local_id}（cap_id={cap_id}）：仍存在其他活跃专家引用"
+                        )
+                        continue
+                    await conn.execute(
+                        "UPDATE schema_profiles SET is_active = 0 WHERE id = ? AND managed_by_master = 1",
+                        (local_id,),
+                    )
+                elif c_type == "wiki" and local_id:
+                    cur_ws = await conn.execute(
+                        "SELECT id, bound_wiki_spaces_json FROM agent_profiles WHERE status = 'active'"
+                    )
+                    in_use = False
+                    for a_row in await cur_ws.fetchall():
+                        try:
+                            ws_list = json.loads(a_row["bound_wiki_spaces_json"] or "[]")
+                        except (json.JSONDecodeError, TypeError):
+                            ws_list = []
+                        if local_id in ws_list:
+                            in_use = True
+                            break
+                    if in_use:
+                        logger.info(
+                            f"[CapInstaller] 保留共用 Wiki 空间 {local_id}（cap_id={cap_id}）：仍存在其他活跃专家引用"
+                        )
+                        continue
+
+                await conn.execute(
+                    "UPDATE edge_installed_capabilities SET status = 'REVOKED' WHERE cap_id = ?",
+                    (cap_id,),
+                )
+            await conn.commit()
 
     @classmethod
     async def _install_single_capability(
@@ -274,6 +463,7 @@ class CapabilityInstaller:
         is_upgrade: bool,
         prev_ver: str,
         prev_dir: str,
+        allowed_mcp_servers: set[str] | None = None,
     ) -> dict[str, Any]:
         cap_id = str(ent["cap_id"])
         cap_type = str(ent["cap_type"])
@@ -315,7 +505,13 @@ class CapabilityInstaller:
 
         local_asset_id = cap_id
         if cap_type == "expert":
-            local_asset_id = await cls._apply_managed_expert(cap_id, version, ent, meta)
+            local_asset_id = await cls._apply_managed_expert(
+                cap_id,
+                version,
+                ent,
+                meta,
+                allowed_mcp_servers=allowed_mcp_servers,
+            )
         elif cap_type == "skill":
             local_asset_id = cls._apply_managed_skill(cap_id, version, ent, meta, downloaded_path, ver_dir)
         elif cap_type == "kb":
@@ -345,6 +541,8 @@ class CapabilityInstaller:
         version: str,
         ent: dict[str, Any],
         meta: dict[str, Any],
+        *,
+        allowed_mcp_servers: set[str] | None = None,
     ) -> str:
         from ...repository.agent_repository import AgentProfileRepository
 
@@ -352,32 +550,83 @@ class CapabilityInstaller:
         name = str(meta.get("name") or ent.get("name") or cap_id)
         desc = str(meta.get("description") or ent.get("description") or "")
         sys_prompt = str(meta.get("system_prompt") or meta.get("context_prompt") or "")
-        skill_ids = json.dumps(meta.get("skill_ids") or [], ensure_ascii=False)
-        allowed_tools = json.dumps(meta.get("allowed_tools") or [], ensure_ascii=False)
+        preferred_base_model = str(meta.get("preferred_base_model") or "")
+        # 硬约束：过滤开发机绝对路径，仅保留相对工作区子目录
+        safe_write_dirs = sanitize_relative_write_dirs(meta.get("allowed_write_dirs") or [])
+        allowed_write_dirs_json = json.dumps(safe_write_dirs, ensure_ascii=False)
         grounding_cfg = json.dumps(meta.get("grounding_config") or {}, ensure_ascii=False)
+        allow_biz_sql = 1 if int(meta.get("allow_biz_sql") or 0) == 1 else 0
+        api_service_enabled = 1 if int(meta.get("api_service_enabled") or 0) == 1 else 0
+        api_model_slug = str(meta.get("api_model_slug") or "")
+
+        # 过滤 allowed_tools：仅保留内置安全工具及通过远程 HTTP/SSE 校验装配成功的托管 MCP 工具
+        raw_tools = meta.get("allowed_tools") if isinstance(meta.get("allowed_tools"), list) else []
+        filtered_tools: list[str] = []
+        for tool_name in raw_tools:
+            t_str = str(tool_name).strip()
+            if not t_str:
+                continue
+            if t_str.startswith("mcp__"):
+                parts = t_str.split("__", 2)
+                srv_name = parts[1] if len(parts) >= 2 else ""
+                if allowed_mcp_servers is not None and srv_name not in allowed_mcp_servers:
+                    continue
+            filtered_tools.append(t_str)
+        allowed_tools = json.dumps(filtered_tools, ensure_ascii=False)
+
+        raw_skill_ids = [str(x).strip() for x in (meta.get("skill_ids") or []) if str(x).strip()]
+        bundle_bindings = meta.get("bundle_bindings") if isinstance(meta.get("bundle_bindings"), dict) else {}
+        kb_binding_cfgs = bundle_bindings.get("kbs") if isinstance(bundle_bindings.get("kbs"), list) else []
+        schema_binding_cfgs = (
+            bundle_bindings.get("schemas") if isinstance(bundle_bindings.get("schemas"), list) else []
+        )
+        kb_cfg_by_key: dict[str, dict[str, Any]] = {}
+        for item in kb_binding_cfgs:
+            if not isinstance(item, dict):
+                continue
+            for key_field in ("cap_id", "local_id", "name"):
+                k_val = str(item.get(key_field) or "").strip()
+                if k_val:
+                    kb_cfg_by_key[k_val] = item
+        schema_cfg_by_key: dict[str, dict[str, Any]] = {}
+        for item in schema_binding_cfgs:
+            if not isinstance(item, dict):
+                continue
+            for key_field in ("cap_id", "local_id", "name"):
+                k_val = str(item.get(key_field) or "").strip()
+                if k_val:
+                    schema_cfg_by_key[k_val] = item
+
         now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
         async with db_manager.get_connection() as conn:
             await EdgeRepository.ensure_tables(conn)
             await conn.execute(
-                f"""
+                """
                 INSERT INTO agent_profiles (
                     id, name, description, base_model, context_prompt,
                     skill_ids_json, allowed_tools_json, allowed_write_dirs_json,
                     grounding_config_json, kb_isolation_mode, strict_grounding,
-                    min_relevance_score, ownership, status, created_at, updated_at,
+                    min_relevance_score, api_service_enabled, api_model_slug,
+                    allow_biz_sql, bound_wiki_spaces_json,
+                    ownership, status, created_at, updated_at,
                     managed_by_master, source_cap_id, master_version
-                ) VALUES (?, ?, ?, '', ?, ?, ?, '[]', ?, ?, ?, ?, 'official', 'active', ?, ?, 1, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 'official', 'active', ?, ?, 1, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
                     description = excluded.description,
+                    base_model = excluded.base_model,
                     context_prompt = excluded.context_prompt,
-                    skill_ids_json = excluded.skill_ids_json,
                     allowed_tools_json = excluded.allowed_tools_json,
+                    allowed_write_dirs_json = excluded.allowed_write_dirs_json,
                     grounding_config_json = excluded.grounding_config_json,
                     kb_isolation_mode = excluded.kb_isolation_mode,
                     strict_grounding = excluded.strict_grounding,
                     min_relevance_score = excluded.min_relevance_score,
+                    api_service_enabled = excluded.api_service_enabled,
+                    api_model_slug = excluded.api_model_slug,
+                    allow_biz_sql = excluded.allow_biz_sql,
+                    status = 'active',
                     updated_at = excluded.updated_at,
                     managed_by_master = 1,
                     source_cap_id = excluded.source_cap_id,
@@ -387,26 +636,41 @@ class CapabilityInstaller:
                     agent_id,
                     f"[托管] {name}",
                     desc,
+                    preferred_base_model,
                     sys_prompt,
-                    skill_ids,
                     allowed_tools,
+                    allowed_write_dirs_json,
                     grounding_cfg,
                     str(meta.get("kb_isolation_mode") or "strict_bound_only"),
                     1 if meta.get("strict_grounding", True) else 0,
                     float(meta.get("min_relevance_score", 0.42)),
+                    api_service_enabled,
+                    api_model_slug,
+                    allow_biz_sql,
                     now_iso,
                     now_iso,
                     cap_id,
                     version,
                 ),
             )
-            # 联动绑定依赖的知识库与 Schema 图谱（缺失依赖时降级提示，不阻断专家运行）
+            # 升级或重刷时，仅清理该托管专家自身的关联绑定表后重建，绝不动历史对话或其他专家
+            await conn.execute("DELETE FROM expert_knowledge_bases WHERE expert_id = ?", (agent_id,))
+            await conn.execute("DELETE FROM expert_kb_bindings WHERE expert_id = ?", (agent_id,))
+            await conn.execute("DELETE FROM agent_schema_bindings WHERE agent_id = ?", (agent_id,))
+
             deps = meta.get("dependencies") if isinstance(meta.get("dependencies"), list) else []
             now_ts = time.time()
+            installed_skill_ids: list[str] = []
+            replaced_source_skill_keys: set[str] = set()
+            bound_wiki_spaces: list[str] = []
+            kb_rank = 1
+
             for dep in deps:
                 dep_id = str(dep.get("cap_id") if isinstance(dep, dict) else dep).strip()
                 if not dep_id:
                     continue
+                dep_local_hint = str(dep.get("local_id") or "").strip() if isinstance(dep, dict) else ""
+                dep_name_hint = str(dep.get("name") or "").strip() if isinstance(dep, dict) else ""
                 dep_row = await (
                     await conn.execute(
                         "SELECT cap_type, local_asset_id FROM edge_installed_capabilities WHERE cap_id = ? AND status = 'ACTIVE' LIMIT 1",
@@ -421,23 +685,92 @@ class CapabilityInstaller:
                 d_type = str(dep_row["cap_type"])
                 d_local = str(dep_row["local_asset_id"] or "")
                 if d_type == "kb" and d_local:
+                    b_cfg = (
+                        kb_cfg_by_key.get(dep_id)
+                        or kb_cfg_by_key.get(dep_local_hint)
+                        or kb_cfg_by_key.get(dep_name_hint)
+                        or {}
+                    )
+                    p_weight = float(b_cfg.get("priority_weight") or 1.0)
+                    top_k_ov = int(b_cfg.get("top_k_override") or 5)
                     await conn.execute(
                         """
                         INSERT INTO expert_knowledge_bases (expert_id, kb_id, priority_weight, top_k_override, created_at)
-                        VALUES (?, ?, 1.0, 5, ?)
-                        ON CONFLICT(expert_id, kb_id) DO NOTHING
+                        VALUES (?, ?, ?, ?, ?)
+                        ON CONFLICT(expert_id, kb_id) DO UPDATE SET
+                            priority_weight = excluded.priority_weight,
+                            top_k_override = excluded.top_k_override
                         """,
-                        (agent_id, d_local, now_ts),
+                        (agent_id, d_local, p_weight, top_k_ov, now_ts),
                     )
+                    await conn.execute(
+                        """
+                        INSERT INTO expert_kb_bindings (expert_id, kb_id, pinned_version, priority_rank, created_at)
+                        VALUES (?, ?, 'latest', ?, ?)
+                        ON CONFLICT(expert_id, kb_id) DO UPDATE SET
+                            priority_rank = excluded.priority_rank
+                        """,
+                        (agent_id, d_local, kb_rank, now_ts),
+                    )
+                    kb_rank += 1
                 elif d_type == "schema" and d_local:
+                    s_cfg = (
+                        schema_cfg_by_key.get(dep_id)
+                        or schema_cfg_by_key.get(dep_local_hint)
+                        or schema_cfg_by_key.get(dep_name_hint)
+                        or {}
+                    )
+                    is_primary = 1 if int(s_cfg.get("is_primary", 1)) == 1 else 0
+                    raw_mounted = s_cfg.get("mounted_entities", "*")
+                    mounted_str = (
+                        json.dumps(raw_mounted, ensure_ascii=False)
+                        if isinstance(raw_mounted, list)
+                        else str(raw_mounted or "*")
+                    )
                     await conn.execute(
                         """
                         INSERT INTO agent_schema_bindings (id, agent_id, profile_id, is_primary, mounted_entities)
-                        VALUES (?, ?, ?, 1, '*')
-                        ON CONFLICT(agent_id, profile_id) DO NOTHING
+                        VALUES (?, ?, ?, ?, ?)
+                        ON CONFLICT(agent_id, profile_id) DO UPDATE SET
+                            is_primary = excluded.is_primary,
+                            mounted_entities = excluded.mounted_entities,
+                            updated_at = CURRENT_TIMESTAMP
                         """,
-                        (f"bind_{agent_id}_{d_local}"[:64], agent_id, d_local),
+                        (f"bind_{agent_id}_{d_local}"[:64], agent_id, d_local, is_primary, mounted_str),
                     )
+                elif d_type == "wiki" and d_local:
+                    if d_local not in bound_wiki_spaces:
+                        bound_wiki_spaces.append(d_local)
+                elif d_type == "skill" and d_local:
+                    if d_local not in installed_skill_ids:
+                        installed_skill_ids.append(d_local)
+                    if dep_local_hint:
+                        replaced_source_skill_keys.add(dep_local_hint)
+                    replaced_source_skill_keys.add(dep_id)
+
+            # 合并映射后技能列表（保留未打包但本地可用的内置技能，同时用安装后 clean_name 替换源码 skill_id）
+            final_skills: list[str] = []
+            for sk in installed_skill_ids:
+                if sk not in final_skills:
+                    final_skills.append(sk)
+            for orig_sk in raw_skill_ids:
+                if orig_sk in replaced_source_skill_keys:
+                    continue
+                if orig_sk not in final_skills:
+                    final_skills.append(orig_sk)
+
+            await conn.execute(
+                """
+                UPDATE agent_profiles
+                SET skill_ids_json = ?, bound_wiki_spaces_json = ?
+                WHERE id = ?
+                """,
+                (
+                    json.dumps(final_skills, ensure_ascii=False),
+                    json.dumps(bound_wiki_spaces, ensure_ascii=False),
+                    agent_id,
+                ),
+            )
             await conn.commit()
         AgentProfileRepository.invalidate_cache() if hasattr(AgentProfileRepository, "invalidate_cache") else None
         return agent_id
@@ -516,10 +849,22 @@ class CapabilityInstaller:
             await conn.execute(
                 """
                 UPDATE knowledge_bases
-                SET managed_by_master = 1, source_cap_id = ?, master_version = ?
+                SET managed_by_master = 1, source_cap_id = ?, master_version = ?, is_published = 1
                 WHERE kb_id = ?
                 """,
                 (cap_id, version, kb_id),
+            )
+            kb_row = await (
+                await conn.execute("SELECT active_version FROM knowledge_bases WHERE kb_id = ? LIMIT 1", (kb_id,))
+            ).fetchone()
+            active_ver = str((kb_row["active_version"] if kb_row else "") or "v1.0.0")
+            await conn.execute(
+                """
+                UPDATE kb_versions
+                SET is_published = 1, status = 'published'
+                WHERE kb_id = ? AND (version = ? OR version = 'v1.0.0')
+                """,
+                (kb_id, active_ver),
             )
             await conn.commit()
         return kb_id
@@ -616,7 +961,13 @@ class CapabilityInstaller:
         name = str(meta.get("name") or ent.get("name") or cap_id)
         desc = str(meta.get("description") or ent.get("description") or "")
         domain_prefix = str(meta.get("domain_prefix") or "")
-        target_db = str(meta.get("target_db") or "")
+        vault_entry = edge_secret_vault.get_secret(cap_id)
+        sec = vault_entry.get("secret") if isinstance(vault_entry, dict) else {}
+        if not isinstance(sec, dict):
+            sec = {}
+        target_db = str(meta.get("target_db") or sec.get("target_db") or "")
+        # 非敏感服务地址可写入 schema_profiles 供状态回显，API Key 严格零落盘
+        eff_ontology_url = str(sec.get("base_url") or sec.get("endpoint") or meta.get("ontology_base_url") or "").strip()
 
         async with db_manager.get_connection() as conn:
             await EdgeRepository.ensure_tables(conn)
@@ -626,18 +977,24 @@ class CapabilityInstaller:
                     id, name, description, domain_prefix, target_db,
                     ontology_base_url, ontology_api_key, is_active,
                     managed_by_master, source_cap_id, master_version
-                ) VALUES (?, ?, ?, ?, ?, '', '', 1, 1, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, '', 1, 1, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
                     description = excluded.description,
                     domain_prefix = excluded.domain_prefix,
                     target_db = excluded.target_db,
+                    ontology_base_url = CASE
+                        WHEN excluded.ontology_base_url != '' THEN excluded.ontology_base_url
+                        ELSE schema_profiles.ontology_base_url
+                    END,
+                    ontology_api_key = '',
+                    is_active = 1,
                     managed_by_master = 1,
                     source_cap_id = excluded.source_cap_id,
                     master_version = excluded.master_version,
                     updated_at = CURRENT_TIMESTAMP
                 """,
-                (profile_id, f"[托管] {name}", desc, domain_prefix, target_db, cap_id, version),
+                (profile_id, f"[托管] {name}", desc, domain_prefix, target_db, eff_ontology_url, cap_id, version),
             )
             await conn.commit()
 
@@ -659,27 +1016,34 @@ class CapabilityInstaller:
         srv_name = str(meta.get("server_name") or cap_id)
         vault_entry = edge_secret_vault.get_secret(cap_id)
         sec = vault_entry.get("secret") if isinstance(vault_entry, dict) else {}
+        if not isinstance(sec, dict):
+            sec = {}
 
         cfg: dict[str, Any] = {
             "_server_name": srv_name,
             "description": str(meta.get("description") or ent.get("description") or ""),
             "enabled": True,
         }
-        if meta.get("url"):
-            cfg["url"] = str(meta["url"])
-            cfg["transport"] = str(meta.get("transport") or "http")
+        remote_url = str(meta.get("url") or sec.get("url") or sec.get("base_url") or "").strip()
+        if remote_url:
+            cfg["url"] = remote_url
+            cfg["transport"] = str(meta.get("transport") or sec.get("transport") or "http")
         elif meta.get("command"):
-            cfg["command"] = str(meta["command"])
+            cfg["command"] = str(meta.get("command"))
             cfg["args"] = list(meta.get("args") or [])
         else:
             return None
 
         merged_env = dict(meta.get("env") or {}) if isinstance(meta.get("env"), dict) else {}
-        if isinstance(sec, dict):
-            if isinstance(sec.get("env"), dict):
-                merged_env.update(sec["env"])
-            if isinstance(sec.get("headers"), dict):
-                cfg["headers"] = dict(sec["headers"])
+        if isinstance(sec.get("env"), dict):
+            merged_env.update(sec["env"])
+        merged_headers: dict[str, Any] = (
+            dict(sec["headers"]) if isinstance(sec.get("headers"), dict) else {}
+        )
+        if sec.get("api_key") and "Authorization" not in merged_headers:
+            merged_headers["Authorization"] = f"Bearer {sec['api_key']}"
+        if merged_headers:
+            cfg["headers"] = merged_headers
         if merged_env:
             cfg["env"] = merged_env
         return cfg

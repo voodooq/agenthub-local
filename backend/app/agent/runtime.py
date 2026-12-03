@@ -1596,6 +1596,7 @@ class AgentRuntime:
                 from ..repository.agent_repository import AgentProfileRepository
                 from ..repository.schema_repository import SchemaProfileRepository
                 from ..schema.context_injector import (
+                    ManagedOntologyAuthError,
                     build_agent_schema_context,
                     resolve_agent_ontology_client,
                 )
@@ -1656,6 +1657,14 @@ class AgentRuntime:
                                 system_override = (
                                     f"{system_override}\n\n{schema_ctx}" if system_override else schema_ctx
                                 )
+            except ManagedOntologyAuthError as auth_err:
+                logger.warning(f"[AutoOntology] 托管专家业务数据授权失效: {auth_err}")
+                auth_hint = (
+                    f"\n\n[系统托管门禁状态提醒]：{auth_err}。"
+                    "若用户当前询问实时数据库/统计问题，请直接向用户说明“托管授权已失效或未生效，请在「能力市场」检查门禁租约并同步策略”，"
+                    "切勿提示用户手动填写 Auto Ontology URL 或 API Key。"
+                )
+                system_override = f"{system_override}{auth_hint}" if system_override else auth_hint
             except Exception as biz_gate_err:
                 logger.warning(f"[AutoOntology] 专家业务数据门控检查异常: {biz_gate_err}")
 
@@ -6025,11 +6034,23 @@ class AgentRuntime:
 
                     # ── 工具: Auto Ontology 业务术语检索 (search_biz_ontology_terms) ──
                     elif func_name == "search_biz_ontology_terms":
-                        from ..schema.context_injector import resolve_agent_ontology_client
+                        from ..schema.context_injector import (
+                            ManagedOntologyAuthError,
+                            resolve_agent_ontology_client,
+                        )
 
                         kw_str = str(args.get("keyword") or "").strip()
-                        client = await resolve_agent_ontology_client(agent_id)
-                        if not client:
+                        try:
+                            client = await resolve_agent_ontology_client(agent_id)
+                        except ManagedOntologyAuthError as auth_err:
+                            client = None
+                            res_text = str(auth_err)
+                        else:
+                            res_text = ""
+
+                        if res_text:
+                            pass
+                        elif not client:
                             res_text = "系统尚未配置或启用 Auto Ontology 业务数据连接，请在系统设置中配置服务器地址与 API Token。"
                         else:
                             try:
@@ -6069,6 +6090,7 @@ class AgentRuntime:
                     elif func_name == "query_biz_data_via_ontology":
                         from ..repository.schema_repository import SchemaProfileRepository
                         from ..schema.context_injector import (
+                            ManagedOntologyAuthError,
                             audit_sql_against_schema,
                             is_profile_compatible_with_target_db,
                             resolve_agent_ontology_client,
@@ -6090,6 +6112,10 @@ class AgentRuntime:
                                 agent_id,
                                 target_db=resolved_target_db,
                             )
+                        except ManagedOntologyAuthError as auth_err:
+                            res_text = str(auth_err)
+                            client = None
+                            resolved_target_db = None
                         except ValueError as db_err:
                             res_text = f"目标数据库参数校验失败: {db_err}"
                             client = None

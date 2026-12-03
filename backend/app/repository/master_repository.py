@@ -86,6 +86,9 @@ class MasterRepository:
                 published_version         TEXT NOT NULL DEFAULT '',
                 latest_draft_version      TEXT NOT NULL DEFAULT '',
                 readonly_vault_ref        TEXT NOT NULL DEFAULT '',
+                owner_node_id             TEXT NOT NULL DEFAULT '',
+                catalog_visibility        TEXT NOT NULL DEFAULT 'PUBLIC',
+                bundle_summary_json       TEXT NOT NULL DEFAULT '{}',
                 status                    TEXT NOT NULL DEFAULT 'DRAFT',
                 created_at                REAL NOT NULL,
                 updated_at                REAL NOT NULL
@@ -258,6 +261,8 @@ class MasterRepository:
             ],
             "master_capabilities": [
                 ("owner_node_id", "TEXT NOT NULL DEFAULT ''"),
+                ("catalog_visibility", "TEXT NOT NULL DEFAULT 'PUBLIC'"),
+                ("bundle_summary_json", "TEXT NOT NULL DEFAULT '{}'"),
             ],
             "master_capability_versions": [
                 ("artifact_size_bytes", "INTEGER NOT NULL DEFAULT 0"),
@@ -782,9 +787,13 @@ class MasterRepository:
         change_log: str,
         owner_node_id: str = "",
         artifact_size_bytes: int = 0,
+        catalog_visibility: str = "PUBLIC",
+        bundle_summary_json: str = "{}",
     ) -> dict[str, Any]:
         now = time.time()
         ver_id = f"cver_{uuid.uuid4().hex[:12]}"
+        eff_visibility = "BUNDLED_ONLY" if str(catalog_visibility or "").upper() == "BUNDLED_ONLY" else "PUBLIC"
+        eff_bundle_summary = bundle_summary_json or "{}"
         async with db_manager.get_connection() as conn:
             await MasterRepository.ensure_tables(conn)
             await conn.execute(
@@ -792,8 +801,9 @@ class MasterRepository:
                 INSERT INTO master_capabilities (
                     cap_id, cap_type, name, domain, description,
                     published_version, latest_draft_version, readonly_vault_ref,
-                    owner_node_id, status, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, 'DRAFT', ?, ?)
+                    owner_node_id, catalog_visibility, bundle_summary_json,
+                    status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, 'DRAFT', ?, ?)
                 """,
                 (
                     cap_id,
@@ -804,6 +814,8 @@ class MasterRepository:
                     version,
                     readonly_vault_ref,
                     owner_node_id,
+                    eff_visibility,
+                    eff_bundle_summary,
                     now,
                     now,
                 ),
@@ -918,6 +930,48 @@ class MasterRepository:
             )
             await conn.commit()
         return await MasterRepository.get_capability_version(cap_id, version) or {}
+
+    @staticmethod
+    async def update_capability_bundle_meta(
+        cap_id: str,
+        *,
+        catalog_visibility: str | None = None,
+        bundle_summary_json: str | None = None,
+    ) -> None:
+        """更新能力目录可见性（已有 PUBLIC 永不降级）及服务包摘要。"""
+        async with db_manager.get_connection() as conn:
+            await MasterRepository.ensure_tables(conn)
+            if catalog_visibility is not None:
+                req_vis = (
+                    "BUNDLED_ONLY"
+                    if str(catalog_visibility or "").upper() == "BUNDLED_ONLY"
+                    else "PUBLIC"
+                )
+                if req_vis == "PUBLIC":
+                    await conn.execute(
+                        "UPDATE master_capabilities SET catalog_visibility = 'PUBLIC', updated_at = ? WHERE cap_id = ?",
+                        (time.time(), cap_id),
+                    )
+                else:
+                    # 硬约束：已独立公开发布为 PUBLIC 的能力不得被父专家打包降级为 BUNDLED_ONLY
+                    await conn.execute(
+                        """
+                        UPDATE master_capabilities
+                        SET catalog_visibility = CASE
+                                WHEN COALESCE(catalog_visibility, 'PUBLIC') = 'PUBLIC' THEN 'PUBLIC'
+                                ELSE 'BUNDLED_ONLY'
+                            END,
+                            updated_at = ?
+                        WHERE cap_id = ?
+                        """,
+                        (time.time(), cap_id),
+                    )
+            if bundle_summary_json is not None and bundle_summary_json.strip():
+                await conn.execute(
+                    "UPDATE master_capabilities SET bundle_summary_json = ?, updated_at = ? WHERE cap_id = ?",
+                    (bundle_summary_json, time.time(), cap_id),
+                )
+            await conn.commit()
 
     @staticmethod
     async def get_capability(cap_id: str) -> dict[str, Any] | None:
@@ -1231,17 +1285,24 @@ class MasterRepository:
         }
 
     @staticmethod
-    async def list_published_catalog_for_domains(domains: list[str]) -> list[dict[str, Any]]:
+    async def list_published_catalog_for_domains(
+        domains: list[str],
+        include_bundled: bool = False,
+    ) -> list[dict[str, Any]]:
         async with db_manager.get_connection() as conn:
             await MasterRepository.ensure_tables(conn)
+            visibility_clause = "" if include_bundled else "AND COALESCE(c.catalog_visibility, 'PUBLIC') != 'BUNDLED_ONLY'"
             cur = await conn.execute(
-                """
+                f"""
                 SELECT c.cap_id, c.cap_type, c.name, c.domain, c.description, c.published_version,
+                       COALESCE(c.catalog_visibility, 'PUBLIC') AS catalog_visibility,
+                       COALESCE(c.bundle_summary_json, '{{}}') AS bundle_summary_json,
                        v.oss_object_key, v.artifact_sha256, v.sanitized_meta_json, v.published_at
                 FROM master_capabilities c
                 JOIN master_capability_versions v
                   ON c.cap_id = v.cap_id AND c.published_version = v.version
                 WHERE c.status = 'PUBLISHED' AND v.status = 'PUBLISHED' AND v.test_passed = 1
+                  {visibility_clause}
                 ORDER BY c.updated_at DESC
                 """
             )

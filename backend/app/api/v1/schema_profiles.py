@@ -106,11 +106,34 @@ class SaveAgentBindingsRequest(BaseModel):
     bindings: list[AgentBindingItem] = Field(default_factory=list)
 
 
+def _attach_managed_vault_status(profile: dict[str, Any]) -> dict[str, Any]:
+    """为托管 Schema Profile 补充内存 Vault 租约状态（绝不泄露任何 API Key 明文）。"""
+    if int(profile.get("managed_by_master") or 0) == 1 and profile.get("source_cap_id"):
+        from ...service.edge.policy_guard import edge_secret_vault
+
+        entry = edge_secret_vault.get_secret(str(profile["source_cap_id"]))
+        sec = entry.get("secret") if isinstance(entry, dict) else None
+        ready = bool(
+            isinstance(sec, dict)
+            and str(sec.get("base_url") or sec.get("endpoint") or "").strip()
+            and str(sec.get("api_key") or sec.get("token") or "").strip()
+        )
+        profile["managed_vault_ready"] = ready
+        if ready and isinstance(sec, dict):
+            profile["ontology_base_url"] = str(
+                profile.get("ontology_base_url") or sec.get("base_url") or sec.get("endpoint") or ""
+            )
+            profile["ontology_api_key_masked"] = "managed_vault://***"
+    else:
+        profile["managed_vault_ready"] = False
+    return profile
+
+
 @router.get("/profiles")
 async def list_schema_profiles() -> dict[str, Any]:
     """获取所有数据结构定义空间列表。"""
     profiles = await SchemaProfileRepository.list_profiles(masked=True)
-    return {"success": True, "data": profiles}
+    return {"success": True, "data": [_attach_managed_vault_status(p) for p in profiles]}
 
 
 @router.post("/profiles")
@@ -138,7 +161,7 @@ async def get_schema_profile(profile_id: str) -> dict[str, Any]:
     profile = await SchemaProfileRepository.get_profile(profile_id, masked=True)
     if not profile:
         raise HTTPException(status_code=404, detail="Schema Profile 不存在")
-    return {"success": True, "data": profile}
+    return {"success": True, "data": _attach_managed_vault_status(profile)}
 
 
 @router.put("/profiles/{profile_id}")

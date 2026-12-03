@@ -259,6 +259,41 @@ def _sha256_file(path: Path) -> str:
     return hasher.hexdigest().lower()
 
 
+def sanitize_relative_write_dirs(raw_dirs: list[Any] | None) -> list[str]:
+    """仅保留相对工作区子目录，过滤任何盘符/绝对路径与 '..' 目录穿越路径。"""
+    if not raw_dirs:
+        return []
+    safe_dirs: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_dirs:
+        item = str(raw or "").strip().replace("\\", "/")
+        if not item:
+            continue
+        # 拒绝绝对路径、Windows 盘符 (C:/...)、UNC (//...)、波浪号 (~) 与含 .. 穿越段
+        if item.startswith(("/", "~")) or re.match(r"^[A-Za-z]:", item):
+            continue
+        parts = [p for p in item.split("/") if p and p != "."]
+        if not parts or any(p == ".." for p in parts):
+            continue
+        normalized = "/".join(parts)
+        if normalized not in seen:
+            seen.add(normalized)
+            safe_dirs.append(normalized)
+    return safe_dirs
+
+
+def is_remote_http_mcp_config(cfg: dict[str, Any] | None) -> bool:
+    """判定 MCP 配置是否为可安全随专家下发的远程 HTTP/SSE 服务（严禁本地 STDIO 命令）。"""
+    if not isinstance(cfg, dict):
+        return False
+    url = str(cfg.get("url") or "").strip()
+    command = str(cfg.get("command") or "").strip()
+    transport = str(cfg.get("transport") or "").strip().lower()
+    if command or transport == "stdio":
+        return False
+    return url.startswith(("http://", "https://"))
+
+
 class EdgeAssetPackager:
     """开发端本地功能资产盘点、依赖解析、安全打包与脱敏扫描器。"""
 
@@ -281,10 +316,32 @@ class EdgeAssetPackager:
         except Exception as exc:
             logger.debug(f"[AssetPackager] 扫描技能列表跳过: {exc}")
 
+        # 预索引可发布的远程 HTTP/SSE MCP 服务（严禁将本地 STDIO 命令服务随专家静默捆绑下发）
+        publishable_http_mcp_by_name: dict[str, dict[str, Any]] = {}
+        try:
+            from ...extensions.mcp_manager import extract_mcp_servers_map, mcp_manager
+
+            cfg = mcp_manager.load_config()
+            for srv_name, srv_cfg in extract_mcp_servers_map(cfg).items():
+                if mcp_manager.is_managed_server(srv_name) or _is_builtin_mcp(srv_name, srv_cfg):
+                    continue
+                if is_remote_http_mcp_config(srv_cfg):
+                    publishable_http_mcp_by_name[srv_name] = srv_cfg
+        except Exception as exc:
+            logger.debug(f"[AssetPackager] 预索引远程 MCP 跳过: {exc}")
+
+        from ...repository.agent_repository import AgentProfileRepository
+
+        await AgentProfileRepository.ensure_initialized()
         async with db_manager.get_connection() as conn:
+            from ...repository.edge_repository import EdgeRepository
+
+            await EdgeRepository.ensure_tables(conn)
             # 1. 数字专家（过滤掉主控下发的只读托管专家及系统默认内置 official 专家）
             cur = await conn.execute(
-                "SELECT id, name, description, ownership, skill_ids_json, COALESCE(managed_by_master, 0) AS managed "
+                "SELECT id, name, description, ownership, skill_ids_json, allowed_tools_json, "
+                "bound_wiki_spaces_json, COALESCE(allow_biz_sql, 0) AS allow_biz_sql, "
+                "COALESCE(managed_by_master, 0) AS managed "
                 "FROM agent_profiles "
                 "WHERE COALESCE(managed_by_master, 0) = 0 AND COALESCE(ownership, 'custom') != 'official' "
                 "ORDER BY updated_at DESC"
@@ -292,7 +349,8 @@ class EdgeAssetPackager:
             experts = [dict(r) for r in await cur.fetchall()]
             for exp in experts:
                 exp_id = str(exp["id"])
-                deps: list[dict[str, str]] = []
+                deps: list[dict[str, Any]] = []
+                expert_has_secret = False
                 try:
                     skill_ids = json.loads(exp.get("skill_ids_json") or "[]")
                 except json.JSONDecodeError:
@@ -304,7 +362,7 @@ class EdgeAssetPackager:
                     sk_info = publishable_skills_by_name.get(clean_sid)
                     if _is_builtin_skill(clean_sid, skill_record=sk_info):
                         continue
-                    deps.append({"cap_type": "skill", "local_id": clean_sid, "name": clean_sid})
+                    deps.append({"cap_type": "skill", "local_id": clean_sid, "name": clean_sid, "has_secret": False})
 
                 kb_cur = await conn.execute(
                     """
@@ -320,12 +378,12 @@ class EdgeAssetPackager:
                 )
                 for kb_row in await kb_cur.fetchall():
                     deps.append(
-                        {"cap_type": "kb", "local_id": str(kb_row["kb_id"]), "name": str(kb_row["name"])}
+                        {"cap_type": "kb", "local_id": str(kb_row["kb_id"]), "name": str(kb_row["name"]), "has_secret": False}
                     )
 
                 sch_cur = await conn.execute(
                     """
-                    SELECT p.id, p.name
+                    SELECT p.id, p.name, p.target_db, p.ontology_base_url, p.ontology_api_key
                     FROM agent_schema_bindings b
                     JOIN schema_profiles p ON b.profile_id = p.id
                     WHERE b.agent_id = ? AND COALESCE(p.managed_by_master, 0) = 0
@@ -333,9 +391,78 @@ class EdgeAssetPackager:
                     (exp_id,),
                 )
                 for s_row in await sch_cur.fetchall():
-                    deps.append(
-                        {"cap_type": "schema", "local_id": str(s_row["id"]), "name": str(s_row["name"])}
+                    sch_has_sec = bool(
+                        str(s_row["ontology_base_url"] or "").strip()
+                        or str(s_row["ontology_api_key"] or "").strip()
                     )
+                    if sch_has_sec:
+                        expert_has_secret = True
+                    deps.append(
+                        {
+                            "cap_type": "schema",
+                            "local_id": str(s_row["id"]),
+                            "name": str(s_row["name"]),
+                            "domain": str(s_row["target_db"] or "general"),
+                            "has_secret": sch_has_sec,
+                        }
+                    )
+
+                # 扫描专家绑定的非托管 Wiki 空间
+                try:
+                    raw_wiki_ids = json.loads(exp.get("bound_wiki_spaces_json") or "[]")
+                except json.JSONDecodeError:
+                    raw_wiki_ids = []
+                if isinstance(raw_wiki_ids, list):
+                    for ws_id in raw_wiki_ids:
+                        clean_ws = str(ws_id).strip()
+                        if not clean_ws:
+                            continue
+                        ws_row = await (
+                            await conn.execute(
+                                "SELECT wiki_space_id, name FROM wiki_spaces "
+                                "WHERE wiki_space_id = ? AND COALESCE(managed_by_master, 0) = 0 LIMIT 1",
+                                (clean_ws,),
+                            )
+                        ).fetchone()
+                        if ws_row:
+                            deps.append(
+                                {
+                                    "cap_type": "wiki",
+                                    "local_id": str(ws_row["wiki_space_id"]),
+                                    "name": str(ws_row["name"]),
+                                    "has_secret": False,
+                                }
+                            )
+
+                # 从 allowed_tools 中识别绑定的远程 HTTP/SSE MCP 服务（严格跳过 STDIO 本地命令）
+                try:
+                    exp_tools = json.loads(exp.get("allowed_tools_json") or "[]")
+                except json.JSONDecodeError:
+                    exp_tools = []
+                seen_mcp_names: set[str] = set()
+                if isinstance(exp_tools, list):
+                    for tname in exp_tools:
+                        tstr = str(tname or "").strip()
+                        if not tstr.startswith("mcp__") or tstr.count("__") < 2:
+                            continue
+                        srv_name = tstr.split("__", 2)[1].strip()
+                        if not srv_name or srv_name in seen_mcp_names:
+                            continue
+                        srv_cfg = publishable_http_mcp_by_name.get(srv_name)
+                        if not srv_cfg:
+                            continue
+                        seen_mcp_names.add(srv_name)
+                        mcp_has_sec = bool(srv_cfg.get("headers") or srv_cfg.get("env"))
+                        if mcp_has_sec:
+                            expert_has_secret = True
+                        deps.append(
+                            {
+                                "cap_type": "mcp",
+                                "local_id": srv_name,
+                                "name": srv_name,
+                                "has_secret": mcp_has_sec,
+                            }
+                        )
 
                 assets.append(
                     {
@@ -345,7 +472,8 @@ class EdgeAssetPackager:
                         "domain": "general",
                         "description": str(exp.get("description") or ""),
                         "ownership": str(exp.get("ownership") or "custom"),
-                        "has_secret": False,
+                        "allow_biz_sql": int(exp.get("allow_biz_sql") or 0),
+                        "has_secret": expert_has_secret,
                         "dependencies": deps,
                     }
                 )
@@ -462,6 +590,15 @@ class EdgeAssetPackager:
         return assets
 
     @classmethod
+    async def resolve_expert_bundle_dependencies(cls, expert_id: str) -> list[dict[str, Any]]:
+        """自动解析数字专家关联的全部非内置配套依赖（Skill/KB/Schema/Wiki/远程HTTP MCP）。"""
+        assets = await cls.list_local_publishable_assets()
+        for item in assets:
+            if item.get("cap_type") == "expert" and item.get("local_id") == expert_id:
+                return list(item.get("dependencies") or [])
+        return []
+
+    @classmethod
     async def package_local_asset(
         cls,
         *,
@@ -470,6 +607,7 @@ class EdgeAssetPackager:
         version: str = "1.0.0",
         auto_sanitize: bool = False,
         include_secret: bool = False,
+        allow_global_ontology_fallback: bool = False,
         dependencies_override: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """将指定类型的本地资产脱敏打包并执行静态 Secret/PII Lint 扫描。"""
@@ -501,7 +639,9 @@ class EdgeAssetPackager:
             )
         elif cap_type == "schema":
             default_name, default_desc, sanitized_meta, text_map, readonly_conn_secret = await cls._package_schema(
-                local_id, include_secret=include_secret
+                local_id,
+                include_secret=include_secret,
+                allow_global_ontology_fallback=allow_global_ontology_fallback,
             )
         elif cap_type == "mcp":
             default_name, default_desc, sanitized_meta, text_map, readonly_conn_secret = cls._package_mcp(
@@ -577,17 +717,130 @@ class EdgeAssetPackager:
         sys_prompt = str(profile.get("context_prompt") or "")
         deps = list(dependencies_override or [])
 
+        # 安全红线：严禁将开发机绝对路径、Windows 盘符或 .. 越权目录同步到客户端，仅保留相对工作区子目录
+        safe_write_dirs = sanitize_relative_write_dirs(list(profile.get("allowed_write_dirs") or []))
+
+        # 提取完整的关联绑定详情（KB 权重、Schema 表白名单、Wiki 空间），供客户端 1:1 复原
+        kb_bindings: list[dict[str, Any]] = []
+        schema_bindings: list[dict[str, Any]] = []
+        wiki_bindings: list[dict[str, Any]] = []
+        from ...repository.agent_repository import AgentProfileRepository
+
+        await AgentProfileRepository.ensure_initialized()
+        async with db_manager.get_connection() as conn:
+            from ...repository.edge_repository import EdgeRepository
+
+            await EdgeRepository.ensure_tables(conn)
+            kb_rows = await (
+                await conn.execute(
+                    """
+                    SELECT ekb.kb_id, ekb.priority_weight, ekb.top_k_override, kb.name
+                    FROM expert_knowledge_bases ekb
+                    JOIN knowledge_bases kb ON ekb.kb_id = kb.kb_id
+                    WHERE ekb.expert_id = ? AND COALESCE(kb.managed_by_master, 0) = 0
+                    ORDER BY ekb.priority_weight DESC, ekb.created_at ASC
+                    """,
+                    (expert_id,),
+                )
+            ).fetchall()
+            seen_kbs: set[str] = set()
+            for r in kb_rows:
+                kid = str(r["kb_id"])
+                seen_kbs.add(kid)
+                kb_bindings.append(
+                    {
+                        "local_id": kid,
+                        "name": str(r["name"] or kid),
+                        "priority_weight": float(r["priority_weight"] or 1.0),
+                        "top_k_override": int(r["top_k_override"] or 5),
+                    }
+                )
+            legacy_kbs = await (
+                await conn.execute(
+                    """
+                    SELECT b.kb_id, b.priority_rank, kb.name
+                    FROM expert_kb_bindings b
+                    JOIN knowledge_bases kb ON b.kb_id = kb.kb_id
+                    WHERE b.expert_id = ? AND COALESCE(kb.managed_by_master, 0) = 0
+                    ORDER BY b.priority_rank ASC
+                    """,
+                    (expert_id,),
+                )
+            ).fetchall()
+            for r in legacy_kbs:
+                kid = str(r["kb_id"])
+                if kid in seen_kbs:
+                    continue
+                seen_kbs.add(kid)
+                kb_bindings.append(
+                    {
+                        "local_id": kid,
+                        "name": str(r["name"] or kid),
+                        "priority_weight": max(0.2, 1.0 / max(1, int(r["priority_rank"] or 1))),
+                        "top_k_override": 5,
+                    }
+                )
+
+            sch_rows = await (
+                await conn.execute(
+                    """
+                    SELECT b.profile_id, b.is_primary, b.mounted_entities, p.name, p.target_db
+                    FROM agent_schema_bindings b
+                    JOIN schema_profiles p ON b.profile_id = p.id
+                    WHERE b.agent_id = ? AND COALESCE(p.managed_by_master, 0) = 0
+                    """,
+                    (expert_id,),
+                )
+            ).fetchall()
+            for r in sch_rows:
+                schema_bindings.append(
+                    {
+                        "local_id": str(r["profile_id"]),
+                        "name": str(r["name"] or r["profile_id"]),
+                        "is_primary": int(r["is_primary"] if r["is_primary"] is not None else 1),
+                        "mounted_entities": str(r["mounted_entities"] or "*"),
+                        "target_db": str(r["target_db"] or ""),
+                    }
+                )
+
+            for ws_id in list(profile.get("bound_wiki_spaces") or []):
+                clean_ws = str(ws_id).strip()
+                if not clean_ws:
+                    continue
+                ws_row = await (
+                    await conn.execute(
+                        "SELECT wiki_space_id, name FROM wiki_spaces "
+                        "WHERE wiki_space_id = ? AND COALESCE(managed_by_master, 0) = 0 LIMIT 1",
+                        (clean_ws,),
+                    )
+                ).fetchone()
+                if ws_row:
+                    wiki_bindings.append(
+                        {"local_id": str(ws_row["wiki_space_id"]), "name": str(ws_row["name"] or clean_ws)}
+                    )
+
         meta = {
             "expert_id": expert_id,
             "name": name,
             "description": desc,
             "system_prompt": sys_prompt,
+            "preferred_base_model": str(profile.get("base_model") or ""),
             "skill_ids": list(profile.get("skill_ids") or []),
             "allowed_tools": list(profile.get("allowed_tools") or []),
+            "allowed_write_dirs": safe_write_dirs,
             "grounding_config": dict(profile.get("grounding_config") or {}),
             "kb_isolation_mode": str(profile.get("kb_isolation_mode") or "strict_bound_only"),
             "strict_grounding": bool(profile.get("strict_grounding", True)),
             "min_relevance_score": float(profile.get("min_relevance_score", 0.42)),
+            "allow_biz_sql": int(profile.get("allow_biz_sql") or 0),
+            "api_service_enabled": int(profile.get("api_service_enabled") or 0),
+            "api_model_slug": str(profile.get("api_model_slug") or ""),
+            "bound_wiki_spaces": [w["local_id"] for w in wiki_bindings],
+            "bundle_bindings": {
+                "kbs": kb_bindings,
+                "schemas": schema_bindings,
+                "wikis": wiki_bindings,
+            },
             "dependencies": deps,
         }
         text_map = {
@@ -778,6 +1031,7 @@ class EdgeAssetPackager:
         profile_id: str,
         *,
         include_secret: bool = False,
+        allow_global_ontology_fallback: bool = False,
     ) -> tuple[str, str, dict[str, Any], dict[str, str], dict[str, Any] | None]:
         from ...repository.schema_repository import SchemaProfileRepository
 
@@ -810,11 +1064,25 @@ class EdgeAssetPackager:
         secret: dict[str, Any] | None = None
         if include_secret:
             raw_prof = await SchemaProfileRepository.get_profile(profile_id, masked=False)
-            if raw_prof and (raw_prof.get("ontology_api_key") or raw_prof.get("ontology_base_url")):
+            eff_url = str((raw_prof or {}).get("ontology_base_url") or "").strip()
+            eff_key = str((raw_prof or {}).get("ontology_api_key") or "").strip()
+            eff_db = str((raw_prof or {}).get("target_db") or "").strip()
+            if (not eff_url or not eff_key) and allow_global_ontology_fallback:
+                try:
+                    from ...sql.auto_ontology_client import get_auto_ontology_config
+
+                    global_cfg = await get_auto_ontology_config(masked=False)
+                    if global_cfg.get("enabled"):
+                        eff_url = eff_url or str(global_cfg.get("base_url") or "").strip()
+                        eff_key = eff_key or str(global_cfg.get("api_key") or "").strip()
+                        eff_db = eff_db or str(global_cfg.get("target_db") or "").strip()
+                except Exception as exc:
+                    logger.debug(f"[AssetPackager] 读取全局 Ontology 兜底配置跳过: {exc}")
+            if eff_url or eff_key:
                 secret = {
-                    "base_url": str(raw_prof.get("ontology_base_url") or ""),
-                    "api_key": str(raw_prof.get("ontology_api_key") or ""),
-                    "target_db": str(raw_prof.get("target_db") or ""),
+                    "base_url": eff_url,
+                    "api_key": eff_key,
+                    "target_db": eff_db,
                 }
         return name, desc, meta, text_map, secret
 
