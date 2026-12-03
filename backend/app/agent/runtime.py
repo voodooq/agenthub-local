@@ -1723,10 +1723,24 @@ class AgentRuntime:
                 for ow_t in im_owner_tools:
                     if ow_t not in effective_allowed_tools:
                         effective_allowed_tools.append(ow_t)
+        from ..service.master.im_approval_executor import (
+            _MASTER_IM_TOOL_NAMES,
+            is_master_im_tools_allowed,
+        )
+
+        allow_master_im_tools = is_master_im_tools_allowed(
+            role=caller_identity.role,
+            caller_channel=caller_channel,
+            owner_mode=owner_mode,
+        )
         if allow_biz_sql_for_run and effective_allowed_tools is not None:
             for b_tool in biz_sql_tool_names:
                 if b_tool not in effective_allowed_tools:
                     effective_allowed_tools.append(b_tool)
+        if allow_master_im_tools and effective_allowed_tools is not None:
+            for m_tool in _MASTER_IM_TOOL_NAMES:
+                if m_tool not in effective_allowed_tools:
+                    effective_allowed_tools.append(m_tool)
 
         allowed_tools_set: set[str] | None = (
             {t.strip() for t in effective_allowed_tools if t.strip()}
@@ -1755,6 +1769,8 @@ class AgentRuntime:
 
             if not allow_biz_sql_for_run:
                 active_tools = [t for t in active_tools if t.get("name") not in biz_sql_tool_names]
+            if not allow_master_im_tools:
+                active_tools = [t for t in active_tools if t.get("name") not in _MASTER_IM_TOOL_NAMES]
             if caller_channel == "im_bot" and not owner_mode:
                 restricted_im_only = {
                     "run_remote_ssh_command",
@@ -5319,6 +5335,76 @@ class AgentRuntime:
                             "output": tool_output,
                             "compressed": compressed,
                         }
+
+                    # ── 工具: 主控审批与节点管控工具集（仅主控端 hq_admin + owner_mode 可用）──
+                    elif func_name in _MASTER_IM_TOOL_NAMES:
+                        if not allow_master_im_tools:
+                            tool_output = "Denied: 仅限主控端 hq_admin（且 IM 需开启主人模式）调用主控审批与节点管控工具。"
+                            yield {
+                                "type": "tool_end",
+                                "call_id": call_id,
+                                "name": func_name,
+                                "command": func_name,
+                                "reason": "权限边界拦截",
+                                "status": "denied",
+                                "output": tool_output,
+                                "compressed": f"[越权拦截 `{func_name}`]",
+                            }
+                        else:
+                            from ..service.master import im_approval_executor as master_im_exec
+
+                            yield {
+                                "type": "tool_start",
+                                "call_id": call_id,
+                                "name": func_name,
+                                "command": f"{func_name}({json.dumps(args, ensure_ascii=False)[:60]})",
+                                "reason": "执行主控审批或节点管控操作",
+                                "security": "L2_GUARDED" if func_name in ("manage_master_node", "review_master_capability_entitlement") else "SAFE",
+                            }
+                            if func_name == "list_master_approvals":
+                                exec_res = await master_im_exec.list_master_approvals(
+                                    node_keyword=str(args.get("node_keyword") or ""),
+                                    include_recent_nodes=bool(args.get("include_recent_nodes", True)),
+                                )
+                            elif func_name == "review_master_market_access":
+                                raw_scope = args.get("catalog_scope")
+                                exec_res = await master_im_exec.review_master_market_access(
+                                    target=str(args.get("target") or ""),
+                                    approved=bool(args.get("approved", True)),
+                                    catalog_scope=list(raw_scope) if isinstance(raw_scope, list) else None,
+                                    expires_days=int(args.get("expires_days") or 90),
+                                    review_note=str(args.get("review_note") or ""),
+                                    im_context=im_context,
+                                )
+                            elif func_name == "review_master_capability_entitlement":
+                                exec_res = await master_im_exec.review_master_capability_entitlement(
+                                    target=str(args.get("target") or ""),
+                                    cap_keyword=str(args.get("cap_keyword") or ""),
+                                    decision=str(args.get("decision") or "approve"),
+                                    expires_days=int(args.get("expires_days") or 365),
+                                    pin_version=bool(args.get("pin_version", False)),
+                                    reason=str(args.get("reason") or ""),
+                                    im_context=im_context,
+                                )
+                            else:
+                                exec_res = await master_im_exec.manage_master_node(
+                                    target=str(args.get("target") or ""),
+                                    action=str(args.get("action") or ""),
+                                    reason=str(args.get("reason") or ""),
+                                    im_context=im_context,
+                                )
+                            tool_output = json.dumps(exec_res, ensure_ascii=False, indent=2)
+                            is_paused = bool(exec_res.get("paused_for_approval") or exec_res.get("needs_disambiguation"))
+                            yield {
+                                "type": "tool_end",
+                                "call_id": call_id,
+                                "name": func_name,
+                                "command": func_name,
+                                "reason": "主控审批/管控操作",
+                                "status": "completed" if exec_res.get("ok") or is_paused else "denied",
+                                "output": tool_output,
+                                "compressed": f"[{func_name}: {str(exec_res.get('message') or '')[:45]}]",
+                            }
 
                     # ── 工具: 碎片收藏箱写入 (save_inbox_item) ──
                     elif func_name == "save_inbox_item":

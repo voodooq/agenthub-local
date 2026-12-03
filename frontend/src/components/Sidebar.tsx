@@ -176,6 +176,57 @@ export function Sidebar({
   const [filterQuery, setFilterQuery] = useState('');
   const filterInputRef = useRef<HTMLInputElement>(null);
   const sidebarRef = useRef<HTMLElement>(null);
+  const [edgeUpdateSummary, setEdgeUpdateSummary] = useState<{
+    pendingInstallCount: number;
+    updateAvailableCount: number;
+    updatableNames: string[];
+  }>({
+    pendingInstallCount: 0,
+    updateAvailableCount: 0,
+    updatableNames: [],
+  });
+
+  useEffect(() => {
+    if (!canEdgeClient) {
+      setEdgeUpdateSummary({ pendingInstallCount: 0, updateAvailableCount: 0, updatableNames: [] });
+      return;
+    }
+    let cancelled = false;
+    const refreshEdgeSummary = async () => {
+      try {
+        const res = await apiFetch('/api/v1/edge/status');
+        if (!res.ok || cancelled) return;
+        const json = await res.json().catch(() => ({}));
+        const d = json?.data || {};
+        if (cancelled) return;
+        const names = Array.isArray(d.updatable_capabilities)
+          ? d.updatable_capabilities
+              .slice(0, 3)
+              .map((c: { name?: string; cap_id?: string; installed_version?: string; target_version?: string }) =>
+                c.name
+                  ? `${c.name} (${c.installed_version ? `v${c.installed_version}→` : ''}v${c.target_version || ''})`
+                  : String(c.cap_id || '')
+              )
+              .filter(Boolean)
+          : [];
+        setEdgeUpdateSummary({
+          pendingInstallCount: Number(d.pending_install_count || 0),
+          updateAvailableCount: Number(d.update_available_count || 0),
+          updatableNames: names,
+        });
+      } catch {
+        // 静默忽略后台检查网络抖动
+      }
+    };
+    refreshEdgeSummary();
+    const timer = window.setInterval(refreshEdgeSummary, 45000);
+    window.addEventListener('agenthub:edge-status-changed', refreshEdgeSummary);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      window.removeEventListener('agenthub:edge-status-changed', refreshEdgeSummary);
+    };
+  }, [canEdgeClient]);
 
   // 当前激活工作区默认自动展开
   useEffect(() => {
@@ -388,12 +439,28 @@ export function Sidebar({
         : 'bg-emerald-500';
 
   // 快捷导航网格配置（统一克制语义色调）
+  const marketHasUpdates = edgeUpdateSummary.updateAvailableCount > 0;
+  const marketHasPending = edgeUpdateSummary.pendingInstallCount > 0;
+  const marketTooltip = marketHasUpdates
+    ? `发现 ${edgeUpdateSummary.updateAvailableCount} 项能力版本更新${
+        edgeUpdateSummary.updatableNames.length > 0 ? `：${edgeUpdateSummary.updatableNames.join('、')}` : ''
+      }，点击前往更新`
+    : marketHasPending
+      ? `您有 ${edgeUpdateSummary.pendingInstallCount} 项已审批能力待下载安装`
+      : canMasterControl && !canEdgeClient
+        ? '零信任主控审批与发布台'
+        : canMasterControl
+          ? '能力发布市场与零信任主控中枢 (混合模式)'
+          : '能力发布市场与远程协作';
+
   const secondaryHubs: {
     id: MainNavHub;
     label: string;
     title: string;
     icon: React.ReactNode;
     hasIndicator?: boolean;
+    badgeText?: string;
+    badgeTone?: 'update' | 'pending';
     spanFull?: boolean;
     onClick?: () => void;
   }[] = [
@@ -437,13 +504,15 @@ export function Sidebar({
     {
       id: 'market',
       label: canMasterControl && !canEdgeClient ? '主控中枢' : canMasterControl ? '能力与主控' : '能力市场',
-      title:
-        canMasterControl && !canEdgeClient
-          ? '零信任主控审批与发布台'
-          : canMasterControl
-            ? '能力发布市场与零信任主控中枢 (混合模式)'
-            : '能力发布市场与远程协作',
+      title: marketTooltip,
       icon: <ShieldCheck className="w-3.5 h-3.5 shrink-0" />,
+      hasIndicator: marketHasUpdates || marketHasPending,
+      badgeText: marketHasUpdates
+        ? `更新 ${edgeUpdateSummary.updateAvailableCount}`
+        : marketHasPending
+          ? `待装 ${edgeUpdateSummary.pendingInstallCount}`
+          : undefined,
+      badgeTone: marketHasUpdates ? 'update' : marketHasPending ? 'pending' : undefined,
       spanFull: true,
     },
   ];
@@ -584,7 +653,11 @@ export function Sidebar({
                 >
                   {hub.icon}
                   {hub.hasIndicator && (
-                    <span className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-[var(--sidebar-indicator)]" />
+                    <span
+                      className={`absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full ${
+                        hub.badgeTone === 'update' ? 'bg-amber-500 animate-pulse' : 'bg-[var(--sidebar-indicator)]'
+                      }`}
+                    />
                   )}
                 </button>
               );
@@ -617,16 +690,46 @@ export function Sidebar({
                     {hub.icon}
                     <span className="truncate">{hub.label}</span>
                   </span>
-                  {hub.hasIndicator && (
+                  {hub.badgeText ? (
                     <span
-                      className="w-1.5 h-1.5 rounded-full bg-[var(--sidebar-indicator)] shrink-0"
-                      title="后台调度守护就绪"
-                    />
+                      className={`px-1.5 py-0.5 rounded-full text-[9px] font-semibold shrink-0 flex items-center gap-1 ${
+                        hub.badgeTone === 'update'
+                          ? 'bg-amber-500/20 text-amber-500 border border-amber-500/40'
+                          : 'bg-sky-500/15 text-sky-500 border border-sky-500/30'
+                      }`}
+                      title={hub.title}
+                    >
+                      {hub.badgeTone === 'update' && (
+                        <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse" />
+                      )}
+                      <span>{hub.badgeText}</span>
+                    </span>
+                  ) : (
+                    hub.hasIndicator && (
+                      <span
+                        className="w-1.5 h-1.5 rounded-full bg-[var(--sidebar-indicator)] shrink-0"
+                        title="后台调度守护就绪"
+                      />
+                    )
                   )}
                 </button>
               );
             })}
           </div>
+        )}
+        {!isCollapsed && canEdgeClient && marketHasUpdates && activeNavHub !== 'market' && (
+          <button
+            type="button"
+            onClick={() => onSelectNavHub?.('market')}
+            className="w-full mt-1 px-2.5 py-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/15 text-amber-600 dark:text-amber-300 text-[10px] flex items-center justify-between gap-1.5 transition-colors text-left"
+            title={marketTooltip}
+          >
+            <span className="truncate font-medium">
+              发现 {edgeUpdateSummary.updateAvailableCount} 项能力更新
+              {edgeUpdateSummary.updatableNames[0] ? `：${edgeUpdateSummary.updatableNames[0]}` : ''}
+            </span>
+            <span className="shrink-0 font-semibold underline">更新</span>
+          </button>
         )}
       </div>
 

@@ -5,12 +5,64 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 import uuid
 from typing import Any
 
 from .db import db_manager
+
+_SEMVER_RE = re.compile(r"^\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?")
+
+
+def parse_semver_tuple(ver: str) -> tuple[int, int, int] | None:
+    """将宽松 SemVer（如 v1.0.2 / 1.0 / 1.0.0）解析为三元组，无法解析返回 None。"""
+    clean = str(ver or "").strip()
+    if not clean:
+        return None
+    m = _SEMVER_RE.match(clean)
+    if not m:
+        return None
+    return (
+        int(m.group(1)),
+        int(m.group(2) or 0),
+        int(m.group(3) or 0),
+    )
+
+
+def compare_semver(ver_a: str, ver_b: str) -> int:
+    """比较两个版本号大小：a > b 返回 1，a < b 返回 -1，相等或不可比时退化字符串比对。"""
+    ta = parse_semver_tuple(ver_a)
+    tb = parse_semver_tuple(ver_b)
+    if ta is not None and tb is not None:
+        return (ta > tb) - (ta < tb)
+    sa = str(ver_a or "").strip().lstrip("vV")
+    sb = str(ver_b or "").strip().lstrip("vV")
+    return (sa > sb) - (sa < sb)
+
+
+def bump_semver_patch(ver: str) -> str:
+    """将版本号规范递增补丁位（如 1.0.0 -> 1.0.1；空串返回 1.0.0）。"""
+    clean = str(ver or "").strip()
+    if not clean:
+        return "1.0.0"
+    tup = parse_semver_tuple(clean)
+    if tup is not None:
+        return f"{tup[0]}.{tup[1]}.{tup[2] + 1}"
+    return f"{clean.lstrip('vV')}.1"
+
+
+def max_semver(versions: list[str]) -> str:
+    """从一组版本号中选出最大 SemVer（全部为空则返回空字符串）。"""
+    best = ""
+    for raw in versions:
+        cand = str(raw or "").strip().lstrip("vV")
+        if not cand:
+            continue
+        if not best or compare_semver(cand, best) > 0:
+            best = cand
+    return best
 
 
 class MasterRepository:
@@ -1066,7 +1118,20 @@ class MasterRepository:
                     "open_feedbacks": fb_map.get(cid, 0),
                     "last_used_at": m.get("last_used_at"),
                 }
+                d["version_watermark"] = max_semver(
+                    [
+                        str(d.get("published_version") or ""),
+                        str(d.get("latest_draft_version") or ""),
+                        *[str(v.get("version") or "") for v in d["versions"]],
+                    ]
+                )
                 out.append(d)
+        watermarks = await MasterRepository.get_version_watermarks_map()
+        for item in out:
+            cid = str(item.get("cap_id") or "")
+            item["version_watermark"] = max_semver(
+                [str(item.get("version_watermark") or ""), watermarks.get(cid, "")]
+            )
         return out
 
     @staticmethod
@@ -1307,6 +1372,15 @@ class MasterRepository:
                     (cap_id,),
                 )
                 affected_nodes = [str(r["node_id"]) for r in await ent_cur.fetchall()]
+                # NOTE: 同步刷新停留在已删版本上的 ACTIVE 授权版本号，避免客户端继续请求不存在的包触发 404
+                await conn.execute(
+                    """
+                    UPDATE master_node_entitlements
+                    SET granted_version = ?, updated_at = ?
+                    WHERE cap_id = ? AND status = 'ACTIVE' AND granted_version = ?
+                    """,
+                    (next_published, now, cap_id, clean_ver),
+                )
                 for nid in affected_nodes:
                     await conn.execute(
                         "UPDATE master_client_nodes SET policy_version = policy_version + 1, updated_at = ? WHERE node_id = ?",
@@ -1323,6 +1397,114 @@ class MasterRepository:
             "affected_nodes": affected_nodes,
             "capability": cap_after,
         }
+
+    @staticmethod
+    async def get_version_watermarks_map() -> dict[str, str]:
+        """汇总全部能力（含曾删除版本与已删除能力）的历史最高 SemVer 水位线。"""
+        watermarks: dict[str, str] = {}
+
+        def _acc(cid: str, ver: str) -> None:
+            clean_cid = str(cid or "").strip()
+            clean_ver = str(ver or "").strip()
+            if not clean_cid or not clean_ver:
+                return
+            watermarks[clean_cid] = max_semver([watermarks.get(clean_cid, ""), clean_ver])
+
+        async with db_manager.get_connection() as conn:
+            await MasterRepository.ensure_tables(conn)
+            cur = await conn.execute(
+                "SELECT cap_id, published_version, latest_draft_version FROM master_capabilities"
+            )
+            for r in await cur.fetchall():
+                _acc(r["cap_id"], r["published_version"])
+                _acc(r["cap_id"], r["latest_draft_version"])
+
+            vcur = await conn.execute("SELECT cap_id, version FROM master_capability_versions")
+            for r in await vcur.fetchall():
+                _acc(r["cap_id"], r["version"])
+
+            ecur = await conn.execute(
+                "SELECT cap_id, granted_version FROM master_node_entitlements WHERE granted_version != ''"
+            )
+            for r in await ecur.fetchall():
+                _acc(r["cap_id"], r["granted_version"])
+
+            acur = await conn.execute(
+                """
+                SELECT summary_json FROM master_edge_audit_logs
+                WHERE event_type IN ('CAPABILITY_VERSION_DELETED', 'CAPABILITY_DELETED', 'CAPABILITY_PUBLISHED')
+                ORDER BY ingested_at DESC LIMIT 1000
+                """
+            )
+            for r in await acur.fetchall():
+                try:
+                    s = json.loads(r["summary_json"] or "{}")
+                except (json.JSONDecodeError, TypeError):
+                    continue
+                if isinstance(s, dict):
+                    cid = str(s.get("cap_id") or "")
+                    for field in ("version", "prev_published_version", "deleted_version", "published_version"):
+                        if s.get(field):
+                            _acc(cid, str(s.get(field)))
+        return watermarks
+
+    @staticmethod
+    async def get_capability_version_watermark(cap_id: str) -> str:
+        """获取指定能力（即使历史版本已被删除）的最高 SemVer 水位线。"""
+        m = await MasterRepository.get_version_watermarks_map()
+        return m.get(str(cap_id or "").strip(), "")
+
+    @staticmethod
+    async def list_orphaned_bundled_dependency_ids(parent_cap_id: str) -> list[str]:
+        """查找仅服务于当前能力、设为 BUNDLED_ONLY 且无其他能力引用的专属子依赖 cap_id。"""
+        async with db_manager.get_connection() as conn:
+            await MasterRepository.ensure_tables(conn)
+            vcur = await conn.execute(
+                "SELECT sanitized_meta_json FROM master_capability_versions WHERE cap_id = ?",
+                (parent_cap_id,),
+            )
+            cand_ids: set[str] = set()
+            for r in await vcur.fetchall():
+                try:
+                    meta = json.loads(r["sanitized_meta_json"] or "{}")
+                except (json.JSONDecodeError, TypeError):
+                    meta = {}
+                deps = meta.get("dependencies") if isinstance(meta, dict) else []
+                if isinstance(deps, list):
+                    for dep in deps:
+                        did = str(dep.get("cap_id") if isinstance(dep, dict) else dep).strip()
+                        if did and did != parent_cap_id:
+                            cand_ids.add(did)
+            if not cand_ids:
+                return []
+
+            other_refs: set[str] = set()
+            other_cur = await conn.execute(
+                "SELECT cap_id, sanitized_meta_json FROM master_capability_versions WHERE cap_id != ?",
+                (parent_cap_id,),
+            )
+            for r in await other_cur.fetchall():
+                try:
+                    meta = json.loads(r["sanitized_meta_json"] or "{}")
+                except (json.JSONDecodeError, TypeError):
+                    meta = {}
+                deps = meta.get("dependencies") if isinstance(meta, dict) else []
+                if isinstance(deps, list):
+                    for dep in deps:
+                        did = str(dep.get("cap_id") if isinstance(dep, dict) else dep).strip()
+                        if did:
+                            other_refs.add(did)
+
+            placeholders = ",".join("?" for _ in cand_ids)
+            bcur = await conn.execute(
+                f"""
+                SELECT cap_id FROM master_capabilities
+                WHERE cap_id IN ({placeholders})
+                  AND COALESCE(catalog_visibility, 'PUBLIC') = 'BUNDLED_ONLY'
+                """,
+                tuple(cand_ids),
+            )
+            return [str(r["cap_id"]) for r in await bcur.fetchall() if str(r["cap_id"]) not in other_refs]
 
     @staticmethod
     async def list_published_catalog_for_domains(
@@ -1368,6 +1550,16 @@ class MasterRepository:
         now = time.time()
         async with db_manager.get_connection() as conn:
             await MasterRepository.ensure_tables(conn)
+            prev_cur = await conn.execute(
+                "SELECT id, status, granted_version FROM master_node_entitlements WHERE node_id = ? AND cap_id = ? LIMIT 1",
+                (node_id, cap_id),
+            )
+            prev_row = await prev_cur.fetchone()
+            was_already_pending = bool(
+                prev_row
+                and str(prev_row["status"] or "") == "PENDING"
+                and str(prev_row["granted_version"] or "") == granted_version
+            )
             await conn.execute(
                 """
                 INSERT INTO master_node_entitlements (
@@ -1387,7 +1579,10 @@ class MasterRepository:
                 (node_id, cap_id),
             )
             row = await cur.fetchone()
-        return dict(row) if row else {}
+        res = dict(row) if row else {}
+        if res:
+            res["_was_already_pending"] = was_already_pending
+        return res
 
     @staticmethod
     async def list_entitlements(node_id: str | None = None, status: str | None = None) -> list[dict[str, Any]]:

@@ -19,6 +19,7 @@ from ...core.config import normalize_agenthub_role, settings
 from ...core.logging_config import logger
 from ...core.proxy_helper import build_master_httpx_kwargs, strip_proxy_from_httpx_kwargs
 from ...repository.edge_repository import EdgeRepository
+from ...repository.master_repository import bump_semver_patch, compare_semver, max_semver
 from ...schema.master_edge_schema import (
     EdgeCapabilityFeedbackRequest,
     LocalCapSubscribeRequest,
@@ -196,6 +197,129 @@ async def _post_or_get_master(
     return resp.json()
 
 
+def _summarize_local_entitlement_updates(
+    entitlements: list[dict[str, Any]] | None,
+    installed_rows: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    """基于本地有效 PolicyBundle 授权列表汇总待安装/可更新能力清单（零远程请求）。"""
+    from ...service.edge.capability_installer import capability_installer
+
+    ents = list(entitlements or [])
+    ent_map: dict[str, dict[str, Any]] = {
+        str(e.get("cap_id") or "").strip(): e
+        for e in ents
+        if str(e.get("cap_id") or "").strip()
+    }
+    inst_map: dict[str, dict[str, Any]] = {
+        str(r.get("cap_id") or "").strip(): r
+        for r in (installed_rows or [])
+        if str(r.get("status") or "") == "ACTIVE"
+    }
+    bundled_ids = capability_installer._collect_bundled_cap_ids(ents)
+
+    pending_install_count = 0
+    update_available_count = 0
+    updatable_capabilities: list[dict[str, Any]] = []
+
+    for cid, ent in ent_map.items():
+        # 若该能力属于某专家捆绑子组件，则归入顶层专家卡片统一检查与提醒
+        if cid in bundled_ids and str(ent.get("cap_type") or "") != "expert":
+            continue
+        target_ver = str(ent.get("version") or "").strip()
+        inst_row = inst_map.get(cid)
+        installed_ver = str(inst_row.get("installed_version") or "").strip() if inst_row else ""
+
+        if not inst_row:
+            pending_install_count += 1
+            continue
+
+        self_changed = bool(target_ver and installed_ver and installed_ver != target_ver)
+        dep_changed = False
+        meta = ent.get("sanitized_meta") if isinstance(ent.get("sanitized_meta"), dict) else {}
+        deps = meta.get("dependencies") if isinstance(meta.get("dependencies"), list) else []
+        for dep in deps:
+            dep_id = str(dep.get("cap_id") if isinstance(dep, dict) else dep).strip()
+            if not dep_id or dep_id == cid:
+                continue
+            dep_ent = ent_map.get(dep_id)
+            if not dep_ent:
+                continue
+            dep_target = str(dep_ent.get("version") or "").strip()
+            dep_inst = inst_map.get(dep_id)
+            dep_inst_ver = str(dep_inst.get("installed_version") or "").strip() if dep_inst else ""
+            if dep_target and dep_target != dep_inst_ver:
+                dep_changed = True
+                break
+
+        if self_changed or dep_changed:
+            pending_install_count += 1
+            update_available_count += 1
+            updatable_capabilities.append(
+                {
+                    "cap_id": cid,
+                    "name": str(ent.get("name") or cid),
+                    "cap_type": str(ent.get("cap_type") or ""),
+                    "installed_version": installed_ver,
+                    "target_version": target_ver or installed_ver,
+                }
+            )
+
+    return {
+        "pending_install_count": pending_install_count,
+        "update_available_count": update_available_count,
+        "updatable_capabilities": updatable_capabilities,
+    }
+
+
+async def _fetch_master_publisher_version_snapshot() -> dict[str, dict[str, str]]:
+    """尝试查询当前主控线上版本与全历史水位线（用于向导推荐递增版本号，离线/未绑定返回空）。"""
+    try:
+        state = await EdgeRepository.get_edge_state()
+        if not state or not state.get("node_id") or not state.get("master_base_url"):
+            return {}
+        res = await _post_or_get_master(method="GET", path="/api/v1/master/edge/publisher/capabilities")
+        data = dict(res.get("data") or {}) if isinstance(res, dict) else {}
+    except Exception:
+        return {}
+
+    snap: dict[str, dict[str, str]] = {}
+    raw_watermarks = data.get("version_watermarks") if isinstance(data.get("version_watermarks"), dict) else {}
+    for wm_cid, wm_ver in raw_watermarks.items():
+        clean_cid = str(wm_cid or "").strip()
+        clean_wm = str(wm_ver or "").strip()
+        if clean_cid and clean_wm:
+            snap[clean_cid] = {
+                "published_version": "",
+                "watermark": clean_wm,
+                "status": "",
+            }
+
+    for item in data.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        cid = str(item.get("cap_id") or "").strip()
+        if not cid:
+            continue
+        pub_ver = str(item.get("published_version") or "").strip()
+        draft_ver = str(item.get("latest_draft_version") or "").strip()
+        vers = [str(v.get("version") or "").strip() for v in (item.get("versions") or []) if isinstance(v, dict)]
+        wm = max_semver(
+            [
+                snap.get(cid, {}).get("watermark", ""),
+                str(item.get("version_watermark") or ""),
+                pub_ver,
+                draft_ver,
+                *vers,
+            ]
+        )
+        snap[cid] = {
+            "published_version": pub_ver,
+            "watermark": wm,
+            "status": str(item.get("status") or ""),
+        }
+    return snap
+
+
 @router.get("/status")
 async def get_edge_status() -> dict[str, Any]:
     """获取当前边缘节点门禁评估状态与租约剩余时间。"""
@@ -204,6 +328,14 @@ async def get_edge_status() -> dict[str, Any]:
     data = asdict(eval_res)
     data["master_base_url"] = strip_url_credentials(str(state.get("master_base_url") or "")) if state else ""
     data["agenthub_role"] = normalize_agenthub_role(settings.agenthub_role)
+    if eval_res.connected and eval_res.valid and eval_res.market_status == "APPROVED":
+        installed_rows = await EdgeRepository.list_installed_capabilities()
+        summary = _summarize_local_entitlement_updates(eval_res.entitlements, installed_rows)
+        data.update(summary)
+    else:
+        data["pending_install_count"] = 0
+        data["update_available_count"] = 0
+        data["updatable_capabilities"] = []
     return {"success": True, "data": data}
 
 
@@ -782,10 +914,52 @@ def _cleanup_staging_file(bundle_path_str: str) -> None:
 
 @router.get("/publisher/local-assets")
 async def list_local_publishable_assets() -> dict[str, Any]:
-    """列出开发端全部非托管可发布资产（含专家关联依赖解析）。"""
+    """列出开发端全部非托管可发布资产（自动匹配主控已有版本与推荐递升版本号）。"""
     from ...service.edge.asset_packager import edge_asset_packager
 
     assets = await edge_asset_packager.list_local_publishable_assets()
+    master_snap = await _fetch_master_publisher_version_snapshot()
+    for asset in assets:
+        if not isinstance(asset, dict):
+            continue
+        cap_type = str(asset.get("cap_type") or "")
+        local_id = str(asset.get("local_id") or "")
+        name = str(asset.get("name") or local_id)
+        try:
+            m_cap_id = resolve_cap_id(cap_type, str(asset.get("cap_id") or "") or None, name=name, local_id=local_id)
+        except Exception:
+            m_cap_id = str(asset.get("cap_id") or local_id)
+        info = master_snap.get(m_cap_id) or {}
+        pub_ver = str(info.get("published_version") or "").strip()
+        wm_ver = str(info.get("watermark") or "").strip()
+        base_ver = max_semver([wm_ver, str(asset.get("current_version") or "").strip()])
+        suggested = bump_semver_patch(base_ver) if base_ver else "1.0.0"
+
+        asset["master_cap_id"] = m_cap_id
+        asset["master_published_version"] = pub_ver
+        asset["master_version_watermark"] = wm_ver
+        asset["master_status"] = str(info.get("status") or "")
+        asset["suggested_next_version"] = suggested
+
+        deps = asset.get("dependencies")
+        if isinstance(deps, list):
+            for dep in deps:
+                if not isinstance(dep, dict):
+                    continue
+                d_type = str(dep.get("cap_type") or "")
+                d_local = str(dep.get("local_id") or "")
+                d_name = str(dep.get("name") or d_local)
+                try:
+                    d_cap_id = resolve_cap_id(d_type, str(dep.get("cap_id") or "") or None, name=d_name, local_id=d_local)
+                except Exception:
+                    d_cap_id = str(dep.get("cap_id") or d_local)
+                d_info = master_snap.get(d_cap_id) or {}
+                d_pub = str(d_info.get("published_version") or "").strip()
+                d_wm = str(d_info.get("watermark") or "").strip()
+                dep["master_cap_id"] = d_cap_id
+                dep["master_published_version"] = d_pub
+                dep["master_version_watermark"] = d_wm
+                dep["suggested_next_version"] = bump_semver_patch(d_wm) if d_wm else suggested
     return {"success": True, "data": assets}
 
 
@@ -874,6 +1048,24 @@ async def _execute_publish_push(
             await progress_cb(bounded, stage)
 
     await _emit(5, "准备打包本地资产...")
+    master_snap = await _fetch_master_publisher_version_snapshot()
+    requested_main_ver = payload.version.strip() or "1.0.0"
+    try:
+        pre_main_cap_id = resolve_cap_id(
+            payload.cap_type,
+            payload.cap_id,
+            name=payload.name,
+            local_id=payload.local_id,
+        )
+    except Exception:
+        pre_main_cap_id = (payload.cap_id or "").strip()
+    main_wm = str((master_snap.get(pre_main_cap_id) or {}).get("watermark") or "").strip()
+    eff_main_ver = (
+        bump_semver_patch(main_wm)
+        if main_wm and compare_semver(requested_main_ver, main_wm) <= 0
+        else requested_main_ver
+    )
+
     raw_dep_items = list(payload.dependencies)
     if payload.cap_type == "expert":
         # 只要上传专家，自动补全其本地已绑定的 KB/Schema/Wiki/自定义Skill/远程MCP，确保全套打包不遗漏
@@ -890,7 +1082,7 @@ async def _execute_publish_push(
                             LocalPublishDependencyItem(
                                 cap_type=d_type,  # type: ignore[arg-type]
                                 local_id=d_local,
-                                version=payload.version.strip() or "1.0.0",
+                                version=eff_main_ver,
                                 domain=str(ad.get("domain") or payload.domain or "general"),
                             )
                         )
@@ -910,17 +1102,36 @@ async def _execute_publish_push(
     pushed_deps: list[dict[str, Any]] = []
     bundle_components: list[dict[str, Any]] = []
     dep_include_secret = True if payload.cap_type == "expert" else payload.include_secret
-    # 若连带勾选了专家关联依赖，先按非 expert 类型逐个推送，确保线上具备依赖记录（跳过系统内置默认技能与 MCP）
+    # 若连带勾选了专家关联依赖，先按非 expert 类型逐个推送，确保线上具备同步递升版本记录（跳过系统内置默认技能与 MCP）
     dep_total = max(1, len(eligible_deps))
     for idx, dep in enumerate(eligible_deps):
         dep_base = 8 + int(27 * idx / dep_total)
         dep_span = max(2, int(27 / dep_total))
         await _emit(dep_base, f"正在打包联动依赖 [{dep.local_id}]...")
         try:
+            # 预先推导目标依赖 cap_id 与同步递升版本号（确保打包、上传与专家 manifest 保持同一版本）
+            try:
+                pre_dep_cap_id = resolve_cap_id(
+                    dep.cap_type,
+                    dep.cap_id,
+                    name=dep.local_id,
+                    local_id=dep.local_id,
+                )
+            except Exception:
+                pre_dep_cap_id = (dep.cap_id or "").strip()
+            dep_wm = str((master_snap.get(pre_dep_cap_id) or {}).get("watermark") or "").strip()
+            dep_req_ver = str(dep.version or "").strip() or eff_main_ver
+            # 若主能力正在升版或该依赖在主控已有历史版本，防止停留在写死的 '1.0.0'，自动联动推进
+            dep_eff_ver = dep_req_ver
+            if dep_wm and compare_semver(dep_req_ver, dep_wm) <= 0:
+                dep_eff_ver = max_semver([eff_main_ver, bump_semver_patch(dep_wm)])
+            elif compare_semver(dep_req_ver, eff_main_ver) < 0:
+                dep_eff_ver = eff_main_ver
+
             dep_pkg = await edge_asset_packager.package_local_asset(
                 cap_type=dep.cap_type,
                 local_id=dep.local_id,
-                version=dep.version,
+                version=dep_eff_ver,
                 auto_sanitize=payload.auto_sanitize,
                 include_secret=dep_include_secret,
                 allow_global_ontology_fallback=(payload.cap_type == "expert"),
@@ -956,6 +1167,11 @@ async def _execute_publish_push(
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
+            # 二次按真实 name 解析后的 dep_cap_id 校准水位线（如 kb 的 cap_id 与 local_id 相同通常一致，skill 则用 name slug）
+            dep_wm2 = str((master_snap.get(dep_cap_id) or {}).get("watermark") or "").strip()
+            if dep_wm2 and compare_semver(dep_eff_ver, dep_wm2) <= 0:
+                dep_eff_ver = max_semver([eff_main_ver, bump_semver_patch(dep_wm2)])
+
             dep_oss = ""
             dep_sha = ""
             dep_size = 0
@@ -966,7 +1182,7 @@ async def _execute_publish_push(
 
                 up_dep = await _stream_upload_artifact_to_master(
                     cap_id=dep_cap_id,
-                    version=dep.version,
+                    version=dep_eff_ver,
                     bundle_path_str=str(dep_pkg["bundle_path"]),
                     artifact_sha256=str(dep_pkg["artifact_sha256"]),
                     on_bytes_progress=_on_dep_bytes,
@@ -988,26 +1204,28 @@ async def _execute_publish_push(
                     "name": str(dep_pkg.get("name") or dep.local_id),
                     "domain": dep.domain or payload.domain,
                     "description": dep_card_desc,
-                    "version": dep.version,
+                    "version": dep_eff_ver,
                     "oss_object_key": dep_oss,
                     "artifact_sha256": dep_sha,
                     "artifact_size_bytes": dep_size,
                     "sanitized_meta": dep_meta,
                     "readonly_conn_secret": dep_pkg.get("readonly_conn_secret"),
                     "conn_type": str(dep_pkg.get("conn_type") or "ontology_api"),
-                    "change_log": _truncate_change_log(f"随专家 {payload.name} 联动发布"),
+                    "change_log": _truncate_change_log(f"随专家 {payload.name} 联动发布 (v{dep_eff_ver})"),
                     "run_test_gate": payload.run_test_gate,
                     "publish_immediately": payload.publish_immediately,
                     "catalog_visibility": "BUNDLED_ONLY" if payload.cap_type == "expert" else "PUBLIC",
                 },
             )
-            final_dep_cap_id = (dep_push_res.get("data") or {}).get("cap_id") or dep_cap_id
+            dep_res_data = dep_push_res.get("data") or {} if isinstance(dep_push_res, dict) else {}
+            final_dep_cap_id = str(dep_res_data.get("cap_id") or dep_cap_id)
+            final_dep_ver = str(dep_res_data.get("effective_version") or dep_res_data.get("version") or dep_eff_ver)
             pushed_deps.append(
                 {
                     "cap_id": final_dep_cap_id,
                     "cap_type": dep.cap_type,
                     "local_id": dep.local_id,
-                    "version": dep.version,
+                    "version": final_dep_ver,
                     "name": str(dep_pkg.get("name") or dep.local_id),
                     "has_secret": bool(dep_pkg.get("readonly_conn_secret")),
                 }
@@ -1017,7 +1235,7 @@ async def _execute_publish_push(
                     "cap_id": final_dep_cap_id,
                     "cap_type": dep.cap_type,
                     "name": str(dep_pkg.get("name") or dep.local_id),
-                    "version": dep.version,
+                    "version": final_dep_ver,
                     "has_secret": bool(dep_pkg.get("readonly_conn_secret")),
                 }
             )
@@ -1041,7 +1259,7 @@ async def _execute_publish_push(
             main_pkg = await edge_asset_packager.package_local_asset(
                 cap_type=payload.cap_type,
                 local_id=local_id,
-                version=payload.version,
+                version=eff_main_ver,
                 auto_sanitize=payload.auto_sanitize,
                 include_secret=payload.include_secret,
                 dependencies_override=pushed_deps or [d.model_dump() for d in payload.dependencies],
@@ -1082,18 +1300,22 @@ async def _execute_publish_push(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        main_wm2 = str((master_snap.get(resolved_cap_id) or {}).get("watermark") or "").strip()
+        if main_wm2 and compare_semver(eff_main_ver, main_wm2) <= 0:
+            eff_main_ver = bump_semver_patch(main_wm2)
+
         if main_pkg.get("bundle_path"):
             upload_start_pct = max(main_pack_pct + 4, 22 if not eligible_deps else 42)
             upload_span = 86 - upload_start_pct
-            await _emit(upload_start_pct, "正在流式上传能力包至主控...")
+            await _emit(upload_start_pct, f"正在流式上传能力包 v{eff_main_ver} 至主控...")
 
             async def _on_main_bytes(sent: int, total: int) -> None:
                 pct = upload_start_pct + int(upload_span * sent / max(1, total))
-                await _emit(pct, "正在流式上传能力包至主控...")
+                await _emit(pct, f"正在流式上传能力包 v{eff_main_ver} 至主控...")
 
             up_res = await _stream_upload_artifact_to_master(
                 cap_id=resolved_cap_id,
-                version=payload.version,
+                version=eff_main_ver,
                 bundle_path_str=str(main_pkg["bundle_path"]),
                 artifact_sha256=str(main_pkg["artifact_sha256"]),
                 on_bytes_progress=_on_main_bytes,
@@ -1128,7 +1350,7 @@ async def _execute_publish_push(
                 "name": payload.name.strip(),
                 "domain": payload.domain.strip() or "general",
                 "description": main_card_desc,
-                "version": payload.version.strip(),
+                "version": eff_main_ver,
                 "oss_object_key": oss_key,
                 "artifact_sha256": sha256,
                 "artifact_size_bytes": size_bytes,
@@ -1145,6 +1367,7 @@ async def _execute_publish_push(
         )
         if isinstance(push_res, dict) and isinstance(push_res.get("data"), dict):
             push_res["data"]["pushed_dependencies"] = pushed_deps
+            push_res["data"].setdefault("effective_version", eff_main_ver)
         await _emit(100, "上传与发布完成")
         return push_res
     finally:

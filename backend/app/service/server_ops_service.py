@@ -676,11 +676,11 @@ class ServerOpsService:
             return None
 
         is_reject = clean in ("取消", "拒绝", "取消执行", "算了", "不执行")
-        m_confirm = re.match(r"^(?:确认执行|同意执行|确认)(?:\s+(\d{4}))?$", clean)
+        m_confirm = re.match(r"^(?:确认执行|同意执行|确认)(?:\s+(\d{4}))?$|^同意\s+(\d{4})$", clean)
         if not is_reject and not m_confirm:
             return None
 
-        req_code = m_confirm.group(1) if m_confirm else None
+        req_code = (m_confirm.group(1) or m_confirm.group(2)) if m_confirm else None
         now_ts = time.time()
 
         async with db_manager.get_connection() as conn:
@@ -785,6 +785,34 @@ class ServerOpsService:
                 return f"替换失败：文件中未找到目标片段 ({f_path})"
             f_path.write_text(raw.replace(target, replacement, 1), encoding="utf-8")
             return f"已替换更新文件 {f_path}"
+
+        if tool_name == "review_master_capability_entitlement":
+            from .master.im_approval_executor import execute_confirmed_entitlement_ids
+
+            res = await execute_confirmed_entitlement_ids(
+                entitlement_ids=[int(x) for x in (payload.get("entitlement_ids") or [])],
+                decision=str(payload.get("decision") or "revoke"),
+                expires_days=int(payload.get("expires_days") or 365),
+                pin_version=bool(payload.get("pin_version", False)),
+                reason=str(payload.get("reason") or ""),
+                actor=str(payload.get("actor") or "im:owner"),
+            )
+            return str(res.get("message") or "已执行主控能力授权/强制卸载")
+
+        if tool_name == "manage_master_node":
+            from ..schema.master_edge_schema import KillSwitchRequest
+            from .master.market_gate_service import market_gate_service
+
+            nid = str(payload.get("node_id") or "")
+            nname = str(payload.get("node_name") or nid)
+            act = str(payload.get("action") or "SUSPEND")
+            actor = str(payload.get("actor") or "im:owner")
+            updated = await market_gate_service.kill_switch_node(
+                nid,
+                KillSwitchRequest(action=act, reason=str(payload.get("reason") or "IM 二次确认执行")),
+                actor=actor,
+            )
+            return f"已对节点「{nname}」({nid}) 执行 `{act}`，当前状态 `{updated.get('status')}`，审计人 `{actor}`"
 
         return f"已放行未知工具载荷: {tool_name}"
 

@@ -255,6 +255,7 @@ async def publisher_list_my_capabilities(
     role = str(node.get("bound_role") or "guest")
     filter_owner = None if role == "hq_admin" else str(node["node_id"])
     items = await MasterRepository.list_capabilities(owner_node_id=filter_owner)
+    watermarks = await MasterRepository.get_version_watermarks_map()
     return {
         "success": True,
         "data": {
@@ -262,6 +263,7 @@ async def publisher_list_my_capabilities(
             "can_publish_market": True,
             "auto_publish_market": market_gate_service.can_node_auto_publish(node),
             "items": items,
+            "version_watermarks": watermarks,
         },
     }
 

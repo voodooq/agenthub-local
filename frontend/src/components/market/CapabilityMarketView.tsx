@@ -204,7 +204,11 @@ export function CapabilityMarketView() {
     return catalog.filter((item) => {
       if (typeFilter !== 'all' && item.cap_type !== typeFilter) return false;
       if (domainFilter !== 'all' && (item.domain || 'general') !== domainFilter) return false;
-      if (authFilter !== 'all' && item.entitlement_status !== authFilter) return false;
+      if (authFilter === 'UPDATE_AVAILABLE') {
+        if (item.install_state !== 'UPDATE_AVAILABLE') return false;
+      } else if (authFilter !== 'all' && item.entitlement_status !== authFilter) {
+        return false;
+      }
       if (!q) return true;
       const haystack = [
         item.name,
@@ -270,6 +274,7 @@ export function CapabilityMarketView() {
           setPendingInstallCount(0);
           setUpdateAvailableCount(0);
         }
+        window.dispatchEvent(new CustomEvent('agenthub:edge-status-changed'));
       }
     } finally {
       setBusy(false);
@@ -679,10 +684,21 @@ export function CapabilityMarketView() {
                       <Sparkles className="w-4 h-4 shrink-0" />
                       <span>
                         {updateAvailableCount > 0
-                          ? `检测到 ${updateAvailableCount} 项已装能力有新版本更新，共有 ${pendingInstallCount} 项待下载/更新部署，请点击对应卡片下载。`
+                          ? `检测到 ${updateAvailableCount} 项已装能力有新版本更新，共有 ${pendingInstallCount} 项待下载/更新部署，请点击对应卡片更新。`
                           : `您有 ${pendingInstallCount} 项主控已审批通过的能力待下载安装，点击下方卡片「下载并安装」即可开始部署。`}
                       </span>
                     </div>
+                    {updateAvailableCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setAuthFilter((prev) => (prev === 'UPDATE_AVAILABLE' ? 'all' : 'UPDATE_AVAILABLE'))
+                        }
+                        className="px-2.5 py-1 rounded-lg border border-sky-500/40 bg-sky-500/15 hover:bg-sky-500/25 font-medium text-[11px] shrink-0"
+                      >
+                        {authFilter === 'UPDATE_AVAILABLE' ? '查看全部能力' : `仅看待更新 (${updateAvailableCount})`}
+                      </button>
+                    )}
                   </div>
                 )}
 
@@ -729,6 +745,9 @@ export function CapabilityMarketView() {
                       className="px-2.5 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] text-[var(--fg-primary)]"
                     >
                       <option value="all">全部授权状态</option>
+                      {updateAvailableCount > 0 && (
+                        <option value="UPDATE_AVAILABLE">有新版本可更新 ({updateAvailableCount})</option>
+                      )}
                       <option value="ACTIVE">已授权</option>
                       <option value="PENDING">审批中</option>
                       <option value="NONE">未申请</option>

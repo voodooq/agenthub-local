@@ -23,6 +23,10 @@ export interface LocalAssetDep {
   name: string;
   cap_id?: string;
   has_secret?: boolean;
+  master_cap_id?: string;
+  master_published_version?: string;
+  master_version_watermark?: string;
+  suggested_next_version?: string;
 }
 
 export interface LocalPublishableAsset {
@@ -34,6 +38,11 @@ export interface LocalPublishableAsset {
   distilled_description?: string;
   ownership?: string;
   current_version?: string;
+  master_cap_id?: string;
+  master_published_version?: string;
+  master_version_watermark?: string;
+  master_status?: string;
+  suggested_next_version?: string;
   has_secret: boolean;
   dependencies: LocalAssetDep[];
 }
@@ -99,11 +108,59 @@ const CAP_TYPE_LABELS: Record<string, string> = {
 
 function suggestNextVersion(cur?: string): string {
   const clean = (cur || '').trim().replace(/^v/i, '');
-  const parts = clean.split('.').map((x) => parseInt(x, 10));
-  if (parts.length === 3 && parts.every((n) => !Number.isNaN(n))) {
-    return `${parts[0]}.${parts[1]}.${parts[2] + 1}`;
+  if (!clean) return '1.0.0';
+  const match = clean.match(/^(\d+)(?:\.(\d+))?(?:\.(\d+))?$/);
+  if (match) {
+    const major = parseInt(match[1], 10);
+    const minor = parseInt(match[2] ?? '0', 10);
+    const patch = parseInt(match[3] ?? '0', 10);
+    return `${major}.${minor}.${patch + 1}`;
   }
-  return clean ? `${clean}.1` : '1.0.0';
+  return `${clean}.1`;
+}
+
+function compareLooseSemver(a: string, b: string): number {
+  const parse = (v: string): [number, number, number] | null => {
+    const m = v.trim().replace(/^v/i, '').match(/^(\d+)(?:\.(\d+))?(?:\.(\d+))?/);
+    if (!m) return null;
+    return [parseInt(m[1], 10), parseInt(m[2] ?? '0', 10), parseInt(m[3] ?? '0', 10)];
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  if (pa && pb) {
+    for (let i = 0; i < 3; i += 1) {
+      if (pa[i] !== pb[i]) return pa[i] > pb[i] ? 1 : -1;
+    }
+    return 0;
+  }
+  return a.localeCompare(b);
+}
+
+function resolveDepTargetVersion(dep: LocalAssetDep, mainVersion: string): string {
+  const cleanMain = mainVersion.trim() || '1.0.0';
+  const depSuggested =
+    dep.suggested_next_version ||
+    (dep.master_version_watermark || dep.master_published_version
+      ? suggestNextVersion(dep.master_version_watermark || dep.master_published_version)
+      : '');
+  if (!depSuggested) return cleanMain;
+  return compareLooseSemver(depSuggested, cleanMain) >= 0 ? depSuggested : cleanMain;
+}
+
+function buildSyncedDependenciesPayload(
+  asset: LocalPublishableAsset,
+  selectedDeps: Record<string, boolean>,
+  mainVersion: string,
+  domain: string
+) {
+  return asset.dependencies
+    .filter((d) => selectedDeps[`${d.cap_type}:${d.local_id}`])
+    .map((d) => ({
+      cap_type: d.cap_type,
+      local_id: d.local_id,
+      version: resolveDepTargetVersion(d, mainVersion),
+      domain: domain.trim() || 'general',
+    }));
 }
 
 function formatApiErrorDetail(detail: unknown, fallback: string): string {
@@ -193,7 +250,15 @@ export function CapabilityPublishWizardModal({
             setDescInput(
               matched.distilled_description || initialAsset.description || matched.description || ''
             );
-            setVersionInput(initialAsset.version || suggestNextVersion(matched.current_version));
+            setVersionInput(
+              initialAsset.version ||
+                matched.suggested_next_version ||
+                suggestNextVersion(
+                  matched.master_version_watermark ||
+                    matched.master_published_version ||
+                    matched.current_version
+                )
+            );
             setStep(2);
           } else if (initialAsset.cap_id) {
             setCapIdInput(initialAsset.cap_id);
@@ -239,14 +304,12 @@ export function CapabilityPublishWizardModal({
       if (!selectedAsset) return;
       setPreviewing(true);
       setErrorMsg('');
-      const deps = selectedAsset.dependencies
-        .filter((d) => selectedDeps[`${d.cap_type}:${d.local_id}`])
-        .map((d) => ({
-          cap_type: d.cap_type,
-          local_id: d.local_id,
-          version: '1.0.0',
-          domain: domainInput.trim() || 'general',
-        }));
+      const deps = buildSyncedDependenciesPayload(
+        selectedAsset,
+        selectedDeps,
+        versionInput,
+        domainInput
+      );
 
       try {
         const res = await apiFetch('/api/v1/edge/publisher/preview', {
@@ -338,7 +401,11 @@ export function CapabilityPublishWizardModal({
     setDescSourceTag('');
     setDescInput(asset.distilled_description || asset.description || '');
     setVersionInput(
-      initialAsset?.version || (asset.current_version ? asset.current_version : '1.0.0')
+      initialAsset?.version ||
+        asset.suggested_next_version ||
+        suggestNextVersion(
+          asset.master_version_watermark || asset.master_published_version || asset.current_version
+        )
     );
     setPreviewData(null);
     setConfirmWarnLint(false);
@@ -373,14 +440,12 @@ export function CapabilityPublishWizardModal({
     setPushPercent(2);
     setPushStage('准备打包...');
     setErrorMsg('');
-    const deps = selectedAsset.dependencies
-      .filter((d) => selectedDeps[`${d.cap_type}:${d.local_id}`])
-      .map((d) => ({
-        cap_type: d.cap_type,
-        local_id: d.local_id,
-        version: '1.0.0',
-        domain: domainInput.trim() || 'general',
-      }));
+    const deps = buildSyncedDependenciesPayload(
+      selectedAsset,
+      selectedDeps,
+      versionInput,
+      domainInput
+    );
 
     try {
       const res = await apiFetch('/api/v1/edge/publisher/push-stream', {
@@ -609,9 +674,17 @@ export function CapabilityPublishWizardModal({
                       >
                         <div className="flex items-center justify-between gap-2">
                           <span className="font-semibold truncate">{asset.name}</span>
-                          <span className="px-1.5 py-0.5 rounded border border-[var(--border-subtle)] font-mono text-[10px] shrink-0">
-                            {asset.cap_type}
-                          </span>
+                          <div className="flex items-center gap-1 shrink-0">
+                            {(asset.master_published_version || asset.master_version_watermark) && (
+                              <span className="px-1.5 py-0.5 rounded bg-sky-500/10 text-sky-600 dark:text-sky-400 font-mono text-[10px]">
+                                线上 v{asset.master_published_version || asset.master_version_watermark} → v
+                                {asset.suggested_next_version || suggestNextVersion(asset.master_version_watermark)}
+                              </span>
+                            )}
+                            <span className="px-1.5 py-0.5 rounded border border-[var(--border-subtle)] font-mono text-[10px]">
+                              {asset.cap_type}
+                            </span>
+                          </div>
                         </div>
                         <p className="text-[11px] text-[var(--fg-secondary)] line-clamp-2">
                           {asset.distilled_description || asset.description || asset.local_id}
@@ -657,6 +730,9 @@ export function CapabilityPublishWizardModal({
                             {dep.cap_type}
                           </span>
                           <span>{dep.name}</span>
+                          <span className="font-mono text-[10px] text-emerald-600 dark:text-emerald-400">
+                            → v{resolveDepTargetVersion(dep, versionInput)}
+                          </span>
                           {dep.has_secret && (
                             <span
                               className="inline-flex items-center gap-0.5 text-[10px] text-amber-500"
@@ -720,11 +796,23 @@ export function CapabilityPublishWizardModal({
                   />
                 </div>
                 <div className="space-y-1">
-                  <label className="text-[11px] font-medium text-[var(--fg-secondary)]">发布版本号</label>
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-[11px] font-medium text-[var(--fg-secondary)]">发布版本号</label>
+                    {(selectedAsset.master_published_version || selectedAsset.master_version_watermark) && (
+                      <span className="text-[10px] font-mono text-sky-600 dark:text-sky-400">
+                        {selectedAsset.master_published_version
+                          ? `主控线上当前 v${selectedAsset.master_published_version}`
+                          : `主控历史最高 v${selectedAsset.master_version_watermark}`}
+                        {selectedAsset.suggested_next_version
+                          ? ` · 已推荐递增 v${selectedAsset.suggested_next_version}`
+                          : ''}
+                      </span>
+                    )}
+                  </div>
                   <input
                     value={versionInput}
                     onChange={(e) => setVersionInput(e.target.value)}
-                    placeholder="1.0.0"
+                    placeholder={selectedAsset.suggested_next_version || '1.0.0'}
                     className="w-full px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] font-mono"
                   />
                 </div>
@@ -958,9 +1046,15 @@ export function CapabilityPublishWizardModal({
               <CheckCircle2 className="w-9 h-9 text-emerald-500 mx-auto" />
               <div className="text-sm font-semibold">
                 {pushResult.published
-                  ? `能力 ${String(pushResult.cap_id)}@v${String(pushResult.version)} 已通过 Test Gate 并发布上线！`
-                  : `能力草稿 ${String(pushResult.cap_id)}@v${String(pushResult.version)} 已推送至主控端！`}
+                  ? `能力 ${String(pushResult.cap_id)}@v${String(pushResult.effective_version || pushResult.version)} 已通过 Test Gate 并发布上线！`
+                  : `能力草稿 ${String(pushResult.cap_id)}@v${String(pushResult.effective_version || pushResult.version)} 已推送至主控端！`}
               </div>
+              {Boolean(pushResult.auto_bumped_from) && (
+                <div className="text-[11px] text-emerald-700 dark:text-emerald-300">
+                  系统已自动将版本号从 v{String(pushResult.auto_bumped_from)} 递增至 v
+                  {String(pushResult.effective_version || pushResult.version)}，所有已授权客户端将在同步策略后收到新版本更新提醒。
+                </div>
+              )}
               <p className="text-[11px] text-[var(--fg-secondary)]">
                 {pushResult.requires_admin_review
                   ? '提示：Test Gate 已处理，因当前节点未开启直通上架白名单，请在主控台「多版本能力发布中心」点击最终上架。'

@@ -504,6 +504,37 @@ class ArtifactStorageService:
             return None
         return candidate
 
+    @classmethod
+    def copy_artifact_to_version(
+        cls,
+        *,
+        cap_id: str,
+        oss_object_key: str,
+        target_version: str,
+    ) -> str:
+        """将刚上传的物理包复制到自动递增后的目标版本目录，避免与历史已发布版本包目录冲突。"""
+        src = cls.resolve_local_artifact_path(oss_object_key)
+        if not src or not src.is_file():
+            return oss_object_key
+        safe_cap = _sanitize_segment(cap_id, field_name="cap_id")
+        safe_ver = _sanitize_segment(target_version, field_name="version")
+        safe_name = _safe_filename(src.name or "artifact.zip")
+        root = get_artifacts_root_dir()
+        target_dir = (root / safe_cap / safe_ver).resolve()
+        if not target_dir.is_relative_to(root):
+            return oss_object_key
+        target_dir.mkdir(parents=True, exist_ok=True)
+        dst = (target_dir / safe_name).resolve()
+        if dst != src:
+            tmp_dst = target_dir / f".{safe_name}.{int(time.time() * 1000)}.copy.tmp"
+            try:
+                shutil.copy2(src, tmp_dst)
+                os.replace(tmp_dst, dst)
+            except Exception:
+                tmp_dst.unlink(missing_ok=True)
+                raise
+        return f"local://{safe_cap}/{safe_ver}/{safe_name}"
+
     @staticmethod
     async def prune_old_artifacts(
         cap_id: str,

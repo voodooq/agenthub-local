@@ -21,7 +21,12 @@ from fastapi import HTTPException
 from ...core.cap_id_utils import _extract_ascii_slug, resolve_cap_id
 from ...core.config import settings
 from ...core.logging_config import logger
-from ...repository.master_repository import MasterRepository
+from ...repository.master_repository import (
+    MasterRepository,
+    bump_semver_patch,
+    compare_semver,
+    max_semver,
+)
 from ...schema.access_control import parse_scope_input
 from ...schema.master_edge_schema import (
     CreateCapabilityRequest,
@@ -197,7 +202,13 @@ class MarketGateService:
             "server_unix_ts": now_ts,
         }
 
-    async def kill_switch_node(self, node_id: str, req: KillSwitchRequest) -> dict[str, Any]:
+    async def kill_switch_node(
+        self,
+        node_id: str,
+        req: KillSwitchRequest,
+        *,
+        actor: str = "master_admin",
+    ) -> dict[str, Any]:
         """主控管理员触发远程节点暂停、吊销或恢复。"""
         node = await MasterRepository.get_node_by_id(node_id)
         if not node:
@@ -239,7 +250,7 @@ class MarketGateService:
             node_id=node_id,
             level="L2" if req.action == "RESTORE" else "L3",
             event_type=f"NODE_KILL_SWITCH_{req.action}",
-            summary={"reason": req.reason},
+            summary={"reason": req.reason, "actor": actor},
         )
         return updated or {}
 
@@ -303,6 +314,8 @@ class MarketGateService:
         if auto_passed:
             asyncio.create_task(
                 self._notify_admins_market_pending(
+                    request_id=str(record.get("request_id") or ""),
+                    node_id=node_id,
                     node_name=str(node.get("node_name") or node_id),
                     role=str(node.get("bound_role") or "guest"),
                     reason=payload.reason.strip(),
@@ -316,7 +329,16 @@ class MarketGateService:
         }
 
     @staticmethod
-    async def _notify_admins_market_pending(*, node_name: str, role: str, reason: str) -> None:
+    def _sanitize_im_untrusted_text(raw: str, max_len: int = 80) -> str:
+        """清洗不可信客户端文本中的换行与控制字符并截断长度，防止 IM 推送文本伪造或注入指令。"""
+        cleaned = "".join(ch if (ch >= " " and ch != "\x7f") else " " for ch in str(raw or ""))
+        cleaned = " ".join(cleaned.split())
+        if len(cleaned) > max_len:
+            return cleaned[:max_len] + "..."
+        return cleaned
+
+    @staticmethod
+    async def _push_to_hq_admins(msg: str) -> None:
         try:
             from ...repository.db import db_manager
             from ..personal_assistant_service import personal_assistant_service
@@ -327,16 +349,10 @@ class MarketGateService:
                     SELECT link_id, channel_type, target_user_id
                     FROM dialogue_channel_links
                     WHERE bound_role = 'hq_admin' AND status = 'active' AND target_user_id != ''
-                    LIMIT 3
+                    LIMIT 5
                     """
                 )
                 links = [dict(r) for r in await cur.fetchall()]
-            msg = (
-                f"[能力市场准入待审]\n"
-                f"节点：{node_name}（角色：{role}）\n"
-                f"4 项自动安全体检已全部通过。\n"
-                f"申请说明：{reason or '无'}"
-            )
             for lk in links:
                 await personal_assistant_service.push_im_proactive_message(
                     channel_type=str(lk["channel_type"]),
@@ -346,7 +362,57 @@ class MarketGateService:
                     enqueue_on_fail=False,
                 )
         except Exception as exc:
-            logger.debug(f"[MarketGate] 推送管理员待审通知跳过: {exc}")
+            logger.debug(f"[MarketGate] 推送管理员 IM 通知跳过: {exc}")
+
+    @classmethod
+    async def _notify_admins_market_pending(
+        cls,
+        *,
+        request_id: str,
+        node_id: str,
+        node_name: str,
+        role: str,
+        reason: str,
+    ) -> None:
+        safe_name = cls._sanitize_im_untrusted_text(node_name, max_len=40)
+        safe_reason = cls._sanitize_im_untrusted_text(reason, max_len=100) or "无"
+        msg = (
+            f"[能力市场准入待审]\n"
+            f"申请单号：#{request_id}\n"
+            f"节点：{safe_name}（{node_id} · 角色：{role}）\n"
+            f"体检结果：4 项自动安全体检已全部通过。\n"
+            f"申请说明（不可信输入）：{safe_reason}\n"
+            f"可回复自然语言审批，如：「同意 #{request_id}」或「驳回 #{request_id}」"
+        )
+        await cls._push_to_hq_admins(msg)
+
+    @classmethod
+    async def _notify_admins_entitlement_pending(
+        cls,
+        *,
+        ent_id: int,
+        node_id: str,
+        node_name: str,
+        cap_id: str,
+        cap_name: str,
+        cap_type: str,
+        version: str,
+        reason: str,
+        deps_count: int = 0,
+    ) -> None:
+        safe_node = cls._sanitize_im_untrusted_text(node_name, max_len=40)
+        safe_cap = cls._sanitize_im_untrusted_text(cap_name, max_len=40)
+        safe_reason = cls._sanitize_im_untrusted_text(reason, max_len=100) or "无"
+        bundle_hint = f"（含 {deps_count} 项打包组件）" if deps_count > 0 else ""
+        msg = (
+            f"[能力调用权限待审]\n"
+            f"申请单号：#{ent_id}\n"
+            f"节点：{safe_node}（{node_id}）\n"
+            f"申请能力：{safe_cap} [{cap_type} · v{version}]{bundle_hint}\n"
+            f"申请说明（不可信输入）：{safe_reason}\n"
+            f"可回复自然语言审批，如：「同意 #{ent_id}」或「拒绝 #{ent_id}」"
+        )
+        await cls._push_to_hq_admins(msg)
 
     async def review_market_request(
         self,
@@ -356,7 +422,7 @@ class MarketGateService:
     ) -> dict[str, Any]:
         exp_ts = time.time() + payload.expires_days * 86400.0 if payload.approved else None
         try:
-            return await MasterRepository.review_market_request(
+            updated = await MasterRepository.review_market_request(
                 request_id=request_id,
                 approved=payload.approved,
                 catalog_scope=payload.catalog_scope,
@@ -364,6 +430,22 @@ class MarketGateService:
                 review_note=payload.review_note.strip(),
                 reviewed_by=reviewed_by,
             )
+            node_id = str(updated.get("node_id") or "")
+            if node_id:
+                await MasterRepository.record_security_audit_event(
+                    node_id=node_id,
+                    level="L1" if payload.approved else "L2",
+                    event_type="MARKET_ACCESS_REVIEWED",
+                    summary={
+                        "request_id": request_id,
+                        "approved": payload.approved,
+                        "catalog_scope": payload.catalog_scope,
+                        "expires_days": payload.expires_days,
+                        "actor": reviewed_by,
+                        "note": payload.review_note.strip()[:120],
+                    },
+                )
+            return updated
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -593,6 +675,8 @@ class MarketGateService:
         """主控端管理员级联删除任意状态的能力及其全部版本、授权与磁盘资产包。"""
         from .artifact_storage_service import artifact_storage_service
 
+        watermark = await MasterRepository.get_capability_version_watermark(cap_id)
+        orphan_dep_ids = await MasterRepository.list_orphaned_bundled_dependency_ids(cap_id)
         deleted = await MasterRepository.delete_capability_cascade(cap_id)
         if not deleted:
             raise HTTPException(status_code=404, detail="能力不存在或已被删除")
@@ -602,6 +686,31 @@ class MarketGateService:
         except Exception as exc:
             logger.warning(f"[MarketGate] 清理已删除能力磁盘资产目录失败 cap={cap_id}: {exc}")
 
+        cleaned_orphans: list[str] = []
+        for dep_id in orphan_dep_ids:
+            try:
+                dep_wm = await MasterRepository.get_capability_version_watermark(dep_id)
+                dep_deleted = await MasterRepository.delete_capability_cascade(dep_id)
+                if dep_deleted:
+                    artifact_storage_service.delete_capability_artifacts(dep_id)
+                    cleaned_orphans.append(dep_id)
+                    await MasterRepository.record_security_audit_event(
+                        node_id="master_admin",
+                        level="L2",
+                        event_type="CAPABILITY_DELETED",
+                        summary={
+                            "cap_id": dep_id,
+                            "name": dep_deleted.get("name"),
+                            "cap_type": dep_deleted.get("cap_type"),
+                            "prev_published_version": dep_deleted.get("published_version") or dep_wm,
+                            "version": max_semver([str(dep_deleted.get("published_version") or ""), dep_wm]),
+                            "cascade_from_parent": cap_id,
+                            "actor": actor,
+                        },
+                    )
+            except Exception as dep_exc:
+                logger.warning(f"[MarketGate] 级联清理专属子依赖跳过 dep={dep_id}: {dep_exc}")
+
         await MasterRepository.record_security_audit_event(
             node_id="master_admin",
             level="L2",
@@ -610,11 +719,13 @@ class MarketGateService:
                 "cap_id": cap_id,
                 "name": deleted.get("name"),
                 "cap_type": deleted.get("cap_type"),
-                "prev_published_version": deleted.get("published_version"),
+                "prev_published_version": deleted.get("published_version") or watermark,
+                "version": max_semver([str(deleted.get("published_version") or ""), watermark]),
+                "cleaned_orphan_deps": cleaned_orphans,
                 "actor": actor,
             },
         )
-        return {"deleted": True, **deleted}
+        return {"deleted": True, "cleaned_orphan_deps": cleaned_orphans, **deleted}
 
     async def delete_capability_version(
         self,
@@ -724,6 +835,8 @@ class MarketGateService:
         payload: Any,
     ) -> dict[str, Any]:
         """受控开发节点推送新能力或迭代版本草稿，严格区分提交权与直通上架权。"""
+        from .artifact_storage_service import artifact_storage_service
+
         self.assert_publisher_permission(node)
         node_id = str(node["node_id"])
         role = str(node.get("bound_role") or "guest")
@@ -731,6 +844,12 @@ class MarketGateService:
             cap_id = resolve_cap_id(payload.cap_type, payload.cap_id, name=payload.name)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        requested_ver = payload.version.strip() or "1.0.0"
+        eff_ver = requested_ver
+        eff_oss_key = payload.oss_object_key.strip()
+        auto_bumped_from = ""
+        watermark = await MasterRepository.get_capability_version_watermark(cap_id)
 
         existing = await MasterRepository.get_capability(cap_id)
         if existing:
@@ -749,9 +868,60 @@ class MarketGateService:
                     conn_type=payload.conn_type,
                     encrypted_conn_json=enc_blob,
                 )
+
+            existing_ver = await MasterRepository.get_capability_version(cap_id, eff_ver)
+            if existing_ver and str(existing_ver.get("status") or "") == "PUBLISHED":
+                old_sha = str(existing_ver.get("artifact_sha256") or "").strip().lower()
+                new_sha = str(payload.artifact_sha256 or "").strip().lower()
+                old_oss = str(existing_ver.get("oss_object_key") or "").strip()
+                old_pruned = int(existing_ver.get("artifact_pruned") or 0)
+                old_file_ok = (not old_oss) or (
+                    old_pruned == 0 and artifact_storage_service.resolve_local_artifact_path(old_oss) is not None
+                )
+                # 若同版本号已上架且内容完全一致、磁盘包完好无损，直接幂等返回避免冲突阻塞；否则自动升版
+                if old_sha == new_sha and old_file_ok:
+                    raw_sum = getattr(payload, "bundle_summary", None)
+                    await MasterRepository.update_capability_bundle_meta(
+                        cap_id,
+                        catalog_visibility=getattr(payload, "catalog_visibility", None),
+                        bundle_summary_json=json.dumps(raw_sum, ensure_ascii=False)
+                        if isinstance(raw_sum, dict) and raw_sum
+                        else None,
+                    )
+                    cap_after = await MasterRepository.get_capability(cap_id)
+                    return {
+                        "cap_id": cap_id,
+                        "version": eff_ver,
+                        "effective_version": eff_ver,
+                        "reused_existing": True,
+                        "published": True,
+                        "requires_admin_review": False,
+                        "test_result": {"passed": int(existing_ver.get("test_passed") or 0) == 1},
+                        "capability": cap_after,
+                    }
+                base_ver = max_semver([eff_ver, watermark])
+                eff_ver = bump_semver_patch(base_ver)
+                auto_bumped_from = requested_ver
+                if eff_oss_key:
+                    eff_oss_key = artifact_storage_service.copy_artifact_to_version(
+                        cap_id=cap_id,
+                        oss_object_key=eff_oss_key,
+                        target_version=eff_ver,
+                    )
+            elif not existing_ver and watermark and compare_semver(eff_ver, watermark) <= 0:
+                # NOTE: 处理“管理员删版本后开发者用同版本号重传”场景，必须递升版本号以触发客户端更新提醒
+                eff_ver = bump_semver_patch(watermark)
+                auto_bumped_from = requested_ver
+                if eff_oss_key:
+                    eff_oss_key = artifact_storage_service.copy_artifact_to_version(
+                        cap_id=cap_id,
+                        oss_object_key=eff_oss_key,
+                        target_version=eff_ver,
+                    )
+
             ver_req = CreateCapabilityVersionRequest(
-                version=payload.version.strip(),
-                oss_object_key=payload.oss_object_key.strip(),
+                version=eff_ver,
+                oss_object_key=eff_oss_key,
                 artifact_sha256=payload.artifact_sha256.strip(),
                 artifact_size_bytes=int(getattr(payload, "artifact_size_bytes", 0) or 0),
                 sanitized_meta=payload.sanitized_meta,
@@ -773,14 +943,24 @@ class MarketGateService:
                 else None,
             )
         else:
+            if watermark and compare_semver(eff_ver, watermark) <= 0:
+                # NOTE: 整项能力曾发布后被彻底删除重建时，自动突破历史最高版本水位线
+                eff_ver = bump_semver_patch(watermark)
+                auto_bumped_from = requested_ver
+                if eff_oss_key:
+                    eff_oss_key = artifact_storage_service.copy_artifact_to_version(
+                        cap_id=cap_id,
+                        oss_object_key=eff_oss_key,
+                        target_version=eff_ver,
+                    )
             create_req = CreateCapabilityRequest(
                 cap_id=cap_id,
                 cap_type=payload.cap_type,
                 name=payload.name.strip(),
                 domain=payload.domain.strip(),
                 description=payload.description.strip(),
-                version=payload.version.strip(),
-                oss_object_key=payload.oss_object_key.strip(),
+                version=eff_ver,
+                oss_object_key=eff_oss_key,
                 artifact_sha256=payload.artifact_sha256.strip(),
                 artifact_size_bytes=int(getattr(payload, "artifact_size_bytes", 0) or 0),
                 sanitized_meta=payload.sanitized_meta,
@@ -793,7 +973,7 @@ class MarketGateService:
             )
             await self.create_capability(create_req, owner_node_id=node_id)
 
-        ver_str = payload.version.strip()
+        ver_str = eff_ver
         test_res: dict[str, Any] | None = None
         if payload.run_test_gate:
             test_res = await self.run_capability_version_test(cap_id, ver_str)
@@ -816,6 +996,8 @@ class MarketGateService:
         return {
             "cap_id": cap_id,
             "version": ver_str,
+            "effective_version": ver_str,
+            "auto_bumped_from": auto_bumped_from or None,
             "published": published,
             "requires_admin_review": requires_admin_review,
             "test_result": test_res,
@@ -912,12 +1094,36 @@ class MarketGateService:
             if str(cap.get("domain") or "").lower() not in allowed:
                 raise HTTPException(status_code=403, detail="CAPABILITY_OUT_OF_CATALOG_SCOPE")
 
-        return await MasterRepository.upsert_entitlement_request(
+        res = await MasterRepository.upsert_entitlement_request(
             node_id=str(node["node_id"]),
             cap_id=cap_id,
             granted_version=str(cap["published_version"]),
             apply_reason=reason.strip(),
         )
+        was_already_pending = bool(res.pop("_was_already_pending", False))
+        if str(res.get("status") or "") == "PENDING" and not was_already_pending:
+            deps_cnt = 0
+            try:
+                ver_row = await MasterRepository.get_capability_version(cap_id, str(cap["published_version"]))
+                meta = json.loads((ver_row or {}).get("sanitized_meta_json") or "{}")
+                if isinstance(meta, dict) and isinstance(meta.get("dependencies"), list):
+                    deps_cnt = len(meta["dependencies"])
+            except Exception:
+                deps_cnt = 0
+            asyncio.create_task(
+                self._notify_admins_entitlement_pending(
+                    ent_id=int(res.get("id") or 0),
+                    node_id=str(node["node_id"]),
+                    node_name=str(node.get("node_name") or node["node_id"]),
+                    cap_id=cap_id,
+                    cap_name=str(cap.get("name") or cap_id),
+                    cap_type=str(cap.get("cap_type") or ""),
+                    version=str(cap["published_version"]),
+                    reason=reason.strip(),
+                    deps_count=deps_cnt,
+                )
+            )
+        return res
 
     async def review_entitlement(
         self,
@@ -969,7 +1175,20 @@ class MarketGateService:
 
         updated["auto_granted_dependencies"] = auto_granted
         updated["missing_dependencies"] = missing_deps
-        if not payload.approved:
+        if payload.approved:
+            await MasterRepository.record_security_audit_event(
+                node_id=str(updated.get("node_id") or ""),
+                level="L1",
+                event_type="CAPABILITY_ENTITLEMENT_APPROVED",
+                summary={
+                    "entitlement_id": entitlement_id,
+                    "cap_id": str(updated.get("cap_id") or ""),
+                    "version": str(updated.get("granted_version") or ""),
+                    "auto_granted_dependencies": auto_granted,
+                    "actor": granted_by,
+                },
+            )
+        else:
             auto_revoked = await self._revoke_exclusive_bundled_dependencies(
                 node_id=str(updated.get("node_id") or ""),
                 cap_id=str(updated.get("cap_id") or ""),
@@ -977,6 +1196,17 @@ class MarketGateService:
                 actor=granted_by,
             )
             updated["auto_revoked_dependencies"] = auto_revoked
+            await MasterRepository.record_security_audit_event(
+                node_id=str(updated.get("node_id") or ""),
+                level="L2",
+                event_type="CAPABILITY_ENTITLEMENT_REJECTED",
+                summary={
+                    "entitlement_id": entitlement_id,
+                    "cap_id": str(updated.get("cap_id") or ""),
+                    "auto_revoked_dependencies": auto_revoked,
+                    "actor": granted_by,
+                },
+            )
         return updated
 
     async def revoke_entitlement(
