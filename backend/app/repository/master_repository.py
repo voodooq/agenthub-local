@@ -1147,12 +1147,13 @@ class MasterRepository:
             # 对未固定版本的活跃授权同步最新版本号并递增节点 policy_version
             cur_ent = await conn.execute(
                 """
-                SELECT DISTINCT node_id FROM master_node_entitlements
+                SELECT DISTINCT node_id, expires_at, granted_by FROM master_node_entitlements
                 WHERE cap_id = ? AND status = 'ACTIVE' AND pin_version = 0
                 """,
                 (cap_id,),
             )
-            affected_nodes = [str(r["node_id"]) for r in await cur_ent.fetchall()]
+            affected_rows = [dict(r) for r in await cur_ent.fetchall()]
+            affected_nodes = [str(r["node_id"]) for r in affected_rows]
             await conn.execute(
                 """
                 UPDATE master_node_entitlements
@@ -1161,6 +1162,45 @@ class MasterRepository:
                 """,
                 (target_version, now, cap_id),
             )
+            # 若新版声明了新增关联子依赖（如专家升级新增知识库/Wiki/技能），自动为已获批节点补全激活授权
+            try:
+                ver_meta = json.loads(ver_dict.get("sanitized_meta_json") or "{}")
+            except (json.JSONDecodeError, TypeError):
+                ver_meta = {}
+            ver_deps = ver_meta.get("dependencies") if isinstance(ver_meta, dict) else []
+            if isinstance(ver_deps, list) and affected_rows:
+                for dep in ver_deps:
+                    dep_id = str(dep.get("cap_id") if isinstance(dep, dict) else dep).strip()
+                    if not dep_id or dep_id == cap_id:
+                        continue
+                    dep_cap_cur = await conn.execute(
+                        "SELECT published_version FROM master_capabilities WHERE cap_id = ? AND status = 'PUBLISHED' LIMIT 1",
+                        (dep_id,),
+                    )
+                    dep_cap_row = await dep_cap_cur.fetchone()
+                    dep_pub_ver = str((dep_cap_row["published_version"] if dep_cap_row else "") or "").strip()
+                    if not dep_pub_ver:
+                        continue
+                    for aff in affected_rows:
+                        nid = str(aff["node_id"])
+                        await conn.execute(
+                            """
+                            INSERT INTO master_node_entitlements (
+                                node_id, cap_id, granted_version, pin_version, status,
+                                apply_reason, expires_at, granted_by, updated_at
+                            ) VALUES (?, ?, ?, 0, 'ACTIVE', '主能力升级连带依赖授权', ?, ?, ?)
+                            ON CONFLICT(node_id, cap_id) DO UPDATE SET
+                                granted_version = CASE
+                                    WHEN master_node_entitlements.pin_version = 1 THEN master_node_entitlements.granted_version
+                                    ELSE excluded.granted_version
+                                END,
+                                status = 'ACTIVE',
+                                expires_at = COALESCE(excluded.expires_at, master_node_entitlements.expires_at),
+                                updated_at = excluded.updated_at
+                            """,
+                            (nid, dep_id, dep_pub_ver, aff.get("expires_at"), str(aff.get("granted_by") or "master_publish"), now),
+                        )
+
             for nid in affected_nodes:
                 await conn.execute(
                     "UPDATE master_client_nodes SET policy_version = policy_version + 1, updated_at = ? WHERE node_id = ?",
@@ -1297,7 +1337,10 @@ class MasterRepository:
                 SELECT c.cap_id, c.cap_type, c.name, c.domain, c.description, c.published_version,
                        COALESCE(c.catalog_visibility, 'PUBLIC') AS catalog_visibility,
                        COALESCE(c.bundle_summary_json, '{{}}') AS bundle_summary_json,
-                       v.oss_object_key, v.artifact_sha256, v.sanitized_meta_json, v.published_at
+                       v.oss_object_key, v.artifact_sha256,
+                       COALESCE(v.artifact_size_bytes, 0) AS artifact_size_bytes,
+                       COALESCE(v.change_log, '') AS change_log,
+                       v.sanitized_meta_json, v.published_at
                 FROM master_capabilities c
                 JOIN master_capability_versions v
                   ON c.cap_id = v.cap_id AND c.published_version = v.version
@@ -1380,7 +1423,10 @@ class MasterRepository:
             cur = await conn.execute(
                 """
                 SELECT e.*, c.cap_type, c.name, c.domain, c.readonly_vault_ref,
-                       v.oss_object_key, v.artifact_sha256, v.sanitized_meta_json, v.access_policies_json
+                       v.oss_object_key, v.artifact_sha256,
+                       COALESCE(v.artifact_size_bytes, 0) AS artifact_size_bytes,
+                       COALESCE(v.change_log, '') AS change_log,
+                       v.sanitized_meta_json, v.access_policies_json
                 FROM master_node_entitlements e
                 JOIN master_capabilities c ON e.cap_id = c.cap_id
                 JOIN master_capability_versions v

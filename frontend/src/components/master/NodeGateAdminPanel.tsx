@@ -326,8 +326,31 @@ export function NodeGateAdminPanel() {
       body: JSON.stringify({ approved, expires_days: 365, pin_version: false }),
     });
     if (res.ok) {
-      setStatusBanner(approved ? '已批准能力调用授权，将在下次心跳生效' : '已拒绝/吊销能力授权');
+      setStatusBanner(approved ? '已批准能力调用授权，用户端即可点击下载部署' : '已拒绝/吊销能力授权');
       loadAll();
+    }
+  };
+
+  const handleForceUninstallEntitlement = async (ent: EntitlementItem) => {
+    const label = ent.cap_name || ent.cap_id;
+    if (
+      !confirm(
+        `确定要强制卸载节点 ${ent.node_id} 上的能力「${label}」吗？\n操作后将吊销该能力及专属捆绑组件授权，客户端在下次同步/心跳时将自动彻底卸载（历史对话记录保留不受影响）。`
+      )
+    ) {
+      return;
+    }
+    const res = await apiFetch(`/api/v1/master/admin/entitlements/${ent.id}/revoke`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: '主控后台强制卸载' }),
+    });
+    const json = await res.json().catch(() => ({}));
+    if (res.ok) {
+      setStatusBanner(`已对节点 ${ent.node_id} 下发「${label}」强制卸载指令，客户端同步后即刻卸载`);
+      loadAll();
+    } else {
+      setStatusBanner(String(json?.detail || '强制卸载失败'));
     }
   };
 
@@ -845,7 +868,7 @@ export function NodeGateAdminPanel() {
                       状态：{ent.status} · 版本：v{ent.granted_version} · 说明：{ent.apply_reason || '无'}
                     </div>
                   </div>
-                  {ent.status === 'PENDING' && (
+                  {ent.status === 'PENDING' ? (
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
@@ -862,7 +885,16 @@ export function NodeGateAdminPanel() {
                         拒绝
                       </button>
                     </div>
-                  )}
+                  ) : ent.status === 'ACTIVE' ? (
+                    <button
+                      type="button"
+                      onClick={() => handleForceUninstallEntitlement(ent)}
+                      className="px-2.5 py-1 rounded-lg border border-rose-500/50 bg-rose-500/10 text-rose-500 hover:bg-rose-500/20 font-medium"
+                      title="吊销授权并通知客户端彻底卸载此能力"
+                    >
+                      强制卸载
+                    </button>
+                  ) : null}
                 </div>
               ))
             )}

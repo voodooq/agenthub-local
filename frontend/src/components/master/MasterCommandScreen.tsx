@@ -819,7 +819,19 @@ export function MasterCommandScreen({ onBack }: MasterCommandScreenProps) {
         onActionCompleted={(notice) => {
           setToastNotice(notice);
           void loadOverview();
-          if (drawerMode === 'message') setDrawerOpen(false);
+          if (drawerMode === 'message') {
+            setDrawerOpen(false);
+          } else if (drawerMode === 'node' && activeNode) {
+            void apiFetch(`/api/v1/master/admin/dashboard/nodes/${encodeURIComponent(activeNode.node_id)}`)
+              .then((r) => r.json())
+              .then((j) => {
+                if (j?.success) {
+                  setNodeEntitlements(j.data?.entitlements || []);
+                  if (j.data?.node) setActiveNode(j.data.node);
+                }
+              })
+              .catch(() => {});
+          }
         }}
       />
     </div>

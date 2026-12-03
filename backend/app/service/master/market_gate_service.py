@@ -969,7 +969,118 @@ class MarketGateService:
 
         updated["auto_granted_dependencies"] = auto_granted
         updated["missing_dependencies"] = missing_deps
+        if not payload.approved:
+            auto_revoked = await self._revoke_exclusive_bundled_dependencies(
+                node_id=str(updated.get("node_id") or ""),
+                cap_id=str(updated.get("cap_id") or ""),
+                granted_version=str(updated.get("granted_version") or ""),
+                actor=granted_by,
+            )
+            updated["auto_revoked_dependencies"] = auto_revoked
         return updated
+
+    async def revoke_entitlement(
+        self,
+        entitlement_id: int,
+        *,
+        granted_by: str,
+        reason: str = "主控管理员强制卸载并吊销授权",
+    ) -> dict[str, Any]:
+        """主控管理员强制吊销节点单项能力授权并触发客户端彻底卸载。"""
+        try:
+            updated = await MasterRepository.review_entitlement(
+                entitlement_id=entitlement_id,
+                approved=False,
+                expires_at=None,
+                pin_version=False,
+                granted_by=granted_by,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        node_id = str(updated.get("node_id") or "")
+        cap_id = str(updated.get("cap_id") or "")
+        ver = str(updated.get("granted_version") or "")
+        auto_revoked = await self._revoke_exclusive_bundled_dependencies(
+            node_id=node_id,
+            cap_id=cap_id,
+            granted_version=ver,
+            actor=granted_by,
+        )
+        updated["auto_revoked_dependencies"] = auto_revoked
+        await MasterRepository.record_security_audit_event(
+            node_id=node_id,
+            level="L2",
+            event_type="CAPABILITY_FORCE_UNINSTALLED",
+            summary={
+                "cap_id": cap_id,
+                "version": ver,
+                "auto_revoked_dependencies": auto_revoked,
+                "actor": granted_by,
+                "reason": reason.strip()[:200],
+            },
+        )
+        return updated
+
+    async def _revoke_exclusive_bundled_dependencies(
+        self,
+        *,
+        node_id: str,
+        cap_id: str,
+        granted_version: str,
+        actor: str,
+    ) -> list[str]:
+        """吊销主能力时，安全连带收回仅随该主能力捆绑且未被同节点其他活跃能力共用的子依赖。"""
+        if not node_id or not cap_id or not granted_version:
+            return []
+        ver_row = await MasterRepository.get_capability_version(cap_id, granted_version)
+        if not ver_row:
+            return []
+        try:
+            meta = json.loads(ver_row.get("sanitized_meta_json") or "{}")
+        except (json.JSONDecodeError, TypeError):
+            meta = {}
+        deps = meta.get("dependencies") if isinstance(meta, dict) and isinstance(meta.get("dependencies"), list) else []
+        dep_ids = [str(d.get("cap_id") if isinstance(d, dict) else d).strip() for d in deps]
+        dep_ids = [d for d in dep_ids if d and d != cap_id]
+        if not dep_ids:
+            return []
+
+        active_ents = await MasterRepository.list_active_entitlements_with_versions(node_id)
+        shared_refs: set[str] = set()
+        ent_id_by_cap: dict[str, int] = {}
+        for other in active_ents:
+            o_id = str(other.get("cap_id") or "").strip()
+            if o_id and other.get("id") is not None:
+                ent_id_by_cap[o_id] = int(other["id"])
+            if o_id == cap_id:
+                continue
+            try:
+                o_meta = json.loads(other.get("sanitized_meta_json") or "{}")
+            except (json.JSONDecodeError, TypeError):
+                o_meta = {}
+            o_deps = o_meta.get("dependencies") if isinstance(o_meta, dict) and isinstance(o_meta.get("dependencies"), list) else []
+            for od in o_deps:
+                od_id = str(od.get("cap_id") if isinstance(od, dict) else od).strip()
+                if od_id:
+                    shared_refs.add(od_id)
+
+        revoked_deps: list[str] = []
+        for did in dep_ids:
+            if did in shared_refs or did not in ent_id_by_cap:
+                continue
+            dep_cap = await MasterRepository.get_capability(did)
+            if not dep_cap or str(dep_cap.get("catalog_visibility") or "PUBLIC") != "BUNDLED_ONLY":
+                continue
+            await MasterRepository.review_entitlement(
+                entitlement_id=ent_id_by_cap[did],
+                approved=False,
+                expires_at=None,
+                pin_version=False,
+                granted_by=actor,
+            )
+            revoked_deps.append(did)
+        return revoked_deps
 
 
 market_gate_service = MarketGateService()

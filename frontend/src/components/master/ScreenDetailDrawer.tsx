@@ -164,6 +164,40 @@ export function ScreenDetailDrawer({
     }
   };
 
+  const handleForceUninstallEntitlement = async (ent: NodeEntitlementDetail) => {
+    if (!isControlUnlocked) {
+      onRequestUnlock();
+      return;
+    }
+    const label = ent.cap_name || ent.cap_id;
+    if (
+      !confirm(
+        `确定要强制卸载该节点上的能力「${label}」吗？\n客户端将在下次同步/心跳时彻底卸载该能力及其专属捆绑依赖。`
+      )
+    ) {
+      return;
+    }
+    setActionBusy(true);
+    setActionError('');
+    try {
+      const res = await apiFetch(`/api/v1/master/admin/entitlements/${ent.id}/revoke`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: '态势大屏手动强制卸载' }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setActionError(String(json?.detail || '强制卸载失败，请检查管理密钥状态'));
+        return;
+      }
+      onActionCompleted(`已下发「${label}」强制卸载指令`);
+    } catch (e) {
+      setActionError(e instanceof Error ? e.message : '网络请求异常');
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
   const handleKillSwitch = async (targetAction: 'SUSPEND' | 'RESTORE') => {
     if (!node) return;
     setActionBusy(true);
@@ -473,17 +507,29 @@ export function ScreenDetailDrawer({
                             {ent.installed_version ? ` · 已装 v${ent.installed_version}` : ''}
                           </div>
                         </div>
-                        <span
-                          className={`px-2 py-0.5 rounded-full text-[10px] font-semibold shrink-0 ${
-                            ent.status === 'ACTIVE'
-                              ? 'bg-emerald-500/15 text-emerald-400'
-                              : ent.status === 'PENDING'
-                                ? 'bg-amber-500/15 text-amber-400'
-                                : 'bg-slate-700/60 text-slate-300'
-                          }`}
-                        >
-                          {ent.status}
-                        </span>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {ent.status === 'ACTIVE' && (
+                            <button
+                              type="button"
+                              disabled={actionBusy}
+                              onClick={() => handleForceUninstallEntitlement(ent)}
+                              className="px-2 py-0.5 rounded bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-400 text-[10px] font-medium disabled:opacity-50"
+                            >
+                              强制卸载
+                            </button>
+                          )}
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                              ent.status === 'ACTIVE'
+                                ? 'bg-emerald-500/15 text-emerald-400'
+                                : ent.status === 'PENDING'
+                                  ? 'bg-amber-500/15 text-amber-400'
+                                  : 'bg-slate-700/60 text-slate-300'
+                            }`}
+                          >
+                            {ent.status}
+                          </span>
+                        </div>
                       </div>
                     ))}
                   </div>

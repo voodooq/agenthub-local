@@ -342,12 +342,8 @@ async def trigger_edge_heartbeat_now() -> dict[str, Any]:
             try:
                 from ...service.edge.capability_installer import capability_installer
 
-                state_cur = await EdgeRepository.get_edge_state()
-                await capability_installer.sync_entitlements(
-                    eval_new.entitlements,
-                    node_id=eval_new.node_id,
-                    master_base_url=str((state_cur or {}).get("master_base_url") or ""),
-                )
+                # 手动同步策略时同步吊销/运行态安全边界，具体资产下载安装由前端显式点击触发并展示进度
+                await capability_installer.sync_policy_state_only(eval_new.entitlements)
             except Exception:
                 pass
         return {"success": True, "action": action, "data": asdict(eval_new)}
@@ -383,7 +379,96 @@ async def local_apply_market_access(payload: LocalMarketApplyRequest) -> dict[st
 
 @router.get("/market/catalog")
 async def local_get_market_catalog() -> dict[str, Any]:
-    return await _post_or_get_master(method="GET", path="/api/v1/master/edge/market/catalog")
+    res = await _post_or_get_master(method="GET", path="/api/v1/master/edge/market/catalog")
+    items = list(res.get("data") or [])
+    eval_cur = await edge_policy_guard.evaluate_edge_runtime_gate()
+    ent_map = {
+        str(e.get("cap_id") or "").strip(): e
+        for e in (eval_cur.entitlements or [])
+        if str(e.get("cap_id") or "").strip()
+    }
+    installed_rows = await EdgeRepository.list_installed_capabilities()
+    inst_map = {
+        str(row.get("cap_id") or "").strip(): row
+        for row in installed_rows
+        if str(row.get("status") or "") == "ACTIVE"
+    }
+
+    pending_install_count = 0
+    update_available_count = 0
+    for it in items:
+        cid = str(it.get("cap_id") or "").strip()
+        ent_status = str(it.get("entitlement_status") or "NONE")
+        pub_ver = str(it.get("published_version") or "").strip()
+        ent_entry = ent_map.get(cid) or {}
+        granted_ver = str(it.get("granted_version") or ent_entry.get("version") or pub_ver).strip()
+        target_ver = granted_ver or pub_ver
+
+        inst_row = inst_map.get(cid)
+        installed_ver = str(inst_row.get("installed_version") or "").strip() if inst_row else ""
+        it["installed_version"] = installed_ver
+        it["granted_version"] = granted_ver
+
+        total_size_bytes = int(it.get("artifact_size_bytes") or ent_entry.get("artifact_size_bytes") or 0)
+        updatable_components: list[dict[str, Any]] = []
+        if ent_status == "ACTIVE" and inst_row and installed_ver and target_ver and installed_ver != target_ver:
+            updatable_components.append(
+                {
+                    "cap_id": cid,
+                    "name": str(it.get("name") or cid),
+                    "cap_type": str(it.get("cap_type") or ""),
+                    "from_version": installed_ver,
+                    "to_version": target_ver,
+                }
+            )
+
+        deps = it.get("dependencies")
+        if not isinstance(deps, list) and isinstance(ent_entry.get("sanitized_meta"), dict):
+            deps = ent_entry["sanitized_meta"].get("dependencies")
+        if isinstance(deps, list):
+            for dep in deps:
+                dep_id = str(dep.get("cap_id") if isinstance(dep, dict) else dep).strip()
+                if not dep_id or dep_id == cid:
+                    continue
+                dep_ent = ent_map.get(dep_id) or {}
+                dep_inst = inst_map.get(dep_id)
+                dep_target = str(dep_ent.get("version") or (dep.get("version") if isinstance(dep, dict) else "") or "").strip()
+                dep_inst_ver = str(dep_inst.get("installed_version") or "").strip() if dep_inst else ""
+                dep_sz = int(dep_ent.get("artifact_size_bytes") or 0)
+                if not inst_row or (dep_target and dep_target != dep_inst_ver):
+                    total_size_bytes += dep_sz
+                if ent_status == "ACTIVE" and inst_row and dep_ent and dep_target and dep_target != dep_inst_ver:
+                    updatable_components.append(
+                        {
+                            "cap_id": dep_id,
+                            "name": str(dep_ent.get("name") or dep_id),
+                            "cap_type": str(dep_ent.get("cap_type") or ""),
+                            "from_version": dep_inst_ver or "未安装",
+                            "to_version": dep_target,
+                        }
+                    )
+
+        it["artifact_size_bytes"] = total_size_bytes
+        it["updatable_components"] = updatable_components
+        it["change_log"] = str(it.get("change_log") or ent_entry.get("change_log") or "")
+
+        if ent_status != "ACTIVE":
+            install_state = "NONE"
+        elif not inst_row:
+            install_state = "NOT_INSTALLED"
+            pending_install_count += 1
+        elif (target_ver and installed_ver != target_ver) or len(updatable_components) > 0:
+            install_state = "UPDATE_AVAILABLE"
+            pending_install_count += 1
+            update_available_count += 1
+        else:
+            install_state = "INSTALLED"
+        it["install_state"] = install_state
+
+    res["data"] = items
+    res["pending_install_count"] = pending_install_count
+    res["update_available_count"] = update_available_count
+    return res
 
 
 @router.get("/runbooks")
@@ -1165,6 +1250,112 @@ async def list_edge_installed_capabilities() -> dict[str, Any]:
     """查询本机已从主控下载安装的托管能力列表与版本状态。"""
     items = await EdgeRepository.list_installed_capabilities()
     return {"success": True, "data": items}
+
+
+@router.get("/install-progress")
+async def get_edge_install_progress(cap_id: str | None = None) -> dict[str, Any]:
+    """查询客户端当前或最近一次能力下载与部署进度快照。"""
+    from ...service.edge.capability_installer import capability_installer
+
+    return {"success": True, "data": capability_installer.get_install_progress(cap_id)}
+
+
+@router.post("/capabilities/{cap_id}/install/stream")
+async def install_edge_capability_stream(
+    cap_id: str,
+    payload: dict[str, Any] | None = None,
+) -> StreamingResponse:
+    """用户显式点击下载/更新指定已获批能力（自动包含全部依赖），并实时流式推送 SSE 字节与部署进度。"""
+    from ...service.edge.capability_installer import capability_installer
+    from ...service.edge.heartbeat_agent import edge_heartbeat_agent
+
+    force_reinstall = bool((payload or {}).get("force_reinstall", False))
+    queue: asyncio.Queue[str | None] = asyncio.Queue()
+
+    async def _emit_progress(snap: dict[str, Any]) -> None:
+        ev = json.dumps({"type": "progress", **snap}, ensure_ascii=False)
+        await queue.put(f"data: {ev}\n\n")
+
+    async def _worker() -> None:
+        try:
+            # 1. 下载前先刷新一次最新策略与授权，避免刚在主控审批通过或发版时还未等到 60s 心跳
+            await _emit_progress(
+                {
+                    "cap_id": cap_id,
+                    "status": "syncing_policy",
+                    "percent": 1,
+                    "stage": "正在同步最新授权策略与校验签名...",
+                    "speed_bps": 0,
+                }
+            )
+            try:
+                await edge_heartbeat_agent.sync_once()
+            except Exception as sync_err:
+                logger.debug(f"[EdgeInstall] 安装前预同步跳过，沿用本地有效租约: {sync_err}")
+
+            eval_cur = await edge_policy_guard.evaluate_edge_runtime_gate()
+            state_cur = await EdgeRepository.get_edge_state()
+            if not eval_cur.connected or not eval_cur.valid or not state_cur:
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"边缘节点门禁未解锁或租约无效（{eval_cur.lock_reason or 'NOT_CONNECTED'}）",
+                )
+
+            res = await capability_installer.install_capability_with_dependencies(
+                target_cap_id=cap_id,
+                entitlements=eval_cur.entitlements,
+                node_id=eval_cur.node_id,
+                master_base_url=str(state_cur.get("master_base_url") or ""),
+                force_reinstall=force_reinstall,
+                progress_cb=_emit_progress,
+            )
+            done_ev = json.dumps(
+                {
+                    "type": "done",
+                    "cap_id": cap_id,
+                    "status": "completed",
+                    "percent": 100,
+                    "stage": "下载并部署完成",
+                    "result": res,
+                },
+                ensure_ascii=False,
+            )
+            await queue.put(f"data: {done_ev}\n\n")
+        except HTTPException as exc:
+            err_ev = json.dumps(
+                {"type": "error", "cap_id": cap_id, "status_code": exc.status_code, "detail": exc.detail},
+                ensure_ascii=False,
+            )
+            await queue.put(f"data: {err_ev}\n\n")
+        except Exception as exc:
+            err_ev = json.dumps(
+                {"type": "error", "cap_id": cap_id, "status_code": 400, "detail": str(exc)},
+                ensure_ascii=False,
+            )
+            await queue.put(f"data: {err_ev}\n\n")
+        finally:
+            await queue.put(None)
+
+    async def _sse_gen():
+        task = asyncio.create_task(_worker())
+        try:
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                yield item
+        finally:
+            if not task.done():
+                task.cancel()
+
+    return StreamingResponse(
+        _sse_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.post("/capabilities/feedback")

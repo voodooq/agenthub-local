@@ -253,6 +253,8 @@ class CryptoIssuer:
                     "version": ent["granted_version"],
                     "oss_object_key": ent.get("oss_object_key") or "",
                     "artifact_sha256": ent.get("artifact_sha256") or "",
+                    "artifact_size_bytes": int(ent.get("artifact_size_bytes") or 0),
+                    "change_log": str(ent.get("change_log") or ""),
                     "sanitized_meta": sanitized_meta,
                     "access_policies": access_policies,
                 }

@@ -16,6 +16,10 @@ import {
   X,
   Info,
   RotateCcw,
+  Download,
+  Sparkles,
+  AlertCircle,
+  Loader2,
 } from 'lucide-react';
 import { apiFetch } from '@/utils/apiClient';
 import { useAgentHubRole } from '@/utils/roleAccess';
@@ -60,6 +64,30 @@ interface BundleSummaryInfo {
   components?: BundleComponentItem[];
 }
 
+interface UpdatableComponentItem {
+  cap_id: string;
+  name: string;
+  cap_type: string;
+  from_version: string;
+  to_version: string;
+}
+
+interface InstallProgressState {
+  cap_id: string;
+  name?: string;
+  status: 'idle' | 'syncing_policy' | 'downloading' | 'verifying' | 'installing' | 'completed' | 'failed';
+  percent: number;
+  stage?: string;
+  current_item_index?: number;
+  total_items?: number;
+  current_cap_id?: string;
+  current_cap_name?: string;
+  downloaded_bytes?: number;
+  total_bytes?: number;
+  speed_bps?: number;
+  error?: string;
+}
+
 interface CatalogItem {
   cap_id: string;
   cap_type: string;
@@ -72,7 +100,30 @@ interface CatalogItem {
   bundle_summary?: BundleSummaryInfo;
   catalog_visibility?: string;
   published_version: string;
+  granted_version?: string;
+  installed_version?: string;
+  install_state?: 'NONE' | 'NOT_INSTALLED' | 'INSTALLED' | 'UPDATE_AVAILABLE';
+  artifact_size_bytes?: number;
+  change_log?: string;
+  updatable_components?: UpdatableComponentItem[];
   entitlement_status: string;
+}
+
+function formatByteSize(bytes?: number): string {
+  const b = Number(bytes || 0);
+  if (b <= 0) return '';
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+  if (b < 1024 * 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatTransferSpeed(bps?: number): string {
+  const s = Number(bps || 0);
+  if (s <= 0) return '';
+  if (s < 1024) return `${s} B/s`;
+  if (s < 1024 * 1024) return `${(s / 1024).toFixed(1)} KB/s`;
+  return `${(s / (1024 * 1024)).toFixed(2)} MB/s`;
 }
 
 const CAP_TYPE_LABELS: Record<string, string> = {
@@ -119,6 +170,9 @@ export function CapabilityMarketView() {
   const [feedbackComment, setFeedbackComment] = useState('');
   const [feedbackRating, setFeedbackRating] = useState<1 | -1>(1);
   const [busy, setBusy] = useState(false);
+  const [pendingInstallCount, setPendingInstallCount] = useState(0);
+  const [updateAvailableCount, setUpdateAvailableCount] = useState(0);
+  const [installProgressByCap, setInstallProgressByCap] = useState<Record<string, InstallProgressState>>({});
 
   // 市场搜索与多维筛选状态
   const [searchQuery, setSearchQuery] = useState('');
@@ -194,12 +248,27 @@ export function CapabilityMarketView() {
         const st: EdgeStatusData = stJson.data;
         setEdgeStatus(st);
         if (st.connected && st.valid && st.market_status === 'APPROVED') {
-          const catRes = await apiFetch('/api/v1/edge/market/catalog');
+          const [catRes, progRes] = await Promise.all([
+            apiFetch('/api/v1/edge/market/catalog'),
+            apiFetch('/api/v1/edge/install-progress'),
+          ]);
           if (catRes.ok) {
-            setCatalog((await catRes.json()).data || []);
+            const catJson = await catRes.json();
+            setCatalog(catJson.data || []);
+            setPendingInstallCount(Number(catJson.pending_install_count || 0));
+            setUpdateAvailableCount(Number(catJson.update_available_count || 0));
+          }
+          if (progRes.ok) {
+            const progJson = await progRes.json();
+            const snap = progJson?.data as InstallProgressState | undefined;
+            if (snap?.cap_id && snap.status && snap.status !== 'idle' && snap.status !== 'completed') {
+              setInstallProgressByCap((prev) => ({ ...prev, [snap.cap_id]: snap }));
+            }
           }
         } else {
           setCatalog([]);
+          setPendingInstallCount(0);
+          setUpdateAvailableCount(0);
         }
       }
     } finally {
@@ -262,8 +331,99 @@ export function CapabilityMarketView() {
       body: JSON.stringify({ cap_id: capId, reason: '业务工作区申请使用' }),
     });
     if (res.ok) {
-      setBanner(`已提交能力 ${capId} 授权申请`);
+      setBanner(`已提交能力 ${capId} 授权申请，主控管理员审批通过后即可在下方点击下载部署`);
       loadEdgeStatusAndCatalog();
+    }
+  };
+
+  const handleInstallOrUpdateCap = async (item: CatalogItem, forceReinstall = false) => {
+    const capId = item.cap_id;
+    setBanner('');
+    setInstallProgressByCap((prev) => ({
+      ...prev,
+      [capId]: {
+        cap_id: capId,
+        name: item.name,
+        status: 'syncing_policy',
+        percent: 1,
+        stage: '正在连接主控校验最新授权与包信息...',
+      },
+    }));
+
+    try {
+      const res = await apiFetch(`/api/v1/edge/capabilities/${encodeURIComponent(capId)}/install/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force_reinstall: forceReinstall }),
+      });
+      if (!res.ok || !res.body) {
+        const errJson = await res.json().catch(() => ({}));
+        throw new Error(String(errJson?.detail || `安装请求失败 (HTTP ${res.status})`));
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const parts = buffer.split('\n\n');
+        buffer = parts.pop() || '';
+        for (const chunk of parts) {
+          const line = chunk
+            .split('\n')
+            .find((l) => l.startsWith('data:'));
+          if (!line) continue;
+          const rawJson = line.slice(5).trim();
+          if (!rawJson) continue;
+          let evt: Record<string, unknown> | null = null;
+          try {
+            evt = JSON.parse(rawJson);
+          } catch {
+            continue;
+          }
+          if (!evt) continue;
+          if (evt.type === 'progress') {
+            setInstallProgressByCap((prev) => ({
+              ...prev,
+              [capId]: {
+                ...(prev[capId] || { cap_id: capId }),
+                ...(evt as unknown as InstallProgressState),
+              },
+            }));
+          } else if (evt.type === 'done') {
+            setInstallProgressByCap((prev) => ({
+              ...prev,
+              [capId]: {
+                cap_id: capId,
+                name: item.name,
+                status: 'completed',
+                percent: 100,
+                stage: String(evt.stage || '下载并部署完成'),
+              },
+            }));
+            setBanner(`能力「${item.name}」已成功下载并部署到本地（v${item.granted_version || item.published_version}）`);
+            await loadEdgeStatusAndCatalog();
+          } else if (evt.type === 'error') {
+            throw new Error(String(evt.detail || '下载或部署异常'));
+          }
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '下载过程中出现网络异常';
+      setInstallProgressByCap((prev) => ({
+        ...prev,
+        [capId]: {
+          ...(prev[capId] || { cap_id: capId, percent: 0 }),
+          cap_id: capId,
+          name: item.name,
+          status: 'failed',
+          stage: '下载或部署失败',
+          error: msg,
+        },
+      }));
+      setBanner(`能力「${item.name}」下载失败：${msg}（支持点击断点续传重试）`);
     }
   };
 
@@ -513,6 +673,19 @@ export function CapabilityMarketView() {
               </form>
             ) : (
               <div className="space-y-3">
+                {(pendingInstallCount > 0 || updateAvailableCount > 0) && (
+                  <div className="px-4 py-2.5 rounded-2xl border border-sky-500/40 bg-sky-500/10 text-xs flex flex-wrap items-center justify-between gap-2 text-sky-700 dark:text-sky-300">
+                    <div className="flex items-center gap-2">
+                      <Sparkles className="w-4 h-4 shrink-0" />
+                      <span>
+                        {updateAvailableCount > 0
+                          ? `检测到 ${updateAvailableCount} 项已装能力有新版本更新，共有 ${pendingInstallCount} 项待下载/更新部署，请点击对应卡片下载。`
+                          : `您有 ${pendingInstallCount} 项主控已审批通过的能力待下载安装，点击下方卡片「下载并安装」即可开始部署。`}
+                      </span>
+                    </div>
+                  </div>
+                )}
+
                 {/* 市场搜索与多维筛选工具栏 */}
                 <div className="p-3.5 rounded-2xl border border-[var(--border-subtle)] bg-[var(--card-bg)] space-y-2.5 text-xs">
                   <div className="flex flex-wrap items-center gap-2">
@@ -631,6 +804,15 @@ export function CapabilityMarketView() {
                   ) : (
                     filteredCatalog.map((item) => {
                       const summaryText = cleanPlainCardSummary(item);
+                      const prog = installProgressByCap[item.cap_id];
+                      const isInstallingNow =
+                        prog && ['syncing_policy', 'downloading', 'verifying', 'installing'].includes(prog.status);
+                      const isFailedNow = prog && prog.status === 'failed';
+                      const sizeLabel = formatByteSize(item.artifact_size_bytes);
+                      const targetVer = item.granted_version || item.published_version;
+                      const isUpdateAvail = item.install_state === 'UPDATE_AVAILABLE';
+                      const isInstalled = item.install_state === 'INSTALLED';
+
                       return (
                         <div
                           key={item.cap_id}
@@ -642,15 +824,41 @@ export function CapabilityMarketView() {
                                 <div className="font-semibold text-sm truncate">{item.name}</div>
                                 <div className="text-[11px] text-[var(--fg-secondary)] font-mono truncate">
                                   领域：{item.domain || 'general'} · {item.cap_id}
+                                  {sizeLabel ? ` · 约 ${sizeLabel}` : ''}
                                 </div>
                               </div>
-                              <span className="px-2 py-0.5 rounded border border-[var(--border-subtle)] font-mono text-[10px] shrink-0">
-                                {CAP_TYPE_LABELS[item.cap_type] || item.cap_type} · v{item.published_version}
-                              </span>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                {isUpdateAvail && (
+                                  <span className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/40 text-amber-600 dark:text-amber-300 font-semibold text-[10px]">
+                                    发现更新 v{targetVer}
+                                  </span>
+                                )}
+                                <span className="px-2 py-0.5 rounded border border-[var(--border-subtle)] font-mono text-[10px]">
+                                  {CAP_TYPE_LABELS[item.cap_type] || item.cap_type} · v{targetVer}
+                                </span>
+                              </div>
                             </div>
                             <p className="text-xs leading-relaxed text-[var(--fg-secondary)] line-clamp-3">
                               {summaryText}
                             </p>
+                            {isUpdateAvail && (
+                              <div className="px-2.5 py-2 rounded-xl border border-amber-500/30 bg-amber-500/10 text-[11px] text-amber-700 dark:text-amber-300 space-y-1">
+                                <div className="font-medium flex items-center gap-1.5">
+                                  <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                                  <span>
+                                    本地版本 v{item.installed_version} → 主控新版 v{targetVer}
+                                    {item.updatable_components && item.updatable_components.length > 0
+                                      ? `（含 ${item.updatable_components.length} 项组件更新）`
+                                      : ''}
+                                  </span>
+                                </div>
+                                {item.change_log && (
+                                  <div className="text-[10px] opacity-90 line-clamp-2">
+                                    更新说明：{item.change_log}
+                                  </div>
+                                )}
+                              </div>
+                            )}
                             {item.cap_type === 'expert' &&
                               (Number(item.bundle_summary?.total_dependencies || 0) > 0 ||
                                 (item.dependencies && item.dependencies.length > 0)) && (
@@ -674,48 +882,130 @@ export function CapabilityMarketView() {
                                   )}
                                 </div>
                               )}
+
+                            {/* 实时下载与装配进度条 */}
+                            {isInstallingNow && prog && (
+                              <div className="p-2.5 rounded-xl border border-sky-500/40 bg-sky-500/10 space-y-1.5">
+                                <div className="flex items-center justify-between text-[11px] font-medium text-sky-700 dark:text-sky-300">
+                                  <span className="flex items-center gap-1.5 truncate">
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                                    <span className="truncate">{prog.stage || '正在准备下载...'}</span>
+                                  </span>
+                                  <span className="font-mono shrink-0 ml-2">{prog.percent || 0}%</span>
+                                </div>
+                                <div className="h-1.5 w-full rounded-full bg-sky-500/20 overflow-hidden">
+                                  <div
+                                    className="h-full rounded-full bg-sky-500 transition-all duration-200"
+                                    style={{ width: `${Math.max(3, Math.min(100, Number(prog.percent || 0)))}%` }}
+                                  />
+                                </div>
+                                {(Number(prog.total_bytes || 0) > 0 || Number(prog.downloaded_bytes || 0) > 0) && (
+                                  <div className="flex items-center justify-between text-[10px] font-mono text-[var(--fg-secondary)]">
+                                    <span>
+                                      {formatByteSize(prog.downloaded_bytes) || '0 B'}
+                                      {Number(prog.total_bytes || 0) > 0 ? ` / ${formatByteSize(prog.total_bytes)}` : ''}
+                                    </span>
+                                    <span>{formatTransferSpeed(prog.speed_bps)}</span>
+                                  </div>
+                                )}
+                              </div>
+                            )}
+
+                            {isFailedNow && prog && (
+                              <div className="p-2.5 rounded-xl border border-rose-500/40 bg-rose-500/10 text-[11px] text-rose-600 dark:text-rose-300 flex items-start gap-1.5">
+                                <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                                <span className="break-words">{prog.error || prog.stage || '下载安装失败'}</span>
+                              </div>
+                            )}
                           </div>
-                          <div className="flex items-center justify-between pt-2 border-t border-[var(--border-subtle)]">
-                            <div className="flex items-center gap-2">
-                              <span className="text-[11px] text-[var(--fg-secondary)]">
-                                授权：{item.entitlement_status}
+                          <div className="flex items-center justify-between pt-2 border-t border-[var(--border-subtle)] gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="text-[11px] text-[var(--fg-secondary)] truncate">
+                                {isInstalled
+                                  ? `已装 v${item.installed_version}`
+                                  : isUpdateAvail
+                                    ? `可更新 v${targetVer}`
+                                    : item.entitlement_status === 'ACTIVE'
+                                      ? '已审批待下载'
+                                      : `授权：${item.entitlement_status}`}
                               </span>
                               <button
                                 type="button"
                                 onClick={() => setDetailTargetCap(item)}
-                                className="px-2 py-0.5 rounded-lg border border-[var(--border-subtle)] text-[11px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] flex items-center gap-1"
+                                className="px-2 py-0.5 rounded-lg border border-[var(--border-subtle)] text-[11px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] flex items-center gap-1 shrink-0"
                               >
                                 <Info className="w-3 h-3" />
                                 <span>详情</span>
                               </button>
                             </div>
                             {item.entitlement_status === 'ACTIVE' ? (
-                              <div className="flex items-center gap-2">
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setFeedbackTargetCap(item);
-                                    setFeedbackRating(1);
-                                    setFeedbackComment('');
-                                  }}
-                                  className="px-2 py-0.5 rounded-lg border border-[var(--border-subtle)] text-[11px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] flex items-center gap-1"
-                                  title="向主控与能力开发者发送使用评价"
-                                >
-                                  <ThumbsUp className="w-3 h-3" />
-                                  <span>评价</span>
-                                </button>
-                                <span className="text-emerald-500 font-medium flex items-center gap-1">
-                                  <CheckCircle2 className="w-3.5 h-3.5" />
-                                  <span>已授权</span>
-                                </span>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                {isInstalled && !isInstallingNow && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setFeedbackTargetCap(item);
+                                        setFeedbackRating(1);
+                                        setFeedbackComment('');
+                                      }}
+                                      className="px-2 py-1 rounded-lg border border-[var(--border-subtle)] text-[11px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] flex items-center gap-1"
+                                      title="向主控与能力开发者发送使用评价"
+                                    >
+                                      <ThumbsUp className="w-3 h-3" />
+                                      <span>评价</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleInstallOrUpdateCap(item, true)}
+                                      className="px-2 py-1 rounded-lg border border-[var(--border-subtle)] text-[11px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] flex items-center gap-1"
+                                      title="强制重新下载并覆盖本地部署"
+                                    >
+                                      <RotateCcw className="w-3 h-3" />
+                                      <span>重装</span>
+                                    </button>
+                                    <span className="text-emerald-500 font-medium flex items-center gap-1 pl-0.5">
+                                      <CheckCircle2 className="w-3.5 h-3.5" />
+                                      <span>已安装</span>
+                                    </span>
+                                  </>
+                                )}
+                                {!isInstalled && !isInstallingNow && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleInstallOrUpdateCap(item, isFailedNow || isUpdateAvail)}
+                                    className={`px-3 py-1 rounded-lg font-medium flex items-center gap-1.5 ${
+                                      isUpdateAvail
+                                        ? 'bg-amber-600 hover:bg-amber-500 text-white'
+                                        : 'bg-sky-600 hover:bg-sky-500 text-white'
+                                    }`}
+                                  >
+                                    <Download className="w-3.5 h-3.5" />
+                                    <span>
+                                      {isFailedNow
+                                        ? '断点续传重试'
+                                        : isUpdateAvail
+                                          ? `更新至 v${targetVer}`
+                                          : sizeLabel
+                                            ? `下载并安装 (${sizeLabel})`
+                                            : '下载并安装'}
+                                    </span>
+                                  </button>
+                                )}
+                                {isInstallingNow && (
+                                  <span className="text-sky-500 font-medium flex items-center gap-1">
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                    <span>部署中...</span>
+                                  </span>
+                                )}
                               </div>
                             ) : item.entitlement_status === 'PENDING' ? (
-                              <span className="text-amber-500 font-medium">审批中</span>
+                              <span className="text-amber-500 font-medium shrink-0">审批中</span>
                             ) : (
                               <button
                                 type="button"
                                 onClick={() => handleSubscribeCap(item.cap_id)}
-                                className="px-3 py-1 rounded-lg bg-[var(--fg-primary)] text-[var(--bg-primary)] font-medium"
+                                className="px-3 py-1 rounded-lg bg-[var(--fg-primary)] text-[var(--bg-primary)] font-medium shrink-0"
                               >
                                 申请使用
                               </button>
@@ -913,6 +1203,28 @@ export function CapabilityMarketView() {
                   >
                     关闭
                   </button>
+                  {detailTargetCap.entitlement_status === 'ACTIVE' &&
+                    detailTargetCap.install_state !== 'INSTALLED' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const targetItem = detailTargetCap;
+                          setDetailTargetCap(null);
+                          void handleInstallOrUpdateCap(
+                            targetItem,
+                            targetItem.install_state === 'UPDATE_AVAILABLE'
+                          );
+                        }}
+                        className="px-4 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-semibold text-xs flex items-center gap-1.5"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>
+                          {detailTargetCap.install_state === 'UPDATE_AVAILABLE'
+                            ? `立即更新至 v${detailTargetCap.granted_version || detailTargetCap.published_version}`
+                            : '立即下载并安装'}
+                        </span>
+                      </button>
+                    )}
                   {detailTargetCap.entitlement_status !== 'ACTIVE' &&
                     detailTargetCap.entitlement_status !== 'PENDING' && (
                       <button

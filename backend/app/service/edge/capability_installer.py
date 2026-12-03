@@ -16,13 +16,13 @@ import shutil
 import time
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 import httpx
 
 from ...core.config import settings
 from ...core.logging_config import logger
-from ...core.proxy_helper import build_master_httpx_kwargs
+from ...core.proxy_helper import build_master_httpx_kwargs, strip_proxy_from_httpx_kwargs
 from ...repository.db import db_manager
 from ...repository.edge_repository import EdgeRepository
 from .asset_packager import is_remote_http_mcp_config, sanitize_relative_write_dirs
@@ -85,6 +85,101 @@ def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
 class CapabilityInstaller:
     """边缘端能力资产隔离安装与原子热更新管理器。"""
 
+    _install_progress_map: dict[str, dict[str, Any]] = {}
+    _PRIORITY_MAP: dict[str, int] = {
+        "skill": 0,
+        "mcp": 1,
+        "kb": 2,
+        "wiki": 3,
+        "schema": 4,
+        "runbook": 5,
+        "expert": 6,
+    }
+
+    @classmethod
+    def get_install_progress(cls, cap_id: str | None = None) -> dict[str, Any]:
+        """读取指定或当前最近一次能力安装进度快照。"""
+        if cap_id:
+            snap = cls._install_progress_map.get(cap_id)
+            return dict(snap) if snap else {"cap_id": cap_id, "status": "idle", "percent": 0}
+        if not cls._install_progress_map:
+            return {"status": "idle", "percent": 0}
+        active = [
+            v
+            for v in cls._install_progress_map.values()
+            if str(v.get("status") or "") in ("syncing_policy", "downloading", "verifying", "installing")
+        ]
+        if active:
+            active.sort(key=lambda x: float(x.get("updated_at") or 0.0), reverse=True)
+            return dict(active[0])
+        latest = max(cls._install_progress_map.values(), key=lambda x: float(x.get("updated_at") or 0.0))
+        return dict(latest)
+
+    @classmethod
+    def _set_install_progress(cls, target_cap_id: str, **fields: Any) -> dict[str, Any]:
+        prev = dict(cls._install_progress_map.get(target_cap_id) or {})
+        prev.update(fields)
+        prev["cap_id"] = target_cap_id
+        prev["updated_at"] = time.time()
+        cls._install_progress_map[target_cap_id] = prev
+        return dict(prev)
+
+    @staticmethod
+    def _parse_download_total_bytes(resp: httpx.Response, existing_bytes: int, fallback_bytes: int) -> int:
+        content_range = str(resp.headers.get("Content-Range") or "").strip()
+        if "/" in content_range:
+            tail = content_range.rsplit("/", 1)[-1].strip()
+            if tail.isdigit() and int(tail) > 0:
+                return int(tail)
+        raw_len = str(resp.headers.get("Content-Length") or "").strip()
+        if raw_len.isdigit() and int(raw_len) > 0:
+            base = existing_bytes if resp.status_code == 206 else 0
+            return base + int(raw_len)
+        return max(0, int(fallback_bytes or 0))
+
+    @staticmethod
+    async def _send_stream_download_with_proxy_fallback(
+        *,
+        url: str,
+        headers: dict[str, str],
+        client_kwargs: dict[str, Any],
+        part_file: Path,
+        existing_bytes: int,
+        fallback_total_bytes: int,
+        on_bytes_progress: Callable[[int, int], Awaitable[None]] | None,
+    ) -> int:
+        """执行流式下载并汇报字节进度；若命中代理故障自动去代理直连重试。返回 416 表示断点失效需清零重下。"""
+
+        async def _run_once(kw: dict[str, Any]) -> int:
+            async with httpx.AsyncClient(**kw) as client:
+                async with client.stream("GET", url, headers=headers) as resp:
+                    if resp.status_code == 416 and existing_bytes > 0:
+                        return 416
+                    resp.raise_for_status()
+                    is_resume = resp.status_code == 206 and existing_bytes > 0
+                    mode = "ab" if is_resume else "wb"
+                    downloaded = existing_bytes if is_resume else 0
+                    total_bytes = CapabilityInstaller._parse_download_total_bytes(
+                        resp, existing_bytes, fallback_total_bytes
+                    )
+                    if on_bytes_progress is not None:
+                        await on_bytes_progress(downloaded, total_bytes)
+                    with part_file.open(mode) as fh:
+                        async for chunk in resp.aiter_bytes(256 * 1024):
+                            if chunk:
+                                fh.write(chunk)
+                                downloaded += len(chunk)
+                                if on_bytes_progress is not None:
+                                    await on_bytes_progress(downloaded, total_bytes)
+                    return resp.status_code
+
+        try:
+            return await _run_once(client_kwargs)
+        except (httpx.ProxyError, httpx.ConnectError):
+            if "proxy" not in client_kwargs:
+                raise
+            return await _run_once(strip_proxy_from_httpx_kwargs(client_kwargs))
+
     @staticmethod
     async def download_artifact_with_resume(
         *,
@@ -96,13 +191,18 @@ class CapabilityInstaller:
         expected_sha256: str,
         target_file: Path,
         fingerprint_hash: str,
+        expected_size_bytes: int = 0,
+        on_bytes_progress: Callable[[int, int], Awaitable[None]] | None = None,
     ) -> Path:
-        """流式下载托管能力包，支持 local:// HTTP Range 断点续传与 SHA-256 严格验真。"""
+        """流式下载托管能力包，支持 local:// HTTP Range 断点续传、实时字节回调与 SHA-256 严格验真。"""
         target_file.parent.mkdir(parents=True, exist_ok=True)
         part_file = target_file.parent / f"{target_file.name}.part"
         expected_clean = (expected_sha256 or "").strip().lower()
 
         if target_file.is_file() and expected_clean and _sha256_file(target_file) == expected_clean:
+            if on_bytes_progress is not None:
+                sz = target_file.stat().st_size
+                await on_bytes_progress(sz, sz)
             return target_file
 
         clean_base, basic_auth = parse_master_url_auth(master_base_url)
@@ -120,37 +220,41 @@ class CapabilityInstaller:
             if existing_bytes > 0:
                 headers["Range"] = f"bytes={existing_bytes}-"
 
-            async with httpx.AsyncClient(
-                **build_master_httpx_kwargs(url, timeout=120.0, connect_timeout=20.0, auth=basic_auth)
-            ) as client:
-                async with client.stream("GET", url, headers=headers) as resp:
-                    if resp.status_code == 416 and existing_bytes > 0:
-                        part_file.unlink(missing_ok=True)
-                        headers.pop("Range", None)
-                        return await CapabilityInstaller.download_artifact_with_resume(
-                            node_id=node_id,
-                            master_base_url=master_base_url,
-                            cap_id=cap_id,
-                            version=version,
-                            oss_object_key=oss_object_key,
-                            expected_sha256=expected_sha256,
-                            target_file=target_file,
-                            fingerprint_hash=fingerprint_hash,
-                        )
-                    resp.raise_for_status()
-                    mode = "ab" if resp.status_code == 206 and existing_bytes > 0 else "wb"
-                    with part_file.open(mode) as fh:
-                        async for chunk in resp.aiter_bytes(1024 * 1024):
-                            if chunk:
-                                fh.write(chunk)
+            client_kw = build_master_httpx_kwargs(url, timeout=180.0, connect_timeout=20.0, auth=basic_auth)
+            status_code = await CapabilityInstaller._send_stream_download_with_proxy_fallback(
+                url=url,
+                headers=headers,
+                client_kwargs=client_kw,
+                part_file=part_file,
+                existing_bytes=existing_bytes,
+                fallback_total_bytes=expected_size_bytes,
+                on_bytes_progress=on_bytes_progress,
+            )
+            if status_code == 416 and existing_bytes > 0:
+                part_file.unlink(missing_ok=True)
+                return await CapabilityInstaller.download_artifact_with_resume(
+                    node_id=node_id,
+                    master_base_url=master_base_url,
+                    cap_id=cap_id,
+                    version=version,
+                    oss_object_key=oss_object_key,
+                    expected_sha256=expected_sha256,
+                    target_file=target_file,
+                    fingerprint_hash=fingerprint_hash,
+                    expected_size_bytes=expected_size_bytes,
+                    on_bytes_progress=on_bytes_progress,
+                )
         elif oss_object_key.startswith(("http://", "https://")):
-            async with httpx.AsyncClient(timeout=120.0) as client:
-                async with client.stream("GET", oss_object_key) as resp:
-                    resp.raise_for_status()
-                    with part_file.open("wb") as fh:
-                        async for chunk in resp.aiter_bytes(1024 * 1024):
-                            if chunk:
-                                fh.write(chunk)
+            client_kw = build_master_httpx_kwargs(oss_object_key, timeout=180.0, connect_timeout=20.0)
+            await CapabilityInstaller._send_stream_download_with_proxy_fallback(
+                url=oss_object_key,
+                headers={},
+                client_kwargs=client_kw,
+                part_file=part_file,
+                existing_bytes=0,
+                fallback_total_bytes=expected_size_bytes,
+                on_bytes_progress=on_bytes_progress,
+            )
         else:
             raise ValueError(f"UNSUPPORTED_OSS_OBJECT_KEY: {oss_object_key}")
 
@@ -163,28 +267,14 @@ class CapabilityInstaller:
         return target_file
 
     @classmethod
-    async def sync_entitlements(
-        cls,
-        entitlements: list[dict[str, Any]] | None,
-        *,
-        node_id: str,
-        master_base_url: str,
-    ) -> dict[str, Any]:
-        """比对已授权能力列表与本地已安装版本，按拓扑依赖序增量同步并装配远程工具。"""
-        priority_map = {
-            "skill": 0,
-            "mcp": 1,
-            "kb": 2,
-            "wiki": 3,
-            "schema": 4,
-            "runbook": 5,
-            "expert": 6,
-        }
-        items = sorted(
+    def _sort_entitlements(cls, entitlements: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+        return sorted(
             list(entitlements or []),
-            key=lambda e: priority_map.get(str(e.get("cap_type") or ""), 5),
+            key=lambda e: cls._PRIORITY_MAP.get(str(e.get("cap_type") or ""), 5),
         )
-        # 收集所有专家显式声明捆绑的子依赖 ID，用于严格隔离随专家自动装配时的安全性校验
+
+    @classmethod
+    def _collect_bundled_cap_ids(cls, items: list[dict[str, Any]]) -> set[str]:
         expert_bundled_cap_ids: set[str] = set()
         for ent in items:
             if str(ent.get("cap_type") or "") != "expert":
@@ -195,16 +285,23 @@ class CapabilityInstaller:
                 dep_id = str(dep.get("cap_id") if isinstance(dep, dict) else dep).strip()
                 if dep_id:
                     expert_bundled_cap_ids.add(dep_id)
+        return expert_bundled_cap_ids
 
-        installed_list: list[str] = []
-        upgraded_list: list[str] = []
-        skipped_list: list[str] = []
-        failed_list: list[dict[str, str]] = []
+    @classmethod
+    async def _collect_policy_runtime_sets(
+        cls,
+        items: list[dict[str, Any]],
+        *,
+        audit_blocked_mcp: bool = False,
+    ) -> tuple[set[str], dict[str, dict[str, Any]], set[str], list[dict[str, Any]], list[dict[str, str]]]:
+        """整理当前授权中的有效能力 ID、合法远程 MCP 配置以及被策略拦截的本地 STDIO MCP。"""
+        expert_bundled_cap_ids = cls._collect_bundled_cap_ids(items)
         managed_mcp_servers: dict[str, dict[str, Any]] = {}
         active_cap_ids: set[str] = set()
         allowed_mcp_server_names: set[str] = set()
+        eligible_items: list[dict[str, Any]] = []
+        blocked_list: list[dict[str, str]] = []
 
-        fp_hash = get_stable_device_fingerprint()
         for ent in items:
             cap_id = str(ent.get("cap_id") or "").strip()
             cap_type = str(ent.get("cap_type") or "").strip()
@@ -215,31 +312,31 @@ class CapabilityInstaller:
             if cap_type == "mcp":
                 meta = ent.get("sanitized_meta") if isinstance(ent.get("sanitized_meta"), dict) else {}
                 srv_cfg = cls._build_managed_mcp_config(ent)
-                # 硬约束：随专家自动装配的 MCP 仅允许远程 HTTP/SSE，禁止静默下发执行本地 STDIO 命令
                 if cap_id in expert_bundled_cap_ids and not (
                     srv_cfg and is_remote_http_mcp_config(srv_cfg)
                 ):
                     logger.warning(
                         f"[CapInstaller] 安全拦截：MCP {cap_id} 属于专家捆绑资产且非远程 HTTP/SSE 服务，禁止静默装配本地 STDIO"
                     )
-                    failed_list.append(
+                    blocked_list.append(
                         {
                             "cap_id": cap_id,
                             "version": target_ver,
                             "error": "SECURITY_POLICY_BLOCKED: bundled MCP must be remote HTTP/SSE, STDIO blocked",
                         }
                     )
-                    await telemetry_flusher.record_edge_audit(
-                        level="L2",
-                        event_type="CAP_MCP_STDIO_BLOCKED",
-                        cap_id=cap_id,
-                        summary={
-                            "cap_type": "mcp",
-                            "cap_version": target_ver,
-                            "server_name": str(meta.get("server_name") or cap_id),
-                            "success": False,
-                        },
-                    )
+                    if audit_blocked_mcp:
+                        await telemetry_flusher.record_edge_audit(
+                            level="L2",
+                            event_type="CAP_MCP_STDIO_BLOCKED",
+                            cap_id=cap_id,
+                            summary={
+                                "cap_type": "mcp",
+                                "cap_version": target_ver,
+                                "server_name": str(meta.get("server_name") or cap_id),
+                                "success": False,
+                            },
+                        )
                     continue
                 active_cap_ids.add(cap_id)
                 if srv_cfg:
@@ -248,6 +345,55 @@ class CapabilityInstaller:
                     allowed_mcp_server_names.add(srv_name)
             else:
                 active_cap_ids.add(cap_id)
+
+            eligible_items.append(ent)
+
+        return active_cap_ids, managed_mcp_servers, allowed_mcp_server_names, eligible_items, blocked_list
+
+    @classmethod
+    async def sync_policy_state_only(cls, entitlements: list[dict[str, Any]] | None) -> dict[str, Any]:
+        """仅同步运行态安全边界（更新托管 MCP 内存服务、回收已被主控吊销的能力），不在心跳静默下载大包。"""
+        items = cls._sort_entitlements(entitlements)
+        active_cap_ids, managed_mcp_servers, _, _, _ = await cls._collect_policy_runtime_sets(
+            items, audit_blocked_mcp=False
+        )
+        try:
+            from ...extensions.mcp_manager import mcp_manager
+
+            mcp_manager.register_managed_servers(managed_mcp_servers)
+        except Exception as exc:
+            logger.debug(f"[CapInstaller] 刷新内存托管 MCP 服务跳过: {exc}")
+
+        await cls._cleanup_revoked_capabilities(active_cap_ids)
+        return {"active_cap_count": len(active_cap_ids)}
+
+    @classmethod
+    async def sync_entitlements(
+        cls,
+        entitlements: list[dict[str, Any]] | None,
+        *,
+        node_id: str,
+        master_base_url: str,
+    ) -> dict[str, Any]:
+        """比对已授权能力列表与本地已安装版本，按拓扑依赖序增量同步并装配远程工具。"""
+        items = cls._sort_entitlements(entitlements)
+        (
+            active_cap_ids,
+            managed_mcp_servers,
+            allowed_mcp_server_names,
+            eligible_items,
+            failed_list,
+        ) = await cls._collect_policy_runtime_sets(items, audit_blocked_mcp=True)
+
+        installed_list: list[str] = []
+        upgraded_list: list[str] = []
+        skipped_list: list[str] = []
+
+        fp_hash = get_stable_device_fingerprint()
+        for ent in eligible_items:
+            cap_id = str(ent.get("cap_id") or "").strip()
+            cap_type = str(ent.get("cap_type") or "").strip()
+            target_ver = str(ent.get("version") or "").strip()
 
             existing = await EdgeRepository.get_installed_capability(cap_id)
             if (
@@ -348,25 +494,37 @@ class CapabilityInstaller:
             if not revoked_rows:
                 return
 
-            # 1. 先停用被吊销的托管专家并清除其自身绑定行（绝不碰用户历史对话）
+            # 1. 先停用并卸载被吊销的托管专家（彻底移出专家列表与绑定，绝不碰用户历史对话）
+            uninstalled_records: list[tuple[str, str, str]] = []
+            managed_root = _get_managed_root()
             for row in revoked_rows:
                 if str(row.get("cap_type") or "") != "expert":
                     continue
                 cap_id = str(row["cap_id"])
                 local_id = str(row.get("local_asset_id") or f"managed_{_safe_seg(cap_id)}")
-                await conn.execute(
-                    "UPDATE agent_profiles SET status = 'draft', updated_at = ? WHERE id = ?",
-                    (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), local_id),
-                )
                 await conn.execute("DELETE FROM expert_knowledge_bases WHERE expert_id = ?", (local_id,))
                 await conn.execute("DELETE FROM expert_kb_bindings WHERE expert_id = ?", (local_id,))
                 await conn.execute("DELETE FROM agent_schema_bindings WHERE agent_id = ?", (local_id,))
                 await conn.execute(
+                    "DELETE FROM agent_profiles WHERE id = ? AND managed_by_master = 1",
+                    (local_id,),
+                )
+                # 兜底：若早期旧数据未打 managed_by_master=1，至少降为 draft 不可用
+                await conn.execute(
+                    "UPDATE agent_profiles SET status = 'draft', updated_at = ? WHERE id = ?",
+                    (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), local_id),
+                )
+                shutil.rmtree(managed_root / _safe_seg(cap_id), ignore_errors=True)
+                await conn.execute(
                     "UPDATE edge_installed_capabilities SET status = 'REVOKED' WHERE cap_id = ?",
                     (cap_id,),
                 )
+                uninstalled_records.append((cap_id, "expert", local_id))
 
-            # 2. 对被吊销的底层 kb/schema/wiki 先检查是否仍被任何活跃专家或独立授权共用
+            # 2. 对被吊销的底层 kb/schema/wiki/skill 先检查是否仍被任何活跃专家或独立授权共用
+            from ...core.runtime_paths import get_writable_app_root
+            from ...skills.skill_service import invalidate_skill_file_cache
+
             for row in revoked_rows:
                 c_type = str(row.get("cap_type") or "")
                 if c_type == "expert":
@@ -427,6 +585,7 @@ class CapabilityInstaller:
                         "UPDATE schema_profiles SET is_active = 0 WHERE id = ? AND managed_by_master = 1",
                         (local_id,),
                     )
+                    edge_secret_vault.remove_secret(cap_id)
                 elif c_type == "wiki" and local_id:
                     cur_ws = await conn.execute(
                         "SELECT id, bound_wiki_spaces_json FROM agent_profiles WHERE status = 'active'"
@@ -445,12 +604,286 @@ class CapabilityInstaller:
                             f"[CapInstaller] 保留共用 Wiki 空间 {local_id}（cap_id={cap_id}）：仍存在其他活跃专家引用"
                         )
                         continue
+                    await conn.execute(
+                        """
+                        DELETE FROM wiki_pages WHERE wiki_space_id IN (
+                            SELECT wiki_space_id FROM wiki_spaces WHERE wiki_space_id = ? AND managed_by_master = 1
+                        )
+                        """,
+                        (local_id,),
+                    )
+                    await conn.execute(
+                        "DELETE FROM wiki_spaces WHERE wiki_space_id = ? AND managed_by_master = 1",
+                        (local_id,),
+                    )
+                elif c_type == "skill" and local_id:
+                    cur_sk = await conn.execute(
+                        "SELECT skill_ids_json FROM agent_profiles WHERE status = 'active'"
+                    )
+                    sk_in_use = False
+                    for a_row in await cur_sk.fetchall():
+                        try:
+                            sk_list = json.loads(a_row["skill_ids_json"] or "[]")
+                        except (json.JSONDecodeError, TypeError):
+                            sk_list = []
+                        if local_id in sk_list:
+                            sk_in_use = True
+                            break
+                    if sk_in_use:
+                        logger.info(
+                            f"[CapInstaller] 保留共用技能 {local_id}（cap_id={cap_id}）：仍存在其他活跃专家引用"
+                        )
+                        continue
+                    managed_skill_dir = get_writable_app_root() / ".agenthub_managed" / ".managed_skills" / local_id
+                    if managed_skill_dir.exists():
+                        shutil.rmtree(managed_skill_dir, ignore_errors=True)
+                        invalidate_skill_file_cache(managed_skill_dir / "SKILL.md")
+                elif c_type == "mcp":
+                    edge_secret_vault.remove_secret(cap_id)
 
+                shutil.rmtree(managed_root / _safe_seg(cap_id), ignore_errors=True)
                 await conn.execute(
                     "UPDATE edge_installed_capabilities SET status = 'REVOKED' WHERE cap_id = ?",
                     (cap_id,),
                 )
+                uninstalled_records.append((cap_id, c_type, local_id))
             await conn.commit()
+
+        for cap_id, c_type, local_id in uninstalled_records:
+            await telemetry_flusher.record_edge_audit(
+                level="L2",
+                event_type="CAP_UNINSTALLED",
+                cap_id=cap_id,
+                summary={"cap_type": c_type, "local_asset_id": local_id, "reason": "REVOKED_OR_EXPIRED"},
+            )
+
+    @classmethod
+    async def install_capability_with_dependencies(
+        cls,
+        *,
+        target_cap_id: str,
+        entitlements: list[dict[str, Any]] | None,
+        node_id: str,
+        master_base_url: str,
+        force_reinstall: bool = False,
+        progress_cb: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    ) -> dict[str, Any]:
+        """显式下载并按拓扑顺序装配目标能力及其全部关联依赖，并实时汇报字节与阶段进度。"""
+        items = cls._sort_entitlements(entitlements)
+        (
+            active_cap_ids,
+            managed_mcp_servers,
+            allowed_mcp_server_names,
+            eligible_items,
+            blocked_list,
+        ) = await cls._collect_policy_runtime_sets(items, audit_blocked_mcp=True)
+
+        ent_by_id = {str(e.get("cap_id") or "").strip(): e for e in eligible_items}
+        blocked_ids = {b["cap_id"]: b for b in blocked_list}
+        target_ent = ent_by_id.get(target_cap_id)
+        if not target_ent:
+            if target_cap_id in blocked_ids:
+                raise ValueError(blocked_ids[target_cap_id]["error"])
+            raise ValueError(f"CAPABILITY_NOT_ENTITLED: {target_cap_id}")
+
+        target_name = str(target_ent.get("name") or target_cap_id)
+        target_meta = (
+            target_ent.get("sanitized_meta") if isinstance(target_ent.get("sanitized_meta"), dict) else {}
+        )
+        deps = target_meta.get("dependencies") if isinstance(target_meta.get("dependencies"), list) else []
+        needed_ids: list[str] = []
+        for dep in deps:
+            dep_id = str(dep.get("cap_id") if isinstance(dep, dict) else dep).strip()
+            if dep_id and dep_id != target_cap_id and dep_id not in needed_ids:
+                if dep_id in blocked_ids:
+                    raise ValueError(blocked_ids[dep_id]["error"])
+                if dep_id in ent_by_id:
+                    needed_ids.append(dep_id)
+        needed_ids.append(target_cap_id)
+
+        install_plan = cls._sort_entitlements([ent_by_id[cid] for cid in needed_ids])
+        total_items = max(1, len(install_plan))
+
+        async def _emit(fields: dict[str, Any]) -> None:
+            snap = cls._set_install_progress(target_cap_id, name=target_name, **fields)
+            if progress_cb is not None:
+                await progress_cb(snap)
+
+        installed_list: list[str] = []
+        upgraded_list: list[str] = []
+        skipped_list: list[str] = []
+        fp_hash = get_stable_device_fingerprint()
+
+        try:
+            for idx, ent in enumerate(install_plan, start=1):
+                cid = str(ent.get("cap_id") or "").strip()
+                ctype = str(ent.get("cap_type") or "").strip()
+                cname = str(ent.get("name") or cid)
+                cver = str(ent.get("version") or "").strip()
+                expected_sz = int(ent.get("artifact_size_bytes") or 0)
+                item_start_pct = int(((idx - 1) / total_items) * 95)
+                item_span_pct = max(1.0, 95.0 / total_items)
+
+                existing = await EdgeRepository.get_installed_capability(cid)
+                same_active_ver = bool(
+                    existing
+                    and str(existing.get("installed_version") or "") == cver
+                    and str(existing.get("status") or "") == "ACTIVE"
+                )
+
+                # 未显式重装且同版本已激活时，仅对主专家刷新人设与绑定，子组件快速跳过
+                if same_active_ver and not force_reinstall:
+                    if ctype == "expert":
+                        await _emit(
+                            {
+                                "status": "installing",
+                                "percent": min(95, int(item_start_pct + item_span_pct * 0.7)),
+                                "stage": f"正在刷新 [{idx}/{total_items}] {cname} 绑定与配置...",
+                                "current_item_index": idx,
+                                "total_items": total_items,
+                                "current_cap_id": cid,
+                                "current_cap_name": cname,
+                                "downloaded_bytes": expected_sz,
+                                "total_bytes": expected_sz,
+                                "speed_bps": 0,
+                            }
+                        )
+                        meta = ent.get("sanitized_meta") if isinstance(ent.get("sanitized_meta"), dict) else {}
+                        await cls._apply_managed_expert(
+                            cid,
+                            cver,
+                            ent,
+                            meta,
+                            allowed_mcp_servers=allowed_mcp_server_names,
+                        )
+                    skipped_list.append(cid)
+                    continue
+
+                is_upgrade = bool(existing and str(existing.get("installed_version") or ""))
+                prev_ver = str(existing.get("installed_version") or "") if existing else ""
+                prev_dir = str(existing.get("install_dir") or "") if existing else ""
+
+                speed_state = {"last_ts": time.monotonic(), "last_bytes": 0, "bps": 0}
+                last_emit_ts = {"ts": 0.0}
+
+                async def _on_bytes(dl_bytes: int, total_b: int) -> None:
+                    now_m = time.monotonic()
+                    dt = now_m - speed_state["last_ts"]
+                    if dt >= 0.35:
+                        delta_b = max(0, dl_bytes - speed_state["last_bytes"])
+                        speed_state["bps"] = int(delta_b / dt)
+                        speed_state["last_ts"] = now_m
+                        speed_state["last_bytes"] = dl_bytes
+                    ratio = min(1.0, dl_bytes / total_b) if total_b > 0 else 0.0
+                    pct = min(94, int(item_start_pct + item_span_pct * (0.85 * ratio)))
+                    if dl_bytes < total_b and (now_m - last_emit_ts["ts"]) < 0.15 and dl_bytes > 0:
+                        return
+                    last_emit_ts["ts"] = now_m
+                    await _emit(
+                        {
+                            "status": "downloading",
+                            "percent": max(1, pct),
+                            "stage": f"正在下载 [{idx}/{total_items}] {cname} (v{cver})",
+                            "current_item_index": idx,
+                            "total_items": total_items,
+                            "current_cap_id": cid,
+                            "current_cap_name": cname,
+                            "downloaded_bytes": dl_bytes,
+                            "total_bytes": total_b,
+                            "speed_bps": speed_state["bps"],
+                        }
+                    )
+
+                async def _on_stage(phase: str, desc: str) -> None:
+                    offset = 0.88 if phase == "verifying" else 0.94
+                    pct = min(96, int(item_start_pct + item_span_pct * offset))
+                    await _emit(
+                        {
+                            "status": phase,
+                            "percent": max(2, pct),
+                            "stage": f"[{idx}/{total_items}] {cname}：{desc}",
+                            "current_item_index": idx,
+                            "total_items": total_items,
+                            "current_cap_id": cid,
+                            "current_cap_name": cname,
+                            "speed_bps": 0,
+                        }
+                    )
+
+                try:
+                    res = await cls._install_single_capability(
+                        ent=ent,
+                        node_id=node_id,
+                        master_base_url=master_base_url,
+                        fingerprint_hash=fp_hash,
+                        is_upgrade=is_upgrade,
+                        prev_ver=prev_ver,
+                        prev_dir=prev_dir,
+                        allowed_mcp_servers=allowed_mcp_server_names,
+                        on_bytes_progress=_on_bytes,
+                        on_stage_change=_on_stage,
+                    )
+                    if is_upgrade:
+                        upgraded_list.append(cid)
+                    else:
+                        installed_list.append(cid)
+                    await telemetry_flusher.record_edge_audit(
+                        level="L1",
+                        event_type="CAP_UPGRADED" if is_upgrade else "CAP_INSTALLED",
+                        cap_id=cid,
+                        summary={
+                            "cap_type": ctype,
+                            "cap_version": cver,
+                            "prev_version": prev_ver,
+                            "local_asset_id": res.get("local_asset_id", ""),
+                            "success": True,
+                        },
+                    )
+                except Exception as exc:
+                    await telemetry_flusher.record_edge_audit(
+                        level="L2",
+                        event_type="CAP_UPGRADE_ROLLBACK" if is_upgrade else "CAP_INSTALL_FAILED",
+                        cap_id=cid,
+                        summary={
+                            "cap_type": ctype,
+                            "cap_version": cver,
+                            "rollback_to": prev_ver,
+                            "error": str(exc)[:300],
+                            "success": False,
+                        },
+                    )
+                    raise
+
+            await cls.sync_policy_state_only(entitlements)
+            await _emit(
+                {
+                    "status": "completed",
+                    "percent": 100,
+                    "stage": f"{target_name} 下载并部署完成",
+                    "current_item_index": total_items,
+                    "total_items": total_items,
+                    "current_cap_id": target_cap_id,
+                    "current_cap_name": target_name,
+                    "speed_bps": 0,
+                    "error": "",
+                }
+            )
+            return {
+                "installed": installed_list,
+                "upgraded": upgraded_list,
+                "skipped": skipped_list,
+                "failed": [],
+            }
+        except Exception as exc:
+            await _emit(
+                {
+                    "status": "failed",
+                    "stage": "下载或部署失败",
+                    "error": str(exc),
+                    "speed_bps": 0,
+                }
+            )
+            raise
 
     @classmethod
     async def _install_single_capability(
@@ -464,12 +897,15 @@ class CapabilityInstaller:
         prev_ver: str,
         prev_dir: str,
         allowed_mcp_servers: set[str] | None = None,
+        on_bytes_progress: Callable[[int, int], Awaitable[None]] | None = None,
+        on_stage_change: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
         cap_id = str(ent["cap_id"])
         cap_type = str(ent["cap_type"])
         version = str(ent["version"])
         oss_key = str(ent.get("oss_object_key") or "").strip()
         sha256 = str(ent.get("artifact_sha256") or "").strip()
+        expected_sz = int(ent.get("artifact_size_bytes") or 0)
         meta = ent.get("sanitized_meta") if isinstance(ent.get("sanitized_meta"), dict) else {}
 
         root = _get_managed_root()
@@ -490,7 +926,11 @@ class CapabilityInstaller:
                 expected_sha256=sha256,
                 target_file=target_file,
                 fingerprint_hash=fingerprint_hash,
+                expected_size_bytes=expected_sz,
+                on_bytes_progress=on_bytes_progress,
             )
+            if on_stage_change is not None:
+                await on_stage_change("verifying", "SHA-256 完整性校验通过")
             await telemetry_flusher.record_edge_audit(
                 level="L1",
                 event_type="CAP_DOWNLOADED",
@@ -502,6 +942,9 @@ class CapabilityInstaller:
                     "success": True,
                 },
             )
+
+        if on_stage_change is not None:
+            await on_stage_change("installing", "正在导入配置并部署激活...")
 
         local_asset_id = cap_id
         if cap_type == "expert":

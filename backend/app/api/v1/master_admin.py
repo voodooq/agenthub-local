@@ -230,6 +230,22 @@ async def review_master_entitlement(
     return {"success": True, "data": res}
 
 
+@router.post("/entitlements/{entitlement_id}/revoke")
+async def force_uninstall_master_entitlement(
+    entitlement_id: int,
+    payload: dict[str, Any] | None = None,
+    admin_actor: str = Depends(verify_master_admin_role_and_access),
+) -> dict[str, Any]:
+    """强制吊销已授权能力并通知客户端在下次同步/心跳时彻底卸载。"""
+    reason = str((payload or {}).get("reason") or "主控管理员强制卸载并吊销授权")
+    res = await market_gate_service.revoke_entitlement(
+        entitlement_id,
+        granted_by=admin_actor,
+        reason=reason,
+    )
+    return {"success": True, "data": res}
+
+
 @router.get("/audit/logs")
 async def list_master_security_audit_logs(
     node_id: str | None = Query(default=None),

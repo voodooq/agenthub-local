@@ -219,6 +219,9 @@ class EdgeSecretVault:
     def list_cap_ids(self) -> list[str]:
         return list(self._secrets.keys())
 
+    def remove_secret(self, cap_id: str) -> None:
+        self._secrets.pop(cap_id, None)
+
     def wipe_all(self) -> None:
         self._secrets.clear()
 

@@ -157,13 +157,10 @@ class EdgeHeartbeatAgent:
                 try:
                     from .capability_installer import capability_installer
 
-                    await capability_installer.sync_entitlements(
-                        eval_res.entitlements,
-                        node_id=node_id,
-                        master_base_url=raw_master_url,
-                    )
+                    # 心跳阶段仅刷新安全策略边界与清理吊销能力，不在后台静默下载大包（由用户显式点击触发安装与进度展示）
+                    await capability_installer.sync_policy_state_only(eval_res.entitlements)
                 except Exception as inst_err:
-                    logger.warning(f"[EdgeHeartbeat] 同步托管能力增量包跳过: {inst_err}")
+                    logger.warning(f"[EdgeHeartbeat] 同步托管安全状态跳过: {inst_err}")
 
         try:
             from .telemetry_flusher import telemetry_flusher
