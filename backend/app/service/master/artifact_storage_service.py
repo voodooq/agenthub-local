@@ -155,6 +155,11 @@ class ArtifactStorageService:
         total_size = 0
 
         try:
+            from starlette.requests import ClientDisconnect
+        except ImportError:  # pragma: no cover
+            ClientDisconnect = tuple()  # type: ignore[misc,assignment]
+
+        try:
             with tmp_path.open("wb") as out:
                 async for chunk in chunk_iter:
                     if not chunk:
@@ -188,6 +193,16 @@ class ArtifactStorageService:
                         pass
 
             os.replace(tmp_path, target_path)
+        except ClientDisconnect as exc:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+            raise HTTPException(
+                status_code=400,
+                detail="UPLOAD_STREAM_DISCONNECTED: 客户端上传连接在传输完成前中断，请检查网络代理后重试",
+            ) from exc
         except Exception:
             if tmp_path.exists():
                 try:

@@ -16,6 +16,7 @@ from fastapi.responses import StreamingResponse
 
 from ...core.cap_id_utils import resolve_cap_id
 from ...core.config import normalize_agenthub_role, settings
+from ...core.logging_config import logger
 from ...core.proxy_helper import build_master_httpx_kwargs
 from ...repository.edge_repository import EdgeRepository
 from ...schema.master_edge_schema import (
@@ -433,7 +434,8 @@ async def _stream_upload_artifact_to_master(
     if not bundle_path.is_file():
         raise HTTPException(status_code=400, detail="待上传资产包文件不存在")
 
-    total_bytes = max(1, int(bundle_path.stat().st_size))
+    exact_bytes = bundle_path.stat().st_size
+    total_bytes = max(1, exact_bytes)
     chunk_size = min(256 * 1024, max(32 * 1024, total_bytes // 30))
 
     state = await EdgeRepository.get_edge_state()
@@ -452,6 +454,7 @@ async def _stream_upload_artifact_to_master(
         body_sha_override=artifact_sha256,
     )
     headers["Content-Type"] = "application/octet-stream"
+    headers["Content-Length"] = str(exact_bytes)
 
     async def _file_chunks():
         sent_bytes = 0
@@ -586,7 +589,7 @@ async def _execute_publish_push(
 
     async def _emit(pct: int, stage: str) -> None:
         nonlocal last_pct
-        bounded = max(last_pct, min(100, int(pct)))
+        bounded = max(last_pct, min(100, pct))
         last_pct = bounded
         if progress_cb is not None:
             await progress_cb(bounded, stage)
@@ -599,7 +602,7 @@ async def _execute_publish_push(
         if local_expert_id:
             try:
                 auto_deps = await edge_asset_packager.resolve_expert_bundle_dependencies(local_expert_id)
-                existing_keys = {(d.cap_type, d.local_id) for d in raw_dep_items}
+                existing_keys: set[tuple[str, str]] = {(str(d.cap_type), d.local_id) for d in raw_dep_items}
                 for ad in auto_deps:
                     d_type = str(ad.get("cap_type") or "").strip()
                     d_local = str(ad.get("local_id") or "").strip()
