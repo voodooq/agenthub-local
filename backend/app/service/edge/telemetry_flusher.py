@@ -17,7 +17,7 @@ from typing import Any
 import httpx
 
 from ...core.logging_config import logger
-from ...core.proxy_helper import build_master_httpx_kwargs
+from ...core.proxy_helper import build_master_httpx_kwargs, strip_proxy_from_httpx_kwargs
 from ...repository.db import db_manager
 from .policy_guard import edge_policy_guard, get_stable_device_fingerprint
 
@@ -33,6 +33,7 @@ class TelemetryFlusher:
 
     def __init__(self) -> None:
         self._seq_lock = asyncio.Lock()
+        self._flush_lock = asyncio.Lock()
 
     async def record_edge_audit(
         self,
@@ -145,52 +146,68 @@ class TelemetryFlusher:
         """使用 gzip 压缩向主控连续滑窗批量上报 PENDING 审计帧。"""
         from ...repository.edge_repository import EdgeRepository
 
-        state = await EdgeRepository.get_edge_state()
-        if not state or not state.get("node_id") or not state.get("master_base_url"):
-            return 0
+        async with self._flush_lock:
+            state = await EdgeRepository.get_edge_state()
+            if not state or not state.get("node_id") or not state.get("master_base_url"):
+                return 0
 
-        async with db_manager.get_connection() as conn:
-            cur = await conn.execute(
-                """
-                SELECT chain_seq, level, payload_json, prev_hash, curr_hash, created_at
-                FROM edge_telemetry_queue
-                WHERE queue_type = ? AND sync_status = 'PENDING'
-                ORDER BY chain_seq ASC
-                LIMIT ?
-                """,
-                (queue_type, limit),
+            async with db_manager.get_connection() as conn:
+                cur = await conn.execute(
+                    """
+                    SELECT chain_seq, level, payload_json, prev_hash, curr_hash, created_at
+                    FROM edge_telemetry_queue
+                    WHERE queue_type = ? AND sync_status = 'PENDING'
+                    ORDER BY chain_seq ASC
+                    LIMIT ?
+                    """,
+                    (queue_type, limit),
+                )
+                rows = [dict(r) for r in await cur.fetchall()]
+            if not rows:
+                return 0
+
+            body_raw = json.dumps({"events": rows}, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            body_gz = gzip.compress(body_raw)
+            path = "/api/v1/master/edge/telemetry/batch"
+            fp = get_stable_device_fingerprint()
+            headers = edge_policy_guard.build_signed_edge_headers(
+                node_id=str(state["node_id"]),
+                method="POST",
+                path=path,
+                body_bytes=body_gz,
+                fingerprint_hash=fp,
             )
-            rows = [dict(r) for r in await cur.fetchall()]
-        if not rows:
-            return 0
+            headers["Content-Type"] = "application/json"
+            headers["Content-Encoding"] = "gzip"
 
-        body_raw = json.dumps({"events": rows}, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        body_gz = gzip.compress(body_raw)
-        path = "/api/v1/master/edge/telemetry/batch"
-        fp = get_stable_device_fingerprint()
-        headers = edge_policy_guard.build_signed_edge_headers(
-            node_id=str(state["node_id"]),
-            method="POST",
-            path=path,
-            body_bytes=body_gz,
-            fingerprint_hash=fp,
-        )
-        headers["Content-Type"] = "application/json"
-        headers["Content-Encoding"] = "gzip"
+            from .policy_guard import parse_master_url_auth
 
-        from .policy_guard import parse_master_url_auth
+            base_url, basic_auth = parse_master_url_auth(str(state["master_base_url"]))
+            url = f"{base_url}{path}"
+            kw = build_master_httpx_kwargs(url, timeout=25.0, connect_timeout=20.0, auth=basic_auth)
+            try:
+                async with httpx.AsyncClient(**kw) as client:
+                    resp = await client.post(url, headers=headers, content=body_gz)
+                    resp.raise_for_status()
+            except (httpx.ProxyError, httpx.ConnectError):
+                if "proxy" not in kw:
+                    raise
+                direct_kw = strip_proxy_from_httpx_kwargs(kw)
+                async with httpx.AsyncClient(**direct_kw) as direct_client:
+                    resp = await direct_client.post(url, headers=headers, content=body_gz)
+                    resp.raise_for_status()
 
-        base_url, basic_auth = parse_master_url_auth(str(state["master_base_url"]))
-        url = f"{base_url}{path}"
-        async with httpx.AsyncClient(
-            **build_master_httpx_kwargs(url, timeout=25.0, connect_timeout=20.0, auth=basic_auth)
-        ) as client:
-            resp = await client.post(url, headers=headers, content=body_gz)
-            resp.raise_for_status()
+            try:
+                resp_data = (resp.json() or {}).get("data") or {}
+            except Exception:
+                resp_data = {}
+            if isinstance(resp_data, dict) and resp_data.get("chain_broken"):
+                logger.warning("[TelemetryFlusher] 主控报告审计哈希断链(chain_broken)，已触发风控挂起")
+                return 0
 
-        seqs = [int(r["chain_seq"]) for r in rows]
-        await self.mark_events_sent(seqs, queue_type=queue_type)
-        return len(seqs)
+            seqs = [int(r["chain_seq"]) for r in rows]
+            await self.mark_events_sent(seqs, queue_type=queue_type)
+            return len(seqs)
 
     async def send_urgent_l3_alert(self, record: dict[str, Any]) -> bool:
         """L3 高危事件旁路秒级快报（不打乱主链 chain_seq）。"""

@@ -1,6 +1,6 @@
 [package]
 name = "agenthub-desktop"
-version = "1.10.4"
+version = "1.10.5"
 description = "AgentHub Local Cross-Platform Desktop"
 edition = "2021"
 

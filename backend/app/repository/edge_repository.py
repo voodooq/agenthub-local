@@ -131,6 +131,15 @@ class EdgeRepository:
         now = time.time()
         async with db_manager.get_connection() as conn:
             await EdgeRepository.ensure_tables(conn)
+            prev_row = await (
+                await conn.execute(
+                    "SELECT node_id FROM edge_master_state WHERE state_key = 'primary' LIMIT 1"
+                )
+            ).fetchone()
+            prev_node_id = str(prev_row["node_id"] or "") if prev_row else ""
+            # 重置信任或切换至新节点时，必须清空旧节点审计队列表，避免新节点上报续接旧 chain_seq 触发 AUDIT_CHAIN_TAMPERED
+            if reset_watermark or (prev_node_id and prev_node_id != node_id):
+                await conn.execute("DELETE FROM edge_telemetry_queue")
             await conn.execute(
                 """
                 INSERT INTO edge_master_state (
