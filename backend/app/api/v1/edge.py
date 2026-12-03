@@ -17,7 +17,7 @@ from fastapi.responses import StreamingResponse
 from ...core.cap_id_utils import resolve_cap_id
 from ...core.config import normalize_agenthub_role, settings
 from ...core.logging_config import logger
-from ...core.proxy_helper import build_master_httpx_kwargs
+from ...core.proxy_helper import build_master_httpx_kwargs, strip_proxy_from_httpx_kwargs
 from ...repository.edge_repository import EdgeRepository
 from ...schema.master_edge_schema import (
     EdgeCapabilityFeedbackRequest,
@@ -114,6 +114,39 @@ def _format_master_http_error(status_code: int, raw_text: str) -> str:
     return detail
 
 
+async def _send_master_request_with_proxy_fallback(
+    *,
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    content: Any = None,
+    content_factory: Callable[[], Any] | None = None,
+    auth: Any = None,
+    timeout: float = 25.0,
+) -> httpx.Response:
+    """向主控端发送 HTTP 请求；若命中代理故障或代理阻断连接，自动降级为无代理直连重试。"""
+    kw = build_master_httpx_kwargs(url, timeout=timeout, connect_timeout=20.0, auth=auth)
+
+    async def _dispatch(client_kw: dict[str, Any]) -> httpx.Response:
+        body = content_factory() if content_factory is not None else content
+        async with httpx.AsyncClient(**client_kw) as client:
+            upper_method = method.upper()
+            if upper_method == "POST":
+                return await client.post(url, headers=headers, content=body)
+            if upper_method == "GET":
+                return await client.get(url, headers=headers)
+            return await client.request(method=method, url=url, content=body, headers=headers)
+
+    try:
+        return await _dispatch(kw)
+    except (httpx.ProxyError, httpx.ConnectError) as exc:
+        if "proxy" not in kw:
+            raise
+        logger.warning(f"[EdgeClient] 通过代理连接主控失败 ({exc.__class__.__name__})，自动降级直连: {url}")
+        direct_kw = strip_proxy_from_httpx_kwargs(kw)
+        return await _dispatch(direct_kw)
+
+
 async def _post_or_get_master(
     *,
     method: str,
@@ -145,15 +178,14 @@ async def _post_or_get_master(
         headers["Content-Type"] = "application/json"
 
     try:
-        async with httpx.AsyncClient(
-            **build_master_httpx_kwargs(base_url, timeout=25.0, connect_timeout=20.0, auth=basic_auth)
-        ) as client:
-            resp = await client.request(
-                method=method,
-                url=f"{base_url}{path}",
-                content=body_bytes if method != "GET" else None,
-                headers=headers,
-            )
+        resp = await _send_master_request_with_proxy_fallback(
+            method=method,
+            url=f"{base_url}{path}",
+            content=body_bytes if method != "GET" else None,
+            headers=headers,
+            auth=basic_auth,
+            timeout=25.0,
+        )
     except httpx.RequestError as exc:
         raise HTTPException(
             status_code=503,
@@ -231,10 +263,14 @@ async def connect_and_activate_master(payload: LocalConnectMasterRequest) -> dic
     headers["Content-Type"] = "application/json"
 
     try:
-        async with httpx.AsyncClient(
-            **build_master_httpx_kwargs(clean_base_url, timeout=25.0, connect_timeout=20.0, auth=basic_auth)
-        ) as client:
-            resp = await client.post(f"{clean_base_url}{api_path}", content=body_bytes, headers=headers)
+        resp = await _send_master_request_with_proxy_fallback(
+            method="POST",
+            url=f"{clean_base_url}{api_path}",
+            content=body_bytes,
+            headers=headers,
+            auth=basic_auth,
+            timeout=25.0,
+        )
     except httpx.RequestError as exc:
         raise HTTPException(
             status_code=503,
@@ -477,14 +513,14 @@ async def _stream_upload_artifact_to_master(
                         yield chunk
 
             try:
-                async with httpx.AsyncClient(
-                    **build_master_httpx_kwargs(base_url, timeout=300.0, connect_timeout=20.0, auth=basic_auth)
-                ) as client:
-                    resp = await client.post(
-                        f"{base_url}{api_path}?{query_str}",
-                        headers=headers,
-                        content=_file_chunks(),
-                    )
+                resp = await _send_master_request_with_proxy_fallback(
+                    method="POST",
+                    url=f"{base_url}{api_path}?{query_str}",
+                    headers=headers,
+                    content_factory=_file_chunks,
+                    auth=basic_auth,
+                    timeout=300.0,
+                )
             except httpx.RequestError as exc:
                 if attempt < max_attempts:
                     logger.warning(f"[EdgeUpload] 单包上传网络抖动({exc.__class__.__name__})，第 {attempt} 次重试...")
@@ -549,14 +585,14 @@ async def _stream_upload_artifact_to_master(
                 headers["Content-Length"] = str(len(part_bytes))
 
                 try:
-                    async with httpx.AsyncClient(
-                        **build_master_httpx_kwargs(base_url, timeout=90.0, connect_timeout=20.0, auth=basic_auth)
-                    ) as client:
-                        resp = await client.post(
-                            f"{base_url}{part_api_path}?{part_query}",
-                            headers=headers,
-                            content=part_bytes,
-                        )
+                    resp = await _send_master_request_with_proxy_fallback(
+                        method="POST",
+                        url=f"{base_url}{part_api_path}?{part_query}",
+                        headers=headers,
+                        content=part_bytes,
+                        auth=basic_auth,
+                        timeout=90.0,
+                    )
                 except httpx.RequestError as exc:
                     if attempt < max_part_attempts:
                         logger.warning(
@@ -616,14 +652,14 @@ async def _stream_upload_artifact_to_master(
         )
         comp_headers["Content-Type"] = "application/json"
         try:
-            async with httpx.AsyncClient(
-                **build_master_httpx_kwargs(base_url, timeout=120.0, connect_timeout=20.0, auth=basic_auth)
-            ) as client:
-                comp_resp = await client.post(
-                    f"{base_url}{complete_api_path}",
-                    headers=comp_headers,
-                    content=complete_body,
-                )
+            comp_resp = await _send_master_request_with_proxy_fallback(
+                method="POST",
+                url=f"{base_url}{complete_api_path}",
+                headers=comp_headers,
+                content=complete_body,
+                auth=basic_auth,
+                timeout=120.0,
+            )
         except httpx.RequestError as exc:
             if attempt < 3:
                 await asyncio.sleep(0.8 * attempt)

@@ -6,11 +6,31 @@
 import ipaddress
 import os
 import re
+import socket
 import subprocess
 import sys
 from typing import Any, Optional
 from urllib.parse import urlparse
 from .logging_config import logger
+
+_PROXY_ENV_KEYS = ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy")
+_AUTO_INJECTED_PROXY_URL: str | None = None
+
+
+def _is_loopback_proxy_alive(proxy_url: str) -> bool:
+    """若代理指向本机回环地址，用极短 TCP 探活确认 VPN/代理进程仍在监听，防止关 VPN 后僵尸配置阻断直连。"""
+    try:
+        parsed = urlparse(proxy_url if "://" in proxy_url else f"http://{proxy_url}")
+        host = (parsed.hostname or "").strip().lower()
+        port = parsed.port
+        if not host or not port:
+            return True
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            return True
+        with socket.create_connection((host, int(port)), timeout=0.25):
+            return True
+    except OSError:
+        return False
 
 
 def _detect_macos_scutil_proxy() -> Optional[str]:
@@ -36,16 +56,8 @@ def _detect_macos_scutil_proxy() -> Optional[str]:
     return None
 
 
-def get_system_proxy_url() -> Optional[str]:
-    """
-    自适应获取当前系统的 HTTP/S 代理地址。
-    优先读取环境变量，未配置时按宿主平台读取 Windows 注册表或 macOS scutil。
-    """
-    for var in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"]:
-        val = os.environ.get(var)
-        if val:
-            return val if "://" in val else f"http://{val}"
-
+def _detect_live_os_proxy() -> tuple[bool, Optional[str]]:
+    """实时探测操作系统原生代理设置，返回 (os_checked, active_proxy_url)。"""
     if sys.platform == "win32":
         try:
             import winreg
@@ -55,25 +67,56 @@ def get_system_proxy_url() -> Optional[str]:
                 r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
             )
             proxy_enable, _ = winreg.QueryValueEx(reg_key, "ProxyEnable")
+            proxy_server = ""
             if proxy_enable == 1:
                 proxy_server, _ = winreg.QueryValueEx(reg_key, "ProxyServer")
-                winreg.CloseKey(reg_key)
-                if proxy_server:
-                    # proxy_server 格式可能是 "127.0.0.1:10808" 或 "http=127.0.0.1:10808;https=127.0.0.1:10808"
-                    if "=" in proxy_server:
-                        parts = proxy_server.split(";")
-                        for part in parts:
-                            if part.startswith("http=") or part.startswith("https="):
-                                addr = part.split("=")[1]
-                                return f"http://{addr}" if "://" not in addr else addr
-                    addr = proxy_server.strip()
-                    return f"http://{addr}" if "://" not in addr else addr
-            else:
-                winreg.CloseKey(reg_key)
+            winreg.CloseKey(reg_key)
+            if proxy_enable == 1 and proxy_server:
+                # proxy_server 格式可能是 "127.0.0.1:10808" 或 "http=127.0.0.1:10808;https=127.0.0.1:10808"
+                if "=" in proxy_server:
+                    for part in proxy_server.split(";"):
+                        if part.startswith("http=") or part.startswith("https="):
+                            addr = part.split("=")[1]
+                            return True, (f"http://{addr}" if "://" not in addr else addr)
+                addr = proxy_server.strip()
+                return True, (f"http://{addr}" if "://" not in addr else addr)
+            return True, None
         except Exception as e:
             logger.debug(f"读取 Windows 注册表代理失败: {e}")
+            return False, None
     elif sys.platform == "darwin":
-        return _detect_macos_scutil_proxy()
+        return True, _detect_macos_scutil_proxy()
+    return False, None
+
+
+def get_system_proxy_url() -> Optional[str]:
+    """
+    自适应实时获取当前系统的有效 HTTP/S 代理地址。
+    在 Windows/macOS 下优先实时检测系统代理开关（防止启动后关闭 VPN 导致残留环境变量引发 ConnectError），
+    并对本机回环代理端口做毫秒级探活验证。
+    """
+    global _AUTO_INJECTED_PROXY_URL
+
+    os_checked, live_os_proxy = _detect_live_os_proxy()
+    if os_checked:
+        if live_os_proxy:
+            return live_os_proxy
+        # 若系统代理已关闭，清理曾经自动写入进程的僵尸代理变量
+        if _AUTO_INJECTED_PROXY_URL:
+            for k in _PROXY_ENV_KEYS:
+                if os.environ.get(k) == _AUTO_INJECTED_PROXY_URL:
+                    os.environ.pop(k, None)
+            _AUTO_INJECTED_PROXY_URL = None
+
+    for var in _PROXY_ENV_KEYS:
+        val = (os.environ.get(var) or "").strip()
+        if not val:
+            continue
+        candidate = val if "://" in val else f"http://{val}"
+        if os_checked and _AUTO_INJECTED_PROXY_URL and candidate == _AUTO_INJECTED_PROXY_URL:
+            continue
+        if _is_loopback_proxy_alive(candidate):
+            return candidate
 
     return None
 
@@ -98,8 +141,10 @@ def get_system_proxy_env() -> dict[str, str]:
 
 def apply_system_proxy_to_process() -> None:
     """将检测到的代理写入当前 Python 进程环境变量（避免本地回环受影响）"""
+    global _AUTO_INJECTED_PROXY_URL
     proxy_env = get_system_proxy_env()
     if proxy_env:
+        _AUTO_INJECTED_PROXY_URL = proxy_env.get("HTTP_PROXY")
         for k, v in proxy_env.items():
             if k not in os.environ:
                 os.environ[k] = v
@@ -149,6 +194,16 @@ def build_master_httpx_kwargs(
         proxy_url = get_system_proxy_url()
         if proxy_url:
             kwargs["proxy"] = proxy_url
+        else:
+            kwargs["trust_env"] = False
     return kwargs
+
+
+def strip_proxy_from_httpx_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
+    """移除 httpx 参数中的代理配置并关闭环境代理读取，用于代理失败时降级直连。"""
+    direct = dict(kwargs)
+    direct.pop("proxy", None)
+    direct["trust_env"] = False
+    return direct
 
 
