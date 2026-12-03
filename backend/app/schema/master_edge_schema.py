@@ -94,6 +94,28 @@ class CreateCapabilityVersionRequest(BaseModel):
     access_policies: dict[str, Any] = Field(default_factory=dict)
     source_retro_ids: list[str] = Field(default_factory=list)
     change_log: str = Field(default="", max_length=4000)
+    reuse_vault_secret: bool = Field(
+        default=False,
+        description="修订 Runbook 新版时是否在服务端沿用既有保险箱加密凭据（仅 host/port 未变化时允许）",
+    )
+    expected_host: str = Field(default="", max_length=255)
+    expected_port: int | None = Field(default=None, ge=1, le=65535)
+    readonly_conn_secret: dict[str, Any] | None = Field(default=None)
+    conn_type: str = Field(default="ontology_api", max_length=32)
+
+
+class ProbeSshHostKeyRequest(BaseModel):
+    """管理员只读探测远程 SSH 服务器 Host 公钥请求。"""
+
+    host: str = Field(..., min_length=1, max_length=253)
+    port: int = Field(default=22, ge=1, le=65535)
+
+
+class MasterRunbookTestExecuteRequest(BaseModel):
+    """主控管理员试跑托管 SSH Runbook 请求。"""
+
+    version: str = Field(default="", max_length=32)
+    params: dict[str, Any] = Field(default_factory=dict)
 
 
 class PublishCapabilityVersionRequest(BaseModel):

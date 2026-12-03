@@ -715,6 +715,32 @@ async def execute_local_managed_runbook(cap_id: str, payload: dict[str, Any] | N
     return {"success": bool(res.get("success")), "data": res}
 
 
+@router.post("/runbooks/{cap_id}/confirm")
+async def confirm_local_managed_runbook(cap_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Web UI 对变更类（mutation）Runbook 提交 60 秒 6 位一次性确认码。"""
+    from ...service.edge.runbook_runner import runbook_runner
+
+    eval_res = await edge_policy_guard.evaluate_edge_runtime_gate()
+    if not eval_res.connected or not eval_res.valid:
+        raise HTTPException(status_code=403, detail=eval_res.lock_reason or "EDGE_GATE_LOCKED")
+
+    raw_code = str((payload or {}).get("code") or "").strip() if isinstance(payload, dict) else ""
+    if not raw_code:
+        raise HTTPException(status_code=400, detail="CONFIRM_CODE_REQUIRED")
+    res = await runbook_runner.resolve_ssh_confirmation_reply(
+        sender_id="local_web",
+        link_id="web_ui",
+        text=f"确认 {raw_code}",
+    )
+    if not res.get("handled"):
+        raise HTTPException(status_code=400, detail="CONFIRM_CODE_INVALID_OR_EXPIRED")
+    exec_res = res.get("exec_result") if isinstance(res.get("exec_result"), dict) else {}
+    return {
+        "success": bool(exec_res.get("success")),
+        "data": {**exec_res, "expired": bool(res.get("expired")), "reply_text": res.get("reply_text")},
+    }
+
+
 @router.post("/market/apply")
 async def local_subscribe_capability(payload: LocalCapSubscribeRequest) -> dict[str, Any]:
     return await _post_or_get_master(

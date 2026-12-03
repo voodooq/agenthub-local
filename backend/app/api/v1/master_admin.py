@@ -14,6 +14,8 @@ from ...schema.master_edge_schema import (
     CreateCapabilityVersionRequest,
     CreateNodeTokenRequest,
     KillSwitchRequest,
+    MasterRunbookTestExecuteRequest,
+    ProbeSshHostKeyRequest,
     PublishCapabilityVersionRequest,
     ReissueNodeTokenRequest,
     ReviewEntitlementRequest,
@@ -25,7 +27,11 @@ from ...core.config import normalize_agenthub_role
 from ...service.master.artifact_storage_service import artifact_storage_service
 from ...service.master.dashboard_service import master_dashboard_service
 from ...service.master.edge_auth_guard import verify_master_admin_role_and_access
-from ...service.master.market_gate_service import market_gate_service
+from ...service.master.market_gate_service import (
+    generate_ephemeral_ssh_keypair,
+    market_gate_service,
+    probe_ssh_host_key,
+)
 from ...service.master.retro_inbox_service import retro_inbox_service
 
 router = APIRouter(
@@ -149,9 +155,40 @@ async def review_market_access_request(
 
 @router.get("/capabilities")
 async def list_master_capabilities() -> dict[str, Any]:
-    """获取全部能力元信息及多版本历史快照。"""
-    items = await MasterRepository.list_capabilities()
+    """获取全部能力元信息、多版本历史快照及脱敏保险箱摘要（绝不回传私钥）。"""
+    items = await market_gate_service.list_capabilities_with_vault_summaries()
     return {"success": True, "data": items}
+
+
+@router.post("/runbooks/ssh/probe-host-key")
+async def probe_master_runbook_ssh_host_key(
+    payload: ProbeSshHostKeyRequest,
+) -> dict[str, Any]:
+    """管理员只读探测远程 SSH Host 公钥与 SHA256 指纹（非 shell ssh-keyscan，5s 超时）。"""
+    res = await probe_ssh_host_key(payload.host, payload.port)
+    return {"success": True, "data": res}
+
+
+@router.post("/runbooks/ssh/generate-keypair")
+async def generate_master_runbook_ssh_keypair() -> dict[str, Any]:
+    """为管理员生成隔离专用的无密码 Ed25519 OpenSSH 密钥对（不落盘）。"""
+    res = generate_ephemeral_ssh_keypair()
+    return {"success": True, "data": res}
+
+
+@router.post("/capabilities/{cap_id}/runbook/test-execute")
+async def test_execute_master_runbook(
+    cap_id: str,
+    payload: MasterRunbookTestExecuteRequest,
+    admin_actor: str = Depends(verify_master_admin_role_and_access),
+) -> dict[str, Any]:
+    """主控管理员试跑 Runbook（DRAFT 前置强制校验 Test Gate）。"""
+    res = await market_gate_service.test_execute_master_runbook(
+        cap_id,
+        payload,
+        admin_actor=admin_actor,
+    )
+    return {"success": bool(res.get("success")), "data": res}
 
 
 @router.post("/capabilities")

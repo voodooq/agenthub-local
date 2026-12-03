@@ -30,6 +30,7 @@ import {
 import { SecurityAuditDashboard } from './SecurityAuditDashboard';
 import { RetroInboxPanel } from './RetroInboxPanel';
 import { RunbookOpsPanel } from './RunbookOpsPanel';
+import type { VaultSummary } from './runbook-utils';
 
 interface MasterNodeItem {
   node_id: string;
@@ -92,6 +93,7 @@ interface CapabilityVersionItem {
   status: string;
   test_passed: number;
   test_report_json?: string;
+  sanitized_meta_json?: string;
   oss_object_key?: string;
   change_log: string;
 }
@@ -126,6 +128,7 @@ interface CapabilityItem {
   status: string;
   versions: CapabilityVersionItem[];
   stats?: CapabilityStatsSummary;
+  vault_summary?: VaultSummary | null;
 }
 
 interface EntitlementItem {
@@ -1467,7 +1470,7 @@ export function NodeGateAdminPanel() {
       )}
 
       {/* 4. Runbook 定时对账与远程 SSH 运维编排台 */}
-      {subTab === 'runbooks' && <RunbookOpsPanel onUpdated={loadAll} />}
+      {subTab === 'runbooks' && <RunbookOpsPanel capabilities={capabilities} onUpdated={loadAll} />}
 
       {/* 5. 安全审计与风控熔断中心 */}
       {subTab === 'audit' && <SecurityAuditDashboard masterToken="" />}

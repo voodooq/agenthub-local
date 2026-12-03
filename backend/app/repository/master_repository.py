@@ -927,6 +927,26 @@ class MasterRepository:
         return dict(row) if row else None
 
     @staticmethod
+    async def list_active_vaults_map() -> dict[str, dict[str, Any]]:
+        """批量读取全部 ACTIVE 状态的通用（node_id='*'）保险箱记录映射。"""
+        async with db_manager.get_connection() as conn:
+            await MasterRepository.ensure_tables(conn)
+            cur = await conn.execute(
+                """
+                SELECT * FROM master_readonly_vault
+                WHERE status = 'ACTIVE' AND node_id = '*'
+                ORDER BY updated_at DESC
+                """
+            )
+            rows = await cur.fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            cid = str(r["cap_id"])
+            if cid not in out:
+                out[cid] = dict(r)
+        return out
+
+    @staticmethod
     async def revoke_node_vault_secrets(node_id: str) -> None:
         now = time.time()
         async with db_manager.get_connection() as conn:

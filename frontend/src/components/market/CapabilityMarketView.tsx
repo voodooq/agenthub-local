@@ -20,11 +20,19 @@ import {
   Sparkles,
   AlertCircle,
   Loader2,
+  Play,
+  Terminal,
+  ShieldAlert,
 } from 'lucide-react';
 import { apiFetch } from '@/utils/apiClient';
 import { useAgentHubRole } from '@/utils/roleAccess';
 import { EdgeActivationModal } from './EdgeActivationModal';
 import { NodeGateAdminPanel } from '../master/NodeGateAdminPanel';
+import {
+  extractPlaceholders,
+  renderCommandPreview,
+  RunbookSpec,
+} from '../master/runbook-utils';
 import {
   CapabilityPublishWizardModal,
   PublishWizardInitialAsset,
@@ -110,6 +118,14 @@ interface CatalogItem {
   entitlement_status: string;
 }
 
+interface EdgeRunbookEntry {
+  cap_id: string;
+  name: string;
+  version: string;
+  domain: string;
+  sanitized_meta?: RunbookSpec;
+}
+
 function formatByteSize(bytes?: number): string {
   const b = Number(bytes || 0);
   if (b <= 0) return '';
@@ -181,6 +197,24 @@ export function CapabilityMarketView() {
   const [domainFilter, setDomainFilter] = useState<string>('all');
   const [authFilter, setAuthFilter] = useState<string>('all');
   const [detailTargetCap, setDetailTargetCap] = useState<CatalogItem | null>(null);
+  const [edgeRunbooksByCap, setEdgeRunbooksByCap] = useState<Record<string, EdgeRunbookEntry>>({});
+  const [execRunbookTarget, setExecRunbookTarget] = useState<CatalogItem | null>(null);
+  const [execRunbookParams, setExecRunbookParams] = useState<Record<string, string>>({});
+  const [execRunbookPendingOtp, setExecRunbookPendingOtp] = useState<{
+    code: string;
+    confirmCardText: string;
+  } | null>(null);
+  const [execRunbookMutationPreviewAck, setExecRunbookMutationPreviewAck] = useState(false);
+  const [execRunbookResult, setExecRunbookResult] = useState<{
+    success: boolean;
+    blocked?: boolean;
+    returncode?: number;
+    stdout?: string;
+    stderr?: string;
+    error?: string;
+    reason?: string;
+  } | null>(null);
+  const [execRunbookBusy, setExecRunbookBusy] = useState(false);
 
   const availableDomains = useMemo(() => {
     const set = new Set<string>();
@@ -253,9 +287,10 @@ export function CapabilityMarketView() {
         const st: EdgeStatusData = stJson.data;
         setEdgeStatus(st);
         if (st.connected && st.valid && st.market_status === 'APPROVED') {
-          const [catRes, progRes] = await Promise.all([
+          const [catRes, progRes, rbRes] = await Promise.all([
             apiFetch('/api/v1/edge/market/catalog'),
             apiFetch('/api/v1/edge/install-progress'),
+            apiFetch('/api/v1/edge/runbooks'),
           ]);
           if (catRes.ok) {
             const catJson = await catRes.json();
@@ -270,10 +305,21 @@ export function CapabilityMarketView() {
               setInstallProgressByCap((prev) => ({ ...prev, [snap.cap_id]: snap }));
             }
           }
+          if (rbRes.ok) {
+            const rbJson = await rbRes.json().catch(() => ({}));
+            const rbMap: Record<string, EdgeRunbookEntry> = {};
+            for (const entry of (rbJson?.data || []) as EdgeRunbookEntry[]) {
+              if (entry?.cap_id) {
+                rbMap[entry.cap_id] = entry;
+              }
+            }
+            setEdgeRunbooksByCap(rbMap);
+          }
         } else {
           setCatalog([]);
           setPendingInstallCount(0);
           setUpdateAvailableCount(0);
+          setEdgeRunbooksByCap({});
         }
         window.dispatchEvent(new CustomEvent('agenthub:edge-status-changed'));
       }
@@ -309,6 +355,116 @@ export function CapabilityMarketView() {
       }
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleOpenEdgeRunbook = async (item: CatalogItem) => {
+    let rbEntry = edgeRunbooksByCap[item.cap_id];
+    if (!rbEntry) {
+      setBusy(true);
+      try {
+        await apiFetch('/api/v1/edge/heartbeat-now', { method: 'POST' });
+        const rbRes = await apiFetch('/api/v1/edge/runbooks');
+        if (rbRes.ok) {
+          const rbJson = await rbRes.json().catch(() => ({}));
+          const rbMap: Record<string, EdgeRunbookEntry> = {};
+          for (const entry of (rbJson?.data || []) as EdgeRunbookEntry[]) {
+            if (entry?.cap_id) rbMap[entry.cap_id] = entry;
+          }
+          setEdgeRunbooksByCap(rbMap);
+          rbEntry = rbMap[item.cap_id];
+        }
+      } finally {
+        setBusy(false);
+      }
+    }
+    if (!rbEntry) {
+      setBanner(`尚未同步到剧本 ${item.cap_id} 的授权策略，请稍后重试「同步策略 / 续租」。`);
+      return;
+    }
+    const tpl = rbEntry.sanitized_meta?.ssh_ops_spec?.command_template || '';
+    const phs = extractPlaceholders(tpl);
+    const initParams: Record<string, string> = {};
+    for (const ph of phs) {
+      initParams[ph] = '';
+    }
+    setExecRunbookTarget(item);
+    setExecRunbookParams(initParams);
+    setExecRunbookPendingOtp(null);
+    setExecRunbookMutationPreviewAck(false);
+    setExecRunbookResult(null);
+  };
+
+  const handleExecuteEdgeRunbook = async () => {
+    if (!execRunbookTarget) return;
+    const rbSpec = edgeRunbooksByCap[execRunbookTarget.cap_id]?.sanitized_meta;
+    if (rbSpec?.risk_level === 'mutation' && !execRunbookMutationPreviewAck) {
+      setExecRunbookMutationPreviewAck(true);
+      return;
+    }
+    setExecRunbookBusy(true);
+    setExecRunbookResult(null);
+    try {
+      const res = await apiFetch(`/api/v1/edge/runbooks/${execRunbookTarget.cap_id}/execute`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ params: execRunbookParams }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setExecRunbookResult({
+          success: false,
+          error: String(json?.detail || res.statusText),
+        });
+        return;
+      }
+      const data = json?.data || {};
+      if (data.status === 'PENDING_CONFIRMATION') {
+        setExecRunbookPendingOtp({
+          code: String(data.confirm_code || ''),
+          confirmCardText: String(data.confirm_card_text || ''),
+        });
+        return;
+      }
+      setExecRunbookMutationPreviewAck(false);
+      setExecRunbookResult(data);
+    } catch (err) {
+      setExecRunbookResult({
+        success: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setExecRunbookBusy(false);
+    }
+  };
+
+  const handleConfirmEdgeRunbookOtp = async () => {
+    if (!execRunbookTarget || !execRunbookPendingOtp) return;
+    setExecRunbookBusy(true);
+    try {
+      const res = await apiFetch(`/api/v1/edge/runbooks/${execRunbookTarget.cap_id}/confirm`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: execRunbookPendingOtp.code }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setExecRunbookResult({
+          success: false,
+          error: String(json?.detail || res.statusText),
+        });
+        return;
+      }
+      setExecRunbookPendingOtp(null);
+      setExecRunbookMutationPreviewAck(false);
+      setExecRunbookResult(json?.data || {});
+    } catch (err) {
+      setExecRunbookResult({
+        success: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setExecRunbookBusy(false);
     }
   };
 
@@ -985,13 +1141,17 @@ export function CapabilityMarketView() {
                           <div className="flex items-center justify-between pt-2 border-t border-[var(--border-subtle)] gap-2">
                             <div className="flex items-center gap-2 min-w-0">
                               <span className="text-[11px] text-[var(--fg-secondary)] truncate">
-                                {isInstalled
-                                  ? `已装 v${item.installed_version}`
-                                  : isUpdateAvail
-                                    ? `可更新 v${targetVer}`
-                                    : item.entitlement_status === 'ACTIVE'
-                                      ? '已审批待下载'
-                                      : `授权：${item.entitlement_status}`}
+                                {item.cap_type === 'runbook' && item.entitlement_status === 'ACTIVE'
+                                  ? edgeRunbooksByCap[item.cap_id]
+                                    ? '策略已签名授权（免下载）'
+                                    : '已批准，同步策略后可执行'
+                                  : isInstalled
+                                    ? `已装 v${item.installed_version}`
+                                    : isUpdateAvail
+                                      ? `可更新 v${targetVer}`
+                                      : item.entitlement_status === 'ACTIVE'
+                                        ? '已审批待下载'
+                                        : `授权：${item.entitlement_status}`}
                               </span>
                               <button
                                 type="button"
@@ -1004,7 +1164,32 @@ export function CapabilityMarketView() {
                             </div>
                             {item.entitlement_status === 'ACTIVE' ? (
                               <div className="flex items-center gap-1.5 shrink-0">
-                                {isInstalled && !isInstallingNow && (
+                                {item.cap_type === 'runbook' ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setFeedbackTargetCap(item);
+                                        setFeedbackRating(1);
+                                        setFeedbackComment('');
+                                      }}
+                                      className="px-2 py-1 rounded-lg border border-[var(--border-subtle)] text-[11px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] flex items-center gap-1"
+                                    >
+                                      <ThumbsUp className="w-3 h-3" />
+                                      <span>评价</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleOpenEdgeRunbook(item)}
+                                      className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-medium flex items-center gap-1.5"
+                                    >
+                                      <Play className="w-3.5 h-3.5" />
+                                      <span>
+                                        {edgeRunbooksByCap[item.cap_id] ? '运行运维剧本' : '同步并运行'}
+                                      </span>
+                                    </button>
+                                  </>
+                                ) : isInstalled && !isInstallingNow ? (
                                   <>
                                     <button
                                       type="button"
@@ -1033,8 +1218,8 @@ export function CapabilityMarketView() {
                                       <span>已安装</span>
                                     </span>
                                   </>
-                                )}
-                                {!isInstalled && !isInstallingNow && (
+                                ) : null}
+                                {item.cap_type !== 'runbook' && !isInstalled && !isInstallingNow && (
                                   <button
                                     type="button"
                                     onClick={() => handleInstallOrUpdateCap(item, isFailedNow || isUpdateAvail)}
@@ -1166,6 +1351,175 @@ export function CapabilityMarketView() {
               setViewMode('publisher');
             }}
           />
+
+          {execRunbookTarget && edgeRunbooksByCap[execRunbookTarget.cap_id] && (() => {
+            const rbMeta = edgeRunbooksByCap[execRunbookTarget.cap_id].sanitized_meta;
+            const isSsh = rbMeta?.runbook_kind === 'ssh_ops' && rbMeta?.ssh_ops_spec;
+            const tpl = rbMeta?.ssh_ops_spec?.command_template || '';
+            const phs = extractPlaceholders(tpl);
+            const isMut = rbMeta?.risk_level === 'mutation';
+            return (
+              <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 dark:bg-black/75 p-4">
+                <div
+                  className="w-full max-w-xl max-h-[85vh] flex flex-col rounded-2xl border border-[var(--border-subtle)] bg-[var(--card-bg)] bg-surface-modal text-[var(--fg-primary)] shadow-2xl overflow-hidden"
+                  style={{ opacity: 1 }}
+                >
+                  <div className="flex items-center justify-between gap-2 px-5 py-3.5 border-b border-[var(--border-subtle)]">
+                    <div className="flex items-center gap-2">
+                      <Terminal className="w-4 h-4 text-emerald-500" />
+                      <div>
+                        <div className="text-sm font-semibold">{execRunbookTarget.name}</div>
+                        <div className="text-[11px] font-mono text-[var(--fg-secondary)]">
+                          {execRunbookTarget.cap_id} · {isMut ? '高危变更（需二次确认）' : '只读巡检'}
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setExecRunbookTarget(null)}
+                      className="p-1 rounded-lg hover:bg-[var(--surface-hover)] text-[var(--fg-secondary)]"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="p-5 overflow-y-auto space-y-3 text-xs">
+                    {isSsh ? (
+                      <>
+                        {phs.map((pKey) => (
+                          <label key={pKey} className="block space-y-1">
+                            <span className="text-[11px] font-mono text-[var(--fg-secondary)]">
+                              参数 {pKey}
+                              {rbMeta?.ssh_ops_spec?.params_schema?.[pKey]?.description
+                                ? `（${rbMeta.ssh_ops_spec.params_schema[pKey].description}）`
+                                : ''}
+                            </span>
+                            <input
+                              value={execRunbookParams[pKey] || ''}
+                              onChange={(e) => {
+                                setExecRunbookParams((prev) => ({ ...prev, [pKey]: e.target.value }));
+                                setExecRunbookMutationPreviewAck(false);
+                                setExecRunbookPendingOtp(null);
+                              }}
+                              placeholder={`请输入 ${pKey}`}
+                              className="w-full px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] font-mono"
+                            />
+                          </label>
+                        ))}
+                        <div className="p-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] font-mono text-[11px]">
+                          <div className="text-[var(--fg-secondary)] mb-1">命令渲染预览：</div>
+                          <div className="text-emerald-600 dark:text-emerald-400 break-all">
+                            {renderCommandPreview(tpl, execRunbookParams)}
+                          </div>
+                        </div>
+                      </>
+                    ) : (
+                      <div className="p-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)]">
+                        跨库定时对账剧本：点击下方按钮立即触发一次手工对账检查。
+                      </div>
+                    )}
+
+                    {execRunbookPendingOtp ? (
+                      <div className="p-3 rounded-xl border border-amber-500/40 bg-amber-500/10 space-y-2">
+                        <div className="font-semibold text-amber-600 dark:text-amber-300 flex items-center gap-1.5">
+                          <ShieldAlert className="w-4 h-4" />
+                          <span>60 秒高危变更确认（验证码：{execRunbookPendingOtp.code}）</span>
+                        </div>
+                        <pre className="whitespace-pre-wrap font-mono text-[11px]">
+                          {execRunbookPendingOtp.confirmCardText}
+                        </pre>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={execRunbookBusy}
+                            onClick={handleConfirmEdgeRunbookOtp}
+                            className="px-3.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-semibold"
+                          >
+                            {execRunbookBusy ? '执行中...' : `确认 ${execRunbookPendingOtp.code} 并执行`}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setExecRunbookPendingOtp(null)}
+                            className="px-3 py-1.5 rounded-xl border border-[var(--border-subtle)]"
+                          >
+                            取消
+                          </button>
+                        </div>
+                      </div>
+                    ) : isMut && execRunbookMutationPreviewAck ? (
+                      <div className="p-3 rounded-xl border border-amber-500/40 bg-amber-500/10 space-y-2">
+                        <div className="font-semibold text-amber-600 dark:text-amber-300 flex items-center gap-1.5">
+                          <ShieldAlert className="w-4 h-4" />
+                          <span>请再次核对上方渲染命令无误后发起执行</span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={execRunbookBusy}
+                            onClick={handleExecuteEdgeRunbook}
+                            className="px-3.5 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-semibold"
+                          >
+                            {execRunbookBusy ? '发起中...' : '确认预览无误，继续执行'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setExecRunbookMutationPreviewAck(false)}
+                            className="px-3 py-1.5 rounded-xl border border-[var(--border-subtle)]"
+                          >
+                            返回修改
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={execRunbookBusy}
+                        onClick={handleExecuteEdgeRunbook}
+                        className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-semibold inline-flex items-center gap-1.5 disabled:opacity-60"
+                      >
+                        {execRunbookBusy ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Play className="w-3.5 h-3.5" />
+                        )}
+                        <span>{isMut ? '预览并确认执行' : '立即执行剧本'}</span>
+                      </button>
+                    )}
+
+                    {execRunbookResult && (
+                      <div
+                        className={`p-3 rounded-xl border font-mono text-[11px] space-y-1.5 ${
+                          execRunbookResult.success
+                            ? 'border-emerald-500/40 bg-emerald-500/10'
+                            : 'border-rose-500/40 bg-rose-500/10'
+                        }`}
+                      >
+                        <div className="font-sans font-semibold">
+                          {execRunbookResult.success
+                            ? `✅ 执行成功（退出码 ${execRunbookResult.returncode ?? 0}）`
+                            : `⛔ 执行失败 / 被拦截：${
+                                execRunbookResult.reason ||
+                                execRunbookResult.error ||
+                                `退出码 ${execRunbookResult.returncode ?? -1}`
+                              }`}
+                        </div>
+                        {execRunbookResult.stdout && (
+                          <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded bg-black/5 p-2 dark:bg-black/30">
+                            {execRunbookResult.stdout}
+                          </pre>
+                        )}
+                        {execRunbookResult.stderr && (
+                          <pre className="max-h-36 overflow-auto whitespace-pre-wrap rounded bg-rose-500/10 p-2 text-rose-500">
+                            {execRunbookResult.stderr}
+                          </pre>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
 
           {detailTargetCap && (
             <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 dark:bg-black/75 p-4">

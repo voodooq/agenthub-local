@@ -1062,9 +1062,11 @@ class ChannelGateway:
         """在网关前置拦截 L2 确认回复、高频零延迟快捷指令与纯转发收藏链接。"""
         import re as _re
         from ..agent.runtime import agent_runtime
+        from ..core.config import normalize_agenthub_role, settings
         from ..schema.access_control import apply_privilege_ceiling
         from ..service.edge.policy_guard import edge_policy_guard
         from ..service.edge.runbook_runner import runbook_runner
+        from ..service.edge.ssh_ops_executor import scrub_ssh_output
         from ..service.personal_assistant_service import personal_assistant_service
         from ..service.personal_workflow_service import personal_workflow_service
         from ..service.server_ops_service import server_ops_service
@@ -1075,8 +1077,10 @@ class ChannelGateway:
 
         # 强制受主控签名节点权限封顶约束，防止本地微信 owner_mode 越权绕过
         effective_caller = caller
+        edge_connected = False
         try:
             gate = await edge_policy_guard.evaluate_edge_runtime_gate()
+            edge_connected = gate.connected
             if gate.connected:
                 effective_caller = apply_privilege_ceiling(
                     caller,
@@ -1110,27 +1114,46 @@ class ChannelGateway:
                 reply_text = str(apr_res.get("reply_text") or "已处理确认操作。")
 
         # 0.5 /runbook <cap_id> [k=v ...] 托管运维指令路由
-        if reply_text is None and low.startswith("/runbook "):
+        if reply_text is None and (low == "/runbook" or low.startswith("/runbook ")):
             parts = raw.split()
             cap_id = parts[1] if len(parts) >= 2 else ""
-            params: dict[str, str] = {}
-            for seg in parts[2:]:
-                if "=" in seg:
-                    pk, pv = seg.split("=", 1)
-                    params[pk.strip()] = pv.strip()
-            rb_res = await runbook_runner.execute_ssh_ops_runbook(
-                cap_id,
-                caller=effective_caller,
-                params=params,
-                link_id=str(link["link_id"]),
-                chat_id=inbound.chat_id,
-            )
-            if rb_res.get("status") == "PENDING_CONFIRMATION":
-                reply_text = str(rb_res.get("confirm_card_text") or "")
-            elif rb_res.get("success"):
-                reply_text = f"✅ 执行成功：\n{rb_res.get('stdout') or '(无输出)'}"
+            if not cap_id:
+                reply_text = "用法：`/runbook <剧本ID> [参数名=值 ...]`（例如：`/runbook rb_xxx proc_name=uvicorn`）"
             else:
-                reply_text = f"⛔ 运维执行被拦截或失败：{rb_res.get('reason') or rb_res.get('error') or '未知错误'}"
+                params: dict[str, str] = {}
+                for seg in parts[2:]:
+                    if "=" in seg:
+                        pk, pv = seg.split("=", 1)
+                        params[pk.strip()] = pv.strip()
+                role_mode = normalize_agenthub_role(settings.agenthub_role)
+                if not edge_connected and role_mode in ("master", "hybrid"):
+                    rb_res = await runbook_runner.execute_master_ssh_ops_runbook(
+                        cap_id,
+                        caller=effective_caller,
+                        owner_mode=int(link.get("owner_mode") or 0) == 1,
+                        params=params,
+                        link_id=str(link["link_id"]),
+                        chat_id=inbound.chat_id,
+                    )
+                else:
+                    rb_res = await runbook_runner.execute_ssh_ops_runbook(
+                        cap_id,
+                        caller=effective_caller,
+                        params=params,
+                        link_id=str(link["link_id"]),
+                        chat_id=inbound.chat_id,
+                    )
+                if rb_res.get("status") == "PENDING_CONFIRMATION":
+                    reply_text = str(rb_res.get("confirm_card_text") or "")
+                elif rb_res.get("success"):
+                    clean_out = scrub_ssh_output(str(rb_res.get("stdout") or "").strip(), max_chars=1200)
+                    reply_text = f"✅ 执行成功：\n{clean_out or '(无输出)'}"
+                else:
+                    err_detail = scrub_ssh_output(
+                        str(rb_res.get("reason") or rb_res.get("stderr") or rb_res.get("error") or "未知错误").strip(),
+                        max_chars=600,
+                    )
+                    reply_text = f"⛔ 运维执行被拦截或失败：{err_detail}"
 
         # 1. /stop 或 停/取消任务/中止 -> 秒级中止当前运行并清理挂起防抖队列
         if reply_text is None and low in ("/stop", "停", "停止", "取消任务", "中止"):

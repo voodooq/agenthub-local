@@ -25,7 +25,7 @@ from ...schema.access_control import (
 )
 from ...schema.master_edge_schema import RunbookSpec
 from .policy_guard import edge_policy_guard, edge_secret_vault
-from .ssh_ops_executor import ssh_ops_executor, validate_and_render_ssh_command
+from .ssh_ops_executor import scrub_ssh_output, ssh_ops_executor, validate_and_render_ssh_command
 from .telemetry_flusher import telemetry_flusher
 
 MANAGED_RB_PREFIX = "managed_rb:"
@@ -122,7 +122,7 @@ class RunbookRunner:
                 (f"{MANAGED_RB_PREFIX}%",),
             )
             await conn.commit()
-            return int(cur.rowcount or 0)
+            return cur.rowcount or 0
 
     @staticmethod
     async def _push_reconcile_im_alert(summary_text: str) -> int:
@@ -416,14 +416,197 @@ class RunbookRunner:
             spec=item["spec"],
             secret=item["secret"],
             params=item["params"],
+            record_edge_audit=item.get("audit_mode") != "master",
         )
+        if item.get("audit_mode") == "master":
+            await self._record_master_audit(
+                level="L2" if exec_res.get("success") else "L3",
+                event_type="MASTER_SSH_OPS_EXECUTED",
+                cap_id=str(item["cap_id"]),
+                summary={
+                    "actor": item.get("actor"),
+                    "version": item.get("published_version"),
+                    "returncode": exec_res.get("returncode"),
+                    "success": bool(exec_res.get("success")),
+                },
+            )
+        extra_secs = item.get("extra_secrets") if isinstance(item.get("extra_secrets"), list) else None
         if exec_res.get("success"):
-            out = str(exec_res.get("stdout") or "").strip() or "(无输出)"
+            out = scrub_ssh_output(
+                str(exec_res.get("stdout") or "").strip(),
+                extra_secrets=extra_secs,
+                max_chars=1200,
+            ) or "(无输出)"
             reply = f"✅ 运维指令执行成功（退出码 0）：\n{out}"
         else:
-            err = str(exec_res.get("stderr") or exec_res.get("error") or "执行失败").strip()
+            err = scrub_ssh_output(
+                str(exec_res.get("stderr") or exec_res.get("error") or "执行失败").strip(),
+                extra_secrets=extra_secs,
+                max_chars=1200,
+            )
             reply = f"❌ 运维指令执行失败（退出码 {exec_res.get('returncode', -1)}）：\n{err}"
         return {"handled": True, "executed": True, "exec_result": exec_res, "reply_text": reply}
+
+    @staticmethod
+    async def _record_master_audit(
+        *,
+        level: str,
+        event_type: str,
+        cap_id: str,
+        summary: dict[str, Any],
+    ) -> None:
+        """主控端执行 /runbook 时的安全审计落库（归入 master_security_audit_logs）。"""
+        from ...repository.master_repository import MasterRepository
+
+        await MasterRepository.record_security_audit_event(
+            node_id="master_admin",
+            level=level,
+            event_type=event_type,
+            summary={"cap_id": cap_id, **summary},
+        )
+
+    async def execute_master_ssh_ops_runbook(
+        self,
+        cap_id: str,
+        *,
+        caller: CallerIdentity,
+        owner_mode: bool,
+        params: dict[str, Any] | None = None,
+        link_id: str = "",
+        chat_id: str = "",
+        confirm_ttl_seconds: float = 60.0,
+        now_override: float | None = None,
+    ) -> dict[str, Any]:
+        """主控 IM（方案 A）：仅放行 hq_admin/ops_admin 且开启 owner_mode，复用同一 SSH 校验与二次确认。"""
+        from ...repository.master_repository import MasterRepository
+        from ..master.crypto_issuer import crypto_issuer
+
+        if not owner_mode or caller.role not in ("hq_admin", "ops_admin"):
+            await self._record_master_audit(
+                level="L3",
+                event_type="MASTER_SSH_OPS_UNAUTHORIZED_ROLE",
+                cap_id=cap_id,
+                summary={
+                    "caller_role": caller.role,
+                    "owner_mode": owner_mode,
+                    "sender": caller.caller_id,
+                },
+            )
+            return {"success": False, "blocked": True, "reason": "SSH_OPS_ROLE_FORBIDDEN"}
+
+        cap = await MasterRepository.get_capability(cap_id)
+        if not cap or str(cap.get("cap_type") or "") != "runbook":
+            return {"success": False, "reason": "RUNBOOK_NOT_FOUND"}
+        pub_ver = str(cap.get("published_version") or "").strip()
+        if not pub_ver:
+            return {"success": False, "reason": "RUNBOOK_NOT_PUBLISHED"}
+        ver_row = await MasterRepository.get_capability_version(cap_id, pub_ver)
+        if not ver_row:
+            return {"success": False, "reason": "RUNBOOK_VERSION_MISSING"}
+
+        try:
+            meta = json.loads(ver_row.get("sanitized_meta_json") or "{}")
+            spec = RunbookSpec.model_validate(meta)
+        except Exception:
+            return {"success": False, "reason": "INVALID_SSH_OPS_SPEC"}
+        if spec.runbook_kind != "ssh_ops" or not spec.ssh_ops_spec:
+            return {"success": False, "reason": "INVALID_SSH_OPS_SPEC"}
+
+        vault_row = await MasterRepository.get_active_vault_for_cap(cap_id, "*")
+        if not vault_row or not vault_row.get("encrypted_conn_json"):
+            return {"success": False, "reason": "SSH_VAULT_SECRET_MISSING"}
+        try:
+            secret = crypto_issuer.decrypt_vault_secret(str(vault_row["encrypted_conn_json"]))
+        except Exception:
+            return {"success": False, "reason": "SSH_VAULT_SECRET_INVALID"}
+        if not isinstance(secret, dict):
+            return {"success": False, "reason": "SSH_VAULT_SECRET_INVALID"}
+
+        try:
+            rendered_cmd = validate_and_render_ssh_command(spec.ssh_ops_spec, params)
+        except ValueError as exc:
+            await self._record_master_audit(
+                level="L3",
+                event_type="MASTER_SSH_COMMAND_INJECTION_BLOCKED",
+                cap_id=cap_id,
+                summary={"error": str(exc), "sender": caller.caller_id, "version": pub_ver},
+            )
+            return {"success": False, "blocked": True, "reason": str(exc)}
+
+        extra_secs = [str(secret.get("private_key_pem") or "")]
+        sec_user = str(secret.get("username") or "").strip()
+        if sec_user.startswith("ibssh_"):
+            extra_secs.append(sec_user)
+
+        if spec.risk_level == "read_only":
+            exec_res = await ssh_ops_executor.execute(
+                cap_id=cap_id,
+                spec=spec.ssh_ops_spec,
+                secret=secret,
+                params=params,
+                record_edge_audit=False,
+            )
+            await self._record_master_audit(
+                level="L2" if exec_res.get("success") else "L3",
+                event_type="MASTER_SSH_OPS_EXECUTED",
+                cap_id=cap_id,
+                summary={
+                    "actor": caller.caller_id,
+                    "version": pub_ver,
+                    "returncode": exec_res.get("returncode"),
+                    "success": bool(exec_res.get("success")),
+                },
+            )
+            exec_res["stdout"] = scrub_ssh_output(
+                str(exec_res.get("stdout") or ""),
+                extra_secrets=extra_secs,
+                max_chars=1200,
+            )
+            exec_res["stderr"] = scrub_ssh_output(
+                str(exec_res.get("stderr") or ""),
+                extra_secrets=extra_secs,
+                max_chars=1200,
+            )
+            return exec_res
+
+        now_ts = now_override if now_override is not None else time.time()
+        code = f"{secrets.randbelow(900000) + 100000}"
+        sender_id = caller.caller_id or "default"
+        params_hash = hashlib.sha256(
+            json.dumps(params or {}, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()[:16]
+        pending_key = f"{link_id}:{sender_id}:{code}"
+        self._pending_confirmations[pending_key] = {
+            "cap_id": cap_id,
+            "spec": spec.ssh_ops_spec,
+            "secret": secret,
+            "params": dict(params or {}),
+            "params_hash": params_hash,
+            "sender_id": sender_id,
+            "link_id": link_id,
+            "chat_id": chat_id,
+            "code": code,
+            "rendered_cmd": rendered_cmd,
+            "expires_at": now_ts + confirm_ttl_seconds,
+            "audit_mode": "master",
+            "actor": sender_id,
+            "published_version": pub_ver,
+            "extra_secrets": extra_secs,
+        }
+        host = str(secret.get("host") or "")
+        confirm_card = (
+            f"⚠️ 主控高危运维操作二次确认（{int(confirm_ttl_seconds)}秒内有效）\n"
+            f"目标主机：{host}\n"
+            f"执行命令：{rendered_cmd}\n"
+            f"请回复 `确认 {code}` 执行，或回复 `取消` 中止。"
+        )
+        return {
+            "success": True,
+            "status": "PENDING_CONFIRMATION",
+            "confirm_code": code,
+            "expires_in": int(confirm_ttl_seconds),
+            "confirm_card_text": confirm_card,
+        }
 
 
 runbook_runner = RunbookRunner()

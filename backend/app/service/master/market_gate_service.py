@@ -9,8 +9,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
+import ipaddress
 import json
+import re
 import secrets
 import time
 import uuid
@@ -36,6 +39,7 @@ from ...schema.master_edge_schema import (
     EdgeHeartbeatRequest,
     EdgeMarketAccessApplyRequest,
     KillSwitchRequest,
+    MasterRunbookTestExecuteRequest,
     ReviewEntitlementRequest,
     ReviewMarketRequest,
 )
@@ -74,22 +78,165 @@ def _slugify_cap_id(raw: str) -> str:
     return f"cap_{short_hash}"
 
 
-def validate_ssh_ops_secret(secret: dict[str, Any]) -> None:
-    """强校验 ssh_ops 凭据保险箱内容：强制校验 host_public_key 格式并禁止明文密码录入。"""
-    import base64
-    import re
+_SSH_HOSTNAME_RE = re.compile(
+    r"^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)"
+    r"(?:\.(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?))*$"
+)
+_SSH_KEYSCAN_LINE_RE = re.compile(
+    r"(ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-nistp(?:256|384|521))\s+([A-Za-z0-9+/=]{16,})"
+)
 
+
+def validate_ssh_host(raw_host: str) -> str:
+    """严格校验 SSH 目标主机名/IP，拦截选项注入、空白字符与 user@host 误填。"""
+    host = (raw_host or "").strip()
+    if not host or len(host) > 253:
+        raise HTTPException(status_code=400, detail="SSH_OPS_HOST_INVALID")
+    if "@" in host:
+        raise HTTPException(
+            status_code=400,
+            detail="SSH_OPS_HOST_INVALID: Host 仅填写域名或 IP，不要包含 @ 用户名",
+        )
+    if host.startswith("-") or ".." in host or any(ch.isspace() or ord(ch) < 32 for ch in host):
+        raise HTTPException(status_code=400, detail="SSH_OPS_HOST_INVALID")
+    if any(ch in host for ch in "/\\;|&$`'\""):
+        raise HTTPException(status_code=400, detail="SSH_OPS_HOST_INVALID")
+
+    ip_candidate = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    try:
+        ipaddress.ip_address(ip_candidate)
+        return host
+    except ValueError:
+        pass
+
+    if not _SSH_HOSTNAME_RE.fullmatch(host):
+        raise HTTPException(status_code=400, detail="SSH_OPS_HOST_INVALID")
+    return host
+
+
+def compute_ssh_pubkey_fingerprint(host_pub: str) -> str:
+    """计算 OpenSSH 公钥的标准 SHA256 指纹字符串。"""
+    parts = host_pub.strip().split()
+    if len(parts) < 2:
+        return ""
+    raw = base64.b64decode(parts[1].encode("ascii"), validate=True)
+    digest = base64.b64encode(hashlib.sha256(raw).digest()).decode("ascii").rstrip("=")
+    return f"SHA256:{digest}"
+
+
+def generate_ephemeral_ssh_keypair() -> dict[str, str]:
+    """在内存生成无密码 Ed25519 OpenSSH 密钥对供管理员一键填充（服务端不落盘）。"""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    priv = Ed25519PrivateKey.generate()
+    priv_pem = priv.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.OpenSSH,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("utf-8")
+    pub_openssh = priv.public_key().public_bytes(
+        encoding=serialization.Encoding.OpenSSH,
+        format=serialization.PublicFormat.OpenSSH,
+    ).decode("utf-8")
+    return {
+        "private_key_pem": priv_pem,
+        "public_key_openssh": pub_openssh,
+        "fingerprint_sha256": compute_ssh_pubkey_fingerprint(pub_openssh),
+    }
+
+
+async def probe_ssh_host_key(host: str, port: int = 22) -> dict[str, Any]:
+    """使用非 shell ssh-keyscan 数组探测远端 SSH 服务器公钥与指纹（5 秒超时）。"""
+    clean_host = validate_ssh_host(host)
+    port_int = port
+    if port_int < 1 or port_int > 65535:
+        raise HTTPException(status_code=400, detail="SSH_OPS_PORT_INVALID")
+
+    cmd = ["ssh-keyscan", "-T", "5", "-p", str(port_int), "--", clean_host]
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+    except asyncio.TimeoutError as exc:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+        raise HTTPException(status_code=504, detail="SSH_HOST_PROBE_TIMEOUT_5S") from exc
+
+    out_txt = out_b.decode("utf-8", errors="replace")
+    err_txt = err_b.decode("utf-8", errors="replace")
+
+    candidates: list[dict[str, str]] = []
+    seen_keys: set[str] = set()
+    for line in out_txt.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        m = _SSH_KEYSCAN_LINE_RE.search(s)
+        if not m:
+            continue
+        k_type = m.group(1)
+        k_blob = m.group(2)
+        try:
+            base64.b64decode(k_blob.encode("ascii"), validate=True)
+        except Exception:
+            continue
+        pub_line = f"{k_type} {k_blob}"
+        if pub_line in seen_keys:
+            continue
+        seen_keys.add(pub_line)
+        candidates.append(
+            {
+                "key_type": k_type,
+                "host_public_key": pub_line,
+                "fingerprint_sha256": compute_ssh_pubkey_fingerprint(pub_line),
+            }
+        )
+
+    if not candidates:
+        err_hint = (err_txt.strip().splitlines() or ["目标主机不可达或未响应"])[-1][:120]
+        raise HTTPException(status_code=400, detail=f"SSH_HOST_PROBE_FAILED: {err_hint}")
+
+    preferred = next((c for c in candidates if c["key_type"] == "ssh-ed25519"), candidates[0])
+    return {
+        "host": clean_host,
+        "port": port_int,
+        "host_public_key": preferred["host_public_key"],
+        "key_type": preferred["key_type"],
+        "fingerprint_sha256": preferred["fingerprint_sha256"],
+        "candidates": candidates,
+    }
+
+
+def validate_ssh_ops_secret(secret: dict[str, Any]) -> None:
+    """强校验 ssh_ops 凭据保险箱内容：强制校验 host/port/host_public_key 格式并禁止明文密码录入。"""
     for bad_key in ("password", "passwd", "pwd", "root_password", "passphrase_plain"):
         if str(secret.get(bad_key) or "").strip():
             raise HTTPException(status_code=400, detail="SSH_OPS_PLAINTEXT_PASSWORD_FORBIDDEN")
 
-    host = str(secret.get("host") or "").strip()
+    raw_host = str(secret.get("host") or "").strip()
     username = str(secret.get("username") or "").strip()
     priv_pem = str(secret.get("private_key_pem") or "").strip()
     host_pub = str(secret.get("host_public_key") or "").strip()
 
-    if not host or not username:
+    if not raw_host or not username:
         raise HTTPException(status_code=400, detail="SSH_OPS_HOST_OR_USER_MISSING")
+    validate_ssh_host(raw_host)
+
+    try:
+        port_int = int(secret.get("port") or 22)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="SSH_OPS_PORT_INVALID") from exc
+    if port_int < 1 or port_int > 65535:
+        raise HTTPException(status_code=400, detail="SSH_OPS_PORT_INVALID")
+
     if "PRIVATE KEY" not in priv_pem:
         raise HTTPException(status_code=400, detail="SSH_OPS_PRIVATE_KEY_INVALID")
 
@@ -103,6 +250,54 @@ def validate_ssh_ops_secret(secret: dict[str, Any]) -> None:
         base64.b64decode(pub_match.group(2).encode("ascii"), validate=True)
     except Exception as exc:
         raise HTTPException(status_code=400, detail="SSH_OPS_HOST_PUBLIC_KEY_INVALID") from exc
+
+
+def validate_runbook_spec_issues(meta: dict[str, Any]) -> list[str]:
+    """静态校验 Runbook 规格完整性、命令模板占位符与参数正则安全性。"""
+    from ...scheduler.task_scheduler import CronExpression
+    from ...schema.master_edge_schema import RunbookSpec
+    from ..edge.ssh_ops_executor import extract_template_placeholders
+
+    issues: list[str] = []
+    try:
+        rb = RunbookSpec.model_validate(meta)
+        if rb.schedule.enabled:
+            if rb.risk_level == "mutation":
+                issues.append("变更类 (mutation) Runbook 严禁配置定时 Cron 自动执行")
+            if not rb.schedule.cron.strip():
+                issues.append("开启定时调度的 Runbook 必须填写 cron 表达式")
+            else:
+                try:
+                    CronExpression.parse(rb.schedule.cron.strip())
+                except Exception as cron_err:
+                    issues.append(f"Cron 表达式不合法: {cron_err}")
+        if rb.runbook_kind == "reconcile":
+            if not rb.reconcile_spec or not rb.reconcile_spec.target_profiles:
+                issues.append("对账类 (reconcile) Runbook 缺少 target_profiles")
+        elif rb.runbook_kind == "ssh_ops":
+            if not rb.ssh_ops_spec:
+                issues.append("运维类 (ssh_ops) Runbook 缺少 ssh_ops_spec")
+            else:
+                placeholders = extract_template_placeholders(rb.ssh_ops_spec.command_template)
+                schema_keys = set(rb.ssh_ops_spec.params_schema.keys())
+                for ph in placeholders:
+                    if ph not in schema_keys:
+                        issues.append(f"命令模板占位符 {{{{{ph}}}}} 未在 params_schema 中声明")
+                for sk in sorted(schema_keys - set(placeholders)):
+                    issues.append(f"params_schema 中存在模板未使用的多余参数: {sk}")
+                for p_name, p_spec in rb.ssh_ops_spec.params_schema.items():
+                    pat = p_spec.pattern.strip()
+                    if pat in (".*", ".+", "^.*$", "^.+$"):
+                        issues.append(f"SSH 参数 {p_name} 严禁使用宽泛通配正则 {pat}")
+                    try:
+                        compiled = re.compile(pat)
+                        if compiled.fullmatch(".."):
+                            issues.append(f"SSH 参数 {p_name} 正则允许路径遍历 '..'，请限制首字符与模式")
+                    except re.error as pat_err:
+                        issues.append(f"SSH 参数 {p_name} 正则表达式语法无效: {pat_err}")
+    except Exception as rb_err:
+        issues.append(f"Runbook Schema 校验失败: {rb_err}")
+    return issues
 
 
 class MarketGateService:
@@ -741,6 +936,40 @@ class MarketGateService:
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"创建能力失败: {exc}") from exc
 
+    async def list_capabilities_with_vault_summaries(self) -> list[dict[str, Any]]:
+        """返回能力列表并附加脱敏的保险箱连接摘要（绝不回传私钥明文或密文）。"""
+        caps = await MasterRepository.list_capabilities()
+        vault_map = await MasterRepository.list_active_vaults_map()
+        for cap in caps:
+            cid = str(cap.get("cap_id") or "")
+            vrow = vault_map.get(cid)
+            if not vrow:
+                cap["vault_summary"] = None
+                continue
+            summary: dict[str, Any] = {
+                "has_secret": True,
+                "conn_type": str(vrow.get("conn_type") or ""),
+            }
+            if str(vrow.get("conn_type") or "") == "ssh_ops":
+                try:
+                    sec = crypto_issuer.decrypt_vault_secret(str(vrow.get("encrypted_conn_json") or ""))
+                    host_pub = str(sec.get("host_public_key") or "").strip()
+                    summary.update(
+                        {
+                            "host": str(sec.get("host") or "").strip(),
+                            "port": int(sec.get("port") or 22),
+                            "username": str(sec.get("username") or "").strip(),
+                            "auth_mode": str(sec.get("auth_mode") or "private_key").strip(),
+                            "host_key_fingerprint": (
+                                compute_ssh_pubkey_fingerprint(host_pub) if host_pub else ""
+                            ),
+                        }
+                    )
+                except Exception as exc:
+                    logger.warning(f"[MarketGate] 构建保险箱脱敏摘要失败 cap={cid}: {exc}")
+            cap["vault_summary"] = summary
+        return caps
+
     async def create_capability_version(
         self,
         cap_id: str,
@@ -748,6 +977,47 @@ class MarketGateService:
         *,
         overwrite_draft: bool = False,
     ) -> dict[str, Any]:
+        cap = await MasterRepository.get_capability(cap_id)
+        if not cap:
+            raise HTTPException(status_code=404, detail="能力不存在")
+
+        is_ssh_runbook = (
+            str(cap.get("cap_type") or "") == "runbook"
+            and str((payload.sanitized_meta or {}).get("runbook_kind") or "") == "ssh_ops"
+        )
+        if payload.readonly_conn_secret:
+            if payload.conn_type == "ssh_ops" or is_ssh_runbook:
+                validate_ssh_ops_secret(payload.readonly_conn_secret)
+            vault_id = f"vault_{cap_id}"
+            enc_blob = crypto_issuer.encrypt_vault_secret(payload.readonly_conn_secret)
+            await MasterRepository.upsert_readonly_vault(
+                vault_id=vault_id,
+                cap_id=cap_id,
+                node_id="*",
+                conn_type=payload.conn_type if payload.conn_type != "ontology_api" else ("ssh_ops" if is_ssh_runbook else "ontology_api"),
+                encrypted_conn_json=enc_blob,
+            )
+        elif payload.reuse_vault_secret:
+            vault_row = await MasterRepository.get_active_vault_for_cap(cap_id, "*")
+            if not vault_row:
+                raise HTTPException(status_code=400, detail="RUNBOOK_VAULT_SECRET_MISSING")
+            try:
+                existing_secret = crypto_issuer.decrypt_vault_secret(str(vault_row.get("encrypted_conn_json") or ""))
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail="RUNBOOK_VAULT_SECRET_INVALID") from exc
+            old_host = str(existing_secret.get("host") or "").strip()
+            old_port = int(existing_secret.get("port") or 22)
+            req_host = payload.expected_host.strip()
+            if (req_host and req_host != old_host) or (
+                payload.expected_port is not None and payload.expected_port != old_port
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail="SSH_HOST_OR_PORT_CHANGED_REQUIRES_NEW_HOST_KEY",
+                )
+        elif is_ssh_runbook and (payload.expected_host.strip() or payload.expected_port is not None):
+            raise HTTPException(status_code=400, detail="SSH_VAULT_SECRET_REQUIRED_WHEN_NOT_REUSED")
+
         try:
             return await MasterRepository.add_capability_version(
                 cap_id=cap_id,
@@ -763,6 +1033,93 @@ class MarketGateService:
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    async def test_execute_master_runbook(
+        self,
+        cap_id: str,
+        payload: MasterRunbookTestExecuteRequest,
+        *,
+        admin_actor: str = "master_admin",
+    ) -> dict[str, Any]:
+        """主控管理员试跑托管 Runbook（DRAFT 版本强制先通过 Test Gate 静态参数/正则校验）。"""
+        from ...schema.master_edge_schema import RunbookSpec
+        from ..edge.ssh_ops_executor import ssh_ops_executor
+
+        cap = await MasterRepository.get_capability(cap_id)
+        if not cap:
+            raise HTTPException(status_code=404, detail="能力不存在")
+        if str(cap.get("cap_type") or "") != "runbook":
+            raise HTTPException(status_code=400, detail="仅支持试跑 runbook 类型能力")
+
+        target_ver = (
+            payload.version.strip()
+            or str(cap.get("published_version") or "").strip()
+            or str(cap.get("latest_draft_version") or "").strip()
+        )
+        if not target_ver:
+            raise HTTPException(status_code=404, detail="该 Runbook 暂无可用版本")
+        ver_row = await MasterRepository.get_capability_version(cap_id, target_ver)
+        if not ver_row:
+            raise HTTPException(status_code=404, detail=f"版本 {target_ver} 不存在")
+
+        try:
+            meta = json.loads(ver_row.get("sanitized_meta_json") or "{}")
+        except json.JSONDecodeError as exc:
+            raise HTTPException(status_code=400, detail="Runbook 元信息 JSON 损坏") from exc
+
+        ver_status = str(ver_row.get("status") or "")
+        is_passed = int(ver_row.get("test_passed") or 0) == 1
+        if ver_status == "DRAFT" or not is_passed:
+            gate_res = await self.run_capability_version_test(cap_id, target_ver)
+            if not gate_res.get("passed"):
+                issues = gate_res.get("report", {}).get("issues") or []
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"DRAFT 试跑前必须通过 Test Gate 静态校验：{'; '.join(str(x) for x in issues)}",
+                )
+        else:
+            static_issues = validate_runbook_spec_issues(meta)
+            if static_issues:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Runbook 静态校验未通过：{'; '.join(static_issues)}",
+                )
+
+        spec = RunbookSpec.model_validate(meta)
+        if spec.runbook_kind != "ssh_ops" or not spec.ssh_ops_spec:
+            raise HTTPException(status_code=400, detail="当前试跑接口仅支持 ssh_ops 远程运维剧本")
+
+        vault_row = await MasterRepository.get_active_vault_for_cap(cap_id, "*")
+        if not vault_row or not vault_row.get("encrypted_conn_json"):
+            raise HTTPException(status_code=400, detail="SSH_VAULT_SECRET_MISSING")
+        try:
+            secret = crypto_issuer.decrypt_vault_secret(str(vault_row["encrypted_conn_json"]))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="SSH_VAULT_SECRET_INVALID") from exc
+
+        res = await ssh_ops_executor.execute(
+            cap_id=cap_id,
+            spec=spec.ssh_ops_spec,
+            secret=secret,
+            params=payload.params,
+            record_edge_audit=False,
+        )
+        await MasterRepository.record_security_audit_event(
+            node_id="master_admin",
+            level="L2" if res.get("success") else "L3",
+            event_type="MASTER_RUNBOOK_TEST_EXECUTED",
+            summary={
+                "cap_id": cap_id,
+                "version": target_ver,
+                "actor": admin_actor,
+                "risk_level": spec.risk_level,
+                "success": bool(res.get("success")),
+                "blocked": bool(res.get("blocked")),
+                "returncode": res.get("returncode"),
+                "error": res.get("error"),
+            },
+        )
+        return {**res, "version": target_ver, "risk_level": spec.risk_level}
 
     async def run_capability_version_test(self, cap_id: str, version: str) -> dict[str, Any]:
         """执行发布前自动化 Test Gate 冒烟校验。"""
@@ -817,34 +1174,7 @@ class MarketGateService:
             if not meta.get("system_prompt") and not meta.get("context_prompt") and not meta.get("description"):
                 issues.append("expert 能力缺少人设 system_prompt 或说明")
         elif cap_type == "runbook":
-            from ...scheduler.task_scheduler import CronExpression
-            from ...schema.master_edge_schema import RunbookSpec
-
-            try:
-                rb = RunbookSpec.model_validate(meta)
-                if rb.schedule.enabled:
-                    if rb.risk_level == "mutation":
-                        issues.append("变更类 (mutation) Runbook 严禁配置定时 Cron 自动执行")
-                    if not rb.schedule.cron.strip():
-                        issues.append("开启定时调度的 Runbook 必须填写 cron 表达式")
-                    else:
-                        try:
-                            CronExpression.parse(rb.schedule.cron.strip())
-                        except Exception as cron_err:
-                            issues.append(f"Cron 表达式不合法: {cron_err}")
-                if rb.runbook_kind == "reconcile":
-                    if not rb.reconcile_spec or not rb.reconcile_spec.target_profiles:
-                        issues.append("对账类 (reconcile) Runbook 缺少 target_profiles")
-                elif rb.runbook_kind == "ssh_ops":
-                    if not rb.ssh_ops_spec:
-                        issues.append("运维类 (ssh_ops) Runbook 缺少 ssh_ops_spec")
-                    elif rb.risk_level == "mutation":
-                        for p_name, p_spec in rb.ssh_ops_spec.params_schema.items():
-                            pat = p_spec.pattern.strip()
-                            if pat in (".*", ".+", "^.*$", "^.+$"):
-                                issues.append(f"变更类 SSH 参数 {p_name} 严禁使用宽泛通配正则 {pat}")
-            except Exception as rb_err:
-                issues.append(f"Runbook Schema 校验失败: {rb_err}")
+            issues.extend(validate_runbook_spec_issues(meta))
 
         passed = len(issues) == 0
         report = {

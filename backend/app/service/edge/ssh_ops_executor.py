@@ -28,13 +28,49 @@ from .telemetry_flusher import telemetry_flusher
 
 _DANGEROUS_META_RE = re.compile(r"[;&|`$><\r\n]")
 _PLACEHOLDER_RE = re.compile(r"\{\{\s*([a-zA-Z0-9_]+)\s*\}\}")
+_PRIVATE_KEY_BLOCK_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+    re.MULTILINE,
+)
+_IBSSH_TOKEN_RE = re.compile(r"\bibssh_[A-Za-z0-9_-]{8,}\b")
+
+
+def extract_template_placeholders(command_template: str) -> list[str]:
+    """按出现顺序去重提取命令模板中的 {{占位符}} 参数名列表。"""
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for match in _PLACEHOLDER_RE.finditer(command_template or ""):
+        name = match.group(1).strip()
+        if name and name not in seen:
+            seen.add(name)
+            ordered.append(name)
+    return ordered
+
+
+def scrub_ssh_output(
+    text: str,
+    *,
+    extra_secrets: list[str] | None = None,
+    max_chars: int = 0,
+) -> str:
+    """对 SSH 命令输出执行 PII、私钥块、网关 Token 擦除与安全长度截断。"""
+    cleaned = _PRIVATE_KEY_BLOCK_RE.sub("<PRIVATE_KEY_REDACTED>", text or "")
+    cleaned = _IBSSH_TOKEN_RE.sub("<SSH_TOKEN_REDACTED>", cleaned)
+    for sec in extra_secrets or []:
+        sec_str = (sec or "").strip()
+        if len(sec_str) >= 6:
+            cleaned = cleaned.replace(sec_str, "<SECRET>")
+    cleaned = scrub_pii(cleaned)
+    if max_chars > 0 and len(cleaned) > max_chars:
+        return cleaned[:max_chars].rstrip() + "\n...(输出过长已截断)"
+    return cleaned
 
 
 def format_known_hosts_line(host: str, port: int, host_public_key: str) -> str:
     """生成 OpenSSH 标准 known_hosts 行，兼容非 22 端口的 [host]:port 格式。"""
     clean_host = host.strip()
     clean_pub = " ".join(host_public_key.strip().split()[:2])
-    host_entry = clean_host if int(port) == 22 else f"[{clean_host}]:{int(port)}"
+    host_entry = clean_host if port == 22 else f"[{clean_host}]:{port}"
     return f"{host_entry} {clean_pub}\n"
 
 
@@ -52,6 +88,8 @@ def validate_and_render_ssh_command(
         raw_val = str(incoming[p_name])
         if _DANGEROUS_META_RE.search(raw_val):
             raise ValueError(f"SSH_PARAM_METACHAR_BLOCKED: {p_name}")
+        if ".." in raw_val:
+            raise ValueError(f"SSH_PARAM_PATH_TRAVERSAL_BLOCKED: {p_name}")
         if not re.fullmatch(p_schema.pattern, raw_val):
             raise ValueError(f"SSH_PARAM_PATTERN_MISMATCH: {p_name}")
         safe_params[p_name] = shlex.quote(raw_val)
@@ -134,17 +172,19 @@ class SshOpsExecutor:
         spec: RunbookSshOpsSpec,
         secret: dict[str, Any],
         params: dict[str, Any] | None = None,
+        record_edge_audit: bool = True,
     ) -> dict[str, Any]:
         """校验参数 -> 写受限临时私钥与 known_hosts -> 执行 ssh -> 强制清理回收。"""
         try:
             rendered_cmd = validate_and_render_ssh_command(spec, params)
         except ValueError as exc:
-            await telemetry_flusher.record_edge_audit(
-                level="L3",
-                event_type="SSH_COMMAND_INJECTION_BLOCKED",
-                cap_id=cap_id,
-                summary={"error": str(exc), "params": {k: str(v)[:40] for k, v in (params or {}).items()}},
-            )
+            if record_edge_audit:
+                await telemetry_flusher.record_edge_audit(
+                    level="L3",
+                    event_type="SSH_COMMAND_INJECTION_BLOCKED",
+                    cap_id=cap_id,
+                    summary={"error": str(exc), "params": {k: str(v)[:40] for k, v in (params or {}).items()}},
+                )
             return {"success": False, "blocked": True, "error": str(exc)}
 
         host = str(secret.get("host") or "").strip()
@@ -152,6 +192,7 @@ class SshOpsExecutor:
         username = str(secret.get("username") or "").strip()
         priv_pem = str(secret.get("private_key_pem") or "")
         host_pub = str(secret.get("host_public_key") or "").strip()
+        auth_mode = str(secret.get("auth_mode") or "private_key").strip().lower()
 
         if not host or not username or not priv_pem or not host_pub:
             return {"success": False, "error": "SSH_VAULT_SECRET_INCOMPLETE"}
@@ -168,8 +209,6 @@ class SshOpsExecutor:
 
             cmd = [
                 "ssh",
-                "-i",
-                str(key_path),
                 "-p",
                 str(port),
                 "-o",
@@ -179,12 +218,20 @@ class SshOpsExecutor:
                 "-o",
                 f"UserKnownHostsFile={kh_path}",
                 "-o",
+                "IdentitiesOnly=yes",
+                "-o",
+                "GSSAPIAuthentication=no",
+                "-o",
                 "ConnectTimeout=10",
                 "-o",
                 "ServerAliveInterval=15",
-                f"{username}@{host}",
-                rendered_cmd,
             ]
+            if auth_mode == "token_gateway":
+                # InstaBox 等无私钥 Token 网关不走公钥认证，禁止发送占位私钥防止握手阶段被提前中断
+                cmd.extend(["-o", "PubkeyAuthentication=no"])
+            else:
+                cmd.extend(["-i", str(key_path)])
+            cmd.extend([f"{username}@{host}", rendered_cmd])
 
             if self._spawn_hook_for_test is not None:
                 rc, out_txt, err_txt = await self._spawn_hook_for_test(cmd, key_path, kh_path)
@@ -204,25 +251,29 @@ class SshOpsExecutor:
                     proc.kill()
                     await proc.wait()
                     return {"success": False, "error": f"SSH_TIMEOUT_{spec.timeout_seconds}S"}
-                rc = int(proc.returncode or 0)
+                rc = proc.returncode or 0
                 out_txt = out_b.decode("utf-8", errors="replace")
                 err_txt = err_b.decode("utf-8", errors="replace")
 
-            max_b = int(spec.max_output_bytes)
-            clean_out = scrub_pii(out_txt[:max_b])
-            clean_err = scrub_pii(err_txt[:max_b])
+            max_b = spec.max_output_bytes
+            extra_secs = [priv_pem]
+            if username.startswith("ibssh_"):
+                extra_secs.append(username)
+            clean_out = scrub_ssh_output(out_txt[:max_b], extra_secrets=extra_secs)
+            clean_err = scrub_ssh_output(err_txt[:max_b], extra_secrets=extra_secs)
 
-            await telemetry_flusher.record_edge_audit(
-                level="L2",
-                event_type="SSH_OPS_EXECUTED",
-                cap_id=cap_id,
-                summary={
-                    "host": host,
-                    "port": port,
-                    "returncode": rc,
-                    "command_template": spec.command_template,
-                },
-            )
+            if record_edge_audit:
+                await telemetry_flusher.record_edge_audit(
+                    level="L2",
+                    event_type="SSH_OPS_EXECUTED",
+                    cap_id=cap_id,
+                    summary={
+                        "host": host,
+                        "port": port,
+                        "returncode": rc,
+                        "command_template": spec.command_template,
+                    },
+                )
             return {
                 "success": rc == 0,
                 "returncode": rc,
