@@ -15,8 +15,10 @@ from ...schema.master_edge_schema import (
     CreateNodeTokenRequest,
     KillSwitchRequest,
     PublishCapabilityVersionRequest,
+    ReissueNodeTokenRequest,
     ReviewEntitlementRequest,
     ReviewMarketRequest,
+    UpdateMasterNodeConfigRequest,
     UpdateNodePublisherRoleRequest,
 )
 from ...core.config import normalize_agenthub_role
@@ -61,9 +63,37 @@ async def list_master_nodes() -> dict[str, Any]:
 
 @router.post("/nodes")
 async def create_master_node(payload: CreateNodeTokenRequest) -> dict[str, Any]:
-    """创建边缘节点并生成一次性明文激活码。"""
+    """创建边缘节点并生成一次性明文激活码（24h 有效期）。"""
     res = await market_gate_service.create_activation_node(payload)
     res["node"].pop("activation_token_hash", None)
+    return {"success": True, "data": res}
+
+
+@router.patch("/nodes/{node_id}")
+async def update_master_node_config(
+    node_id: str,
+    payload: UpdateMasterNodeConfigRequest,
+    admin_actor: str = Depends(verify_master_admin_role_and_access),
+) -> dict[str, Any]:
+    """在线修改节点名称、单位、角色、作用域、目录范围、开发上架权与离线租约时长。"""
+    updated = await market_gate_service.update_node_config(node_id, payload, actor=admin_actor)
+    return {"success": True, "data": updated}
+
+
+@router.post("/nodes/{node_id}/reissue-token")
+async def reissue_master_node_token(
+    node_id: str,
+    payload: ReissueNodeTokenRequest | None = None,
+    admin_actor: str = Depends(verify_master_admin_role_and_access),
+) -> dict[str, Any]:
+    """为未吊销的已有节点重新生成 24h 一次性重绑码（保留已批准权限与授权列表）。"""
+    req = payload or ReissueNodeTokenRequest()
+    res = await market_gate_service.reissue_activation_token(
+        node_id,
+        ttl_hours=req.ttl_hours,
+        reason=req.reason,
+        actor=admin_actor,
+    )
     return {"success": True, "data": res}
 
 

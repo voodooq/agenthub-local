@@ -97,6 +97,83 @@ class TelemetryFlusher:
         }
         return record
 
+    async def align_audit_anchor_after_rebind(
+        self,
+        *,
+        server_last_seq: int,
+        server_last_hash: str,
+        queue_type: str = "AUDIT",
+    ) -> dict[str, Any]:
+        """同节点重绑时对齐服务端 audit_anchor，重排并重算本地所有未上报 PENDING 队列哈希链。"""
+        base_seq = max(0, int(server_last_seq or 0))
+        base_hash = str(server_last_hash or "").strip() if base_seq > 0 else ("0" * 64)
+        if base_seq > 0 and not base_hash:
+            base_hash = "0" * 64
+        now = time.time()
+
+        async with self._flush_lock:
+            async with self._seq_lock:
+                async with db_manager.get_connection() as conn:
+                    cur = await conn.execute(
+                        """
+                        SELECT level, payload_json, created_at
+                        FROM edge_telemetry_queue
+                        WHERE queue_type = ? AND sync_status = 'PENDING'
+                        ORDER BY chain_seq ASC, seq_id ASC
+                        """,
+                        (queue_type,),
+                    )
+                    pending_rows = [dict(r) for r in await cur.fetchall()]
+
+                    await conn.execute(
+                        "DELETE FROM edge_telemetry_queue WHERE queue_type = ?",
+                        (queue_type,),
+                    )
+
+                    if base_seq > 0:
+                        await conn.execute(
+                            """
+                            INSERT INTO edge_telemetry_queue (
+                                queue_type, chain_seq, level, payload_json,
+                                prev_hash, curr_hash, sync_status, retry_count, created_at
+                            ) VALUES (?, ?, 'L1', '{}', '', ?, 'SENT', 0, ?)
+                            """,
+                            (queue_type, base_seq, base_hash, now),
+                        )
+
+                    cur_seq = base_seq
+                    prev_h = base_hash
+                    for item in pending_rows:
+                        cur_seq += 1
+                        lvl = str(item.get("level") or "L1")
+                        p_json = str(item.get("payload_json") or "{}")
+                        c_hash = compute_audit_hash(prev_h, cur_seq, lvl, p_json)
+                        await conn.execute(
+                            """
+                            INSERT INTO edge_telemetry_queue (
+                                queue_type, chain_seq, level, payload_json,
+                                prev_hash, curr_hash, sync_status, retry_count, created_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', 0, ?)
+                            """,
+                            (
+                                queue_type,
+                                cur_seq,
+                                lvl,
+                                p_json,
+                                prev_h,
+                                c_hash,
+                                float(item.get("created_at") or now),
+                            ),
+                        )
+                        prev_h = c_hash
+
+                    await conn.commit()
+
+        return {
+            "base_seq": base_seq,
+            "resequenced_pending_count": len(pending_rows),
+        }
+
     async def get_backlog_status(self, max_pending: int = 5000) -> dict[str, Any]:
         """检查未同步审计队列积压状态，超阈值触发 TELEMETRY_BACKLOG_SOFT_LOCK。"""
         async with db_manager.get_connection() as conn:

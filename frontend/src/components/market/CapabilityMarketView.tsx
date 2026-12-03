@@ -38,6 +38,7 @@ interface EdgeStatusData {
   node_id: string;
   policy_version: number;
   lease_remaining_seconds: number;
+  lease_ttl_seconds?: number;
   identity_role: string;
   market_status: string;
   master_base_url: string;
@@ -292,7 +293,16 @@ export function CapabilityMarketView() {
       const res = await apiFetch('/api/v1/edge/heartbeat-now', { method: 'POST' });
       const json = await res.json().catch(() => ({}));
       if (res.ok) {
-        setBanner(`策略同步完成（${json.action || 'NOOP'}）`);
+        if (json.action === 'RENEW_LEASE') {
+          const nextTtlH = Math.round(Number(json?.data?.lease_ttl_seconds || 259200) / 3600);
+          setBanner(`租约续签成功！已重置为满额 ${nextTtlH}h 有效期并重新加载安全凭据`);
+        } else if (json.lease_cooldown_remaining_seconds) {
+          setBanner(
+            `当前策略已是最新，近期已续租（防高频冷却剩余 ${json.lease_cooldown_remaining_seconds} 秒）`
+          );
+        } else {
+          setBanner(`策略同步完成（${json.action || 'NOOP'}）`);
+        }
         await loadEdgeStatusAndCatalog();
       } else {
         setBanner(String(json?.detail || '心跳同步失败'));
@@ -479,6 +489,10 @@ export function CapabilityMarketView() {
       : '端云零信任对接 · 本地能力上架推送与跨端遥测观测';
 
   const leaseHours = edgeStatus ? Math.floor((edgeStatus.lease_remaining_seconds || 0) / 3600) : 0;
+  const leaseTtlHours = edgeStatus?.lease_ttl_seconds
+    ? Math.max(1, Math.round(edgeStatus.lease_ttl_seconds / 3600))
+    : 72;
+  const isLeaseExpired = edgeStatus?.lock_reason === 'LEASE_EXPIRED_FAIL_CLOSED';
 
   return (
     <div className="flex-1 h-full overflow-y-auto bg-[var(--bg-primary)] text-[var(--fg-primary)] p-5 md:p-7">
@@ -590,8 +604,18 @@ export function CapabilityMarketView() {
                 <div className="font-semibold flex items-center gap-2">
                   <span>{edgeStatus?.connected ? `已绑定节点：${edgeStatus.node_id}` : '尚未连接主控端'}</span>
                   {edgeStatus?.connected && (
-                    <span className="px-2 py-0.5 rounded-full border border-[var(--border-subtle)] font-mono text-[10px]">
-                      {edgeStatus.valid ? `租约有效 (${leaseHours}h)` : edgeStatus.lock_reason}
+                    <span
+                      className={`px-2 py-0.5 rounded-full border font-mono text-[10px] ${
+                        isLeaseExpired
+                          ? 'border-rose-500/40 bg-rose-500/10 text-rose-500'
+                          : 'border-[var(--border-subtle)]'
+                      }`}
+                    >
+                      {edgeStatus.valid
+                        ? `租约有效 (${leaseHours}h / 配额 ${leaseTtlHours}h)`
+                        : isLeaseExpired
+                          ? '离线租约已过期'
+                          : edgeStatus.lock_reason}
                     </span>
                   )}
                 </div>
@@ -611,10 +635,14 @@ export function CapabilityMarketView() {
                     type="button"
                     onClick={handleHeartbeatNow}
                     disabled={busy}
-                    className="px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] hover:bg-[var(--surface-hover)] flex items-center gap-1.5"
+                    className={`px-3 py-1.5 rounded-xl flex items-center gap-1.5 ${
+                      isLeaseExpired
+                        ? 'bg-amber-600 hover:bg-amber-500 text-white font-semibold'
+                        : 'border border-[var(--border-subtle)] hover:bg-[var(--surface-hover)]'
+                    }`}
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
-                    <span>同步策略</span>
+                    <span>{isLeaseExpired ? '联网续租恢复' : '同步策略 / 续租'}</span>
                   </button>
                 )}
                 <button
@@ -638,11 +666,28 @@ export function CapabilityMarketView() {
                 </p>
               </div>
             ) : !edgeStatus.valid ? (
-              <div className="p-6 rounded-2xl border border-rose-500/40 bg-rose-500/10 text-xs space-y-2">
-                <div className="text-sm font-semibold text-rose-500">边缘安全门禁已锁定：{edgeStatus.lock_reason}</div>
+              <div className="p-6 rounded-2xl border border-rose-500/40 bg-rose-500/10 text-xs space-y-2.5">
+                <div className="text-sm font-semibold text-rose-500">
+                  {isLeaseExpired
+                    ? '离线租约已到期，受管能力已暂停 (LEASE_EXPIRED_FAIL_CLOSED)'
+                    : `边缘安全门禁已锁定：${edgeStatus.lock_reason}`}
+                </div>
                 <p className="text-[var(--fg-secondary)]">
-                  受管能力已触发 Fail-Closed 保护并清空内存凭据。请同步策略续租或联系管理员重置节点绑定。
+                  {isLeaseExpired
+                    ? '节点已安全锁定并清空内存凭据。无需删号或重绑，点击下方按钮即可联网向主控续签新租约并无缝恢复使用。'
+                    : '受管能力已触发 Fail-Closed 保护并清空内存凭据。请同步策略续租或使用管理后台新签发的绑定码原地重绑（保留既有能力）。'}
                 </p>
+                {isLeaseExpired && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleHeartbeatNow}
+                    className="px-3.5 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-semibold inline-flex items-center gap-1.5"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
+                    <span>立即联网续租恢复</span>
+                  </button>
+                )}
               </div>
             ) : edgeStatus.market_status !== 'APPROVED' ? (
               <form

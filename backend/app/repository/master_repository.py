@@ -18,7 +18,7 @@ _SEMVER_RE = re.compile(r"^\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?")
 
 def parse_semver_tuple(ver: str) -> tuple[int, int, int] | None:
     """将宽松 SemVer（如 v1.0.2 / 1.0 / 1.0.0）解析为三元组，无法解析返回 None。"""
-    clean = str(ver or "").strip()
+    clean = (ver or "").strip()
     if not clean:
         return None
     m = _SEMVER_RE.match(clean)
@@ -37,14 +37,14 @@ def compare_semver(ver_a: str, ver_b: str) -> int:
     tb = parse_semver_tuple(ver_b)
     if ta is not None and tb is not None:
         return (ta > tb) - (ta < tb)
-    sa = str(ver_a or "").strip().lstrip("vV")
-    sb = str(ver_b or "").strip().lstrip("vV")
+    sa = (ver_a or "").strip().lstrip("vV")
+    sb = (ver_b or "").strip().lstrip("vV")
     return (sa > sb) - (sa < sb)
 
 
 def bump_semver_patch(ver: str) -> str:
     """将版本号规范递增补丁位（如 1.0.0 -> 1.0.1；空串返回 1.0.0）。"""
-    clean = str(ver or "").strip()
+    clean = (ver or "").strip()
     if not clean:
         return "1.0.0"
     tup = parse_semver_tuple(clean)
@@ -57,7 +57,7 @@ def max_semver(versions: list[str]) -> str:
     """从一组版本号中选出最大 SemVer（全部为空则返回空字符串）。"""
     best = ""
     for raw in versions:
-        cand = str(raw or "").strip().lstrip("vV")
+        cand = (raw or "").strip().lstrip("vV")
         if not cand:
             continue
         if not best or compare_semver(cand, best) > 0:
@@ -310,6 +310,9 @@ class MasterRepository:
                 ("auto_publish_market", "INTEGER NOT NULL DEFAULT 0"),
                 ("active_sessions_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("current_activity_type", "TEXT NOT NULL DEFAULT 'idle'"),
+                ("lease_ttl_hours", "INTEGER NOT NULL DEFAULT 72"),
+                ("activation_token_expires_at", "REAL NOT NULL DEFAULT 0"),
+                ("last_lease_renewed_at", "REAL NOT NULL DEFAULT 0"),
             ],
             "master_capabilities": [
                 ("owner_node_id", "TEXT NOT NULL DEFAULT ''"),
@@ -361,23 +364,29 @@ class MasterRepository:
         activation_token_hash: str,
         bound_role: str,
         bound_scope_json: str,
+        lease_ttl_hours: int = 72,
+        activation_token_expires_at: float = 0.0,
     ) -> dict[str, Any]:
         now = time.time()
+        eff_lease_hours = max(24, min(720, lease_ttl_hours or 72))
         async with db_manager.get_connection() as conn:
             await MasterRepository.ensure_tables(conn)
             await conn.execute(
                 """
                 INSERT INTO master_client_nodes (
                     node_id, node_name, org_name, activation_token_hash,
+                    activation_token_expires_at, lease_ttl_hours,
                     bound_role, bound_scope_json, status, market_access_status,
                     policy_version, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING_ACTIVATE', 'LOCKED', 1, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_ACTIVATE', 'LOCKED', 1, ?, ?)
                 """,
                 (
                     node_id,
                     node_name,
                     org_name,
                     activation_token_hash,
+                    float(activation_token_expires_at or 0.0),
+                    eff_lease_hours,
                     bound_role,
                     bound_scope_json,
                     now,
@@ -400,12 +409,16 @@ class MasterRepository:
 
     @staticmethod
     async def get_node_by_token_hash(token_hash: str) -> dict[str, Any] | None:
+        if not token_hash:
+            return None
         async with db_manager.get_connection() as conn:
             await MasterRepository.ensure_tables(conn)
             cur = await conn.execute(
                 """
                 SELECT * FROM master_client_nodes
-                WHERE activation_token_hash = ? AND status = 'PENDING_ACTIVATE'
+                WHERE activation_token_hash = ?
+                  AND activation_token_hash != ''
+                  AND status != 'REVOKED'
                 LIMIT 1
                 """,
                 (token_hash,),
@@ -428,12 +441,14 @@ class MasterRepository:
     async def bind_activated_node(
         *,
         node_id: str,
+        expected_token_hash: str,
         device_fingerprint_hash: str,
         node_sign_pubkey: str,
         node_enc_pubkey: str,
         client_version: str,
+        bump_policy: bool = False,
     ) -> dict[str, Any]:
-        """核销激活码并绑定设备指纹与双公钥；若设备已绑活跃节点则返回明确业务错误。"""
+        """核销一次性绑定码（即刻置空防双花）并绑定/重绑设备指纹与双公钥，保留既定市场状态与能力授权。"""
         now = time.time()
         async with db_manager.get_connection() as conn:
             await MasterRepository.ensure_tables(conn)
@@ -442,31 +457,131 @@ class MasterRepository:
                     """
                     UPDATE master_client_nodes
                     SET activation_token_hash = '',
+                        activation_token_expires_at = 0,
                         device_fingerprint_hash = ?,
                         node_sign_pubkey = ?,
                         node_enc_pubkey = ?,
                         client_version = ?,
                         status = 'ACTIVE',
+                        policy_version = CASE WHEN ? THEN policy_version + 1 ELSE policy_version END,
+                        last_lease_renewed_at = ?,
                         last_heartbeat_at = ?,
                         updated_at = ?
-                    WHERE node_id = ? AND status = 'PENDING_ACTIVATE'
+                    WHERE node_id = ?
+                      AND activation_token_hash = ?
+                      AND activation_token_hash != ''
+                      AND status != 'REVOKED'
                     """,
                     (
                         device_fingerprint_hash,
                         node_sign_pubkey,
                         node_enc_pubkey,
                         client_version,
+                        1 if bump_policy else 0,
+                        now,
                         now,
                         now,
                         node_id,
+                        expected_token_hash,
                     ),
                 )
                 if cur.rowcount == 0:
-                    raise ValueError("激活码无效或已被使用")
+                    raise ValueError("激活码无效、已过期或已被核销")
                 await conn.commit()
             except sqlite3.IntegrityError as exc:
                 raise ValueError("该物理设备已绑定其他活跃节点，请先吊销旧节点后再重新激活") from exc
         return await MasterRepository.get_node_by_id(node_id) or {}
+
+    @staticmethod
+    async def set_reissued_activation_token(
+        node_id: str,
+        *,
+        token_hash: str,
+        expires_at: float,
+    ) -> dict[str, Any] | None:
+        """为已有节点设置新的重绑一次性令牌哈希与有效期（保留原有 status 与已获批能力授权）。"""
+        now = time.time()
+        async with db_manager.get_connection() as conn:
+            await MasterRepository.ensure_tables(conn)
+            await conn.execute(
+                """
+                UPDATE master_client_nodes
+                SET activation_token_hash = ?,
+                    activation_token_expires_at = ?,
+                    updated_at = ?
+                WHERE node_id = ? AND status != 'REVOKED'
+                """,
+                (token_hash, float(expires_at), now, node_id),
+            )
+            await conn.commit()
+        return await MasterRepository.get_node_by_id(node_id)
+
+    @staticmethod
+    async def touch_node_lease_renewed(node_id: str, renewed_at: float | None = None) -> None:
+        """更新最近一次主动/自动续签时间（用于 5 分钟防刷冷却控制）。"""
+        ts = float(renewed_at if renewed_at is not None else time.time())
+        async with db_manager.get_connection() as conn:
+            await conn.execute(
+                "UPDATE master_client_nodes SET last_lease_renewed_at = ?, updated_at = ? WHERE node_id = ?",
+                (ts, ts, node_id),
+            )
+            await conn.commit()
+
+    @staticmethod
+    async def update_node_config(
+        node_id: str,
+        *,
+        updates: dict[str, Any],
+        bump_policy: bool = True,
+    ) -> dict[str, Any] | None:
+        """按白名单增量更新节点配置并递增 policy_version，保留原有权限与授权关系。"""
+        if not updates:
+            return await MasterRepository.get_node_by_id(node_id)
+        allowed_cols = {
+            "node_name",
+            "org_name",
+            "bound_role",
+            "bound_scope_json",
+            "catalog_scope_json",
+            "market_access_expires_at",
+            "lease_ttl_hours",
+            "can_publish_market",
+            "auto_publish_market",
+        }
+        now = time.time()
+        set_clauses: list[str] = []
+        params: list[Any] = []
+        for col, val in updates.items():
+            if col not in allowed_cols:
+                continue
+            set_clauses.append(f"{col} = ?")
+            params.append(val)
+        if not set_clauses:
+            return await MasterRepository.get_node_by_id(node_id)
+        set_clauses.append("updated_at = ?")
+        params.append(now)
+        if bump_policy:
+            set_clauses.append("policy_version = policy_version + 1")
+        params.append(node_id)
+        async with db_manager.get_connection() as conn:
+            await MasterRepository.ensure_tables(conn)
+            await conn.execute(
+                f"UPDATE master_client_nodes SET {', '.join(set_clauses)} WHERE node_id = ?",
+                tuple(params),
+            )
+            await conn.commit()
+        return await MasterRepository.get_node_by_id(node_id)
+
+    @staticmethod
+    async def count_active_entitlements(node_id: str) -> int:
+        async with db_manager.get_connection() as conn:
+            await MasterRepository.ensure_tables(conn)
+            cur = await conn.execute(
+                "SELECT COUNT(*) AS cnt FROM master_node_entitlements WHERE node_id = ? AND status = 'ACTIVE'",
+                (node_id,),
+            )
+            row = await cur.fetchone()
+        return int(row["cnt"]) if row else 0
 
     @staticmethod
     async def touch_node_heartbeat(
@@ -844,7 +959,7 @@ class MasterRepository:
     ) -> dict[str, Any]:
         now = time.time()
         ver_id = f"cver_{uuid.uuid4().hex[:12]}"
-        eff_visibility = "BUNDLED_ONLY" if str(catalog_visibility or "").upper() == "BUNDLED_ONLY" else "PUBLIC"
+        eff_visibility = "BUNDLED_ONLY" if (catalog_visibility or "").upper() == "BUNDLED_ONLY" else "PUBLIC"
         eff_bundle_summary = bundle_summary_json or "{}"
         async with db_manager.get_connection() as conn:
             await MasterRepository.ensure_tables(conn)
@@ -996,7 +1111,7 @@ class MasterRepository:
             if catalog_visibility is not None:
                 req_vis = (
                     "BUNDLED_ONLY"
-                    if str(catalog_visibility or "").upper() == "BUNDLED_ONLY"
+                    if (catalog_visibility or "").upper() == "BUNDLED_ONLY"
                     else "PUBLIC"
                 )
                 if req_vis == "PUBLIC":
@@ -1404,8 +1519,8 @@ class MasterRepository:
         watermarks: dict[str, str] = {}
 
         def _acc(cid: str, ver: str) -> None:
-            clean_cid = str(cid or "").strip()
-            clean_ver = str(ver or "").strip()
+            clean_cid = (cid or "").strip()
+            clean_ver = (ver or "").strip()
             if not clean_cid or not clean_ver:
                 return
             watermarks[clean_cid] = max_semver([watermarks.get(clean_cid, ""), clean_ver])
@@ -1452,7 +1567,7 @@ class MasterRepository:
     async def get_capability_version_watermark(cap_id: str) -> str:
         """获取指定能力（即使历史版本已被删除）的最高 SemVer 水位线。"""
         m = await MasterRepository.get_version_watermarks_map()
-        return m.get(str(cap_id or "").strip(), "")
+        return m.get((cap_id or "").strip(), "")
 
     @staticmethod
     async def list_orphaned_bundled_dependency_ids(parent_cap_id: str) -> list[str]:

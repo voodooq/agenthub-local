@@ -127,6 +127,7 @@ class EdgeRepository:
         max_observed_wall_ts: float,
         lock_reason: str = "",
         reset_watermark: bool = False,
+        clear_telemetry_queue: bool | None = None,
     ) -> None:
         now = time.time()
         async with db_manager.get_connection() as conn:
@@ -137,8 +138,13 @@ class EdgeRepository:
                 )
             ).fetchone()
             prev_node_id = str(prev_row["node_id"] or "") if prev_row else ""
-            # 重置信任或切换至新节点时，必须清空旧节点审计队列表，避免新节点上报续接旧 chain_seq 触发 AUDIT_CHAIN_TAMPERED
-            if reset_watermark or (prev_node_id and prev_node_id != node_id):
+            # 切换新节点或显式要求重建队列时清空旧审计队列；同 node_id 重绑则交由 TelemetryFlusher 按 audit_anchor 重排保留
+            should_clear_queue = (
+                bool(clear_telemetry_queue)
+                if clear_telemetry_queue is not None
+                else (reset_watermark or (bool(prev_node_id) and prev_node_id != node_id))
+            )
+            if should_clear_queue or (prev_node_id and prev_node_id != node_id):
                 await conn.execute("DELETE FROM edge_telemetry_queue")
             await conn.execute(
                 """
@@ -306,4 +312,16 @@ class EdgeRepository:
             )
             await conn.commit()
         return await EdgeRepository.get_installed_capability(cap_id) or {}
+
+    @staticmethod
+    async def mark_installed_capability_missing(cap_id: str) -> None:
+        """当同节点重绑校验发现本地物理文件或数据库载体缺失时，标记为 MISSING 以提示用户重新下载。"""
+        now = time.time()
+        async with db_manager.get_connection() as conn:
+            await EdgeRepository.ensure_tables(conn)
+            await conn.execute(
+                "UPDATE edge_installed_capabilities SET status = 'MISSING', updated_at = ? WHERE cap_id = ?",
+                (now, cap_id),
+            )
+            await conn.commit()
 

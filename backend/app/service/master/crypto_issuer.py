@@ -283,12 +283,18 @@ class CryptoIssuer:
                 secrets_dict=raw_secrets,
             )
 
+        raw_lease_hours = int(node.get("lease_ttl_hours") or 72)
+        if raw_lease_hours == 72 and int(settings.edge_lease_ttl_seconds) != 259200:
+            eff_lease_seconds = int(settings.edge_lease_ttl_seconds)
+        else:
+            eff_lease_seconds = max(24, min(720, raw_lease_hours)) * 3600
+
         payload: dict[str, Any] = {
             "node_id": node_id,
             "node_name": node["node_name"],
             "policy_version": int(node.get("policy_version") or 1),
             "issued_at_ts": round(now_ts, 3),
-            "lease_ttl_seconds": int(settings.edge_lease_ttl_seconds),
+            "lease_ttl_seconds": eff_lease_seconds,
             "status": node["status"],
             "identity": {
                 "role": node.get("bound_role") or "guest",

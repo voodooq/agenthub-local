@@ -109,10 +109,11 @@ class MarketGateService:
     """主控端节点许可、能力市场双门禁与多版本发布服务。"""
 
     async def create_activation_node(self, payload: CreateNodeTokenRequest) -> dict[str, Any]:
-        """预创建边缘节点并生成一次性明文激活码（仅此处返回一次，落库只存 SHA-256）。"""
+        """预创建边缘节点并生成一次性明文激活码（24h 有效期，仅此处返回一次，落库只存 SHA-256）。"""
         raw_token = f"ah_act_{secrets.token_urlsafe(18)}"
         node_id = f"node_{uuid.uuid4().hex[:10]}"
         scope_dict = parse_scope_input(payload.bound_scope)
+        expires_at = time.time() + 24 * 3600.0
         node = await MasterRepository.create_node_record(
             node_id=node_id,
             node_name=payload.node_name.strip(),
@@ -120,40 +121,228 @@ class MarketGateService:
             activation_token_hash=_hash_activation_token(raw_token),
             bound_role=payload.bound_role,
             bound_scope_json=json.dumps(scope_dict, ensure_ascii=False),
+            lease_ttl_hours=payload.lease_ttl_hours or 72,
+            activation_token_expires_at=expires_at,
         )
         return {
             "node": node,
             "activation_token": raw_token,
+            "activation_token_expires_at": expires_at,
             "master_pubkey": crypto_issuer.get_master_public_key_b64(),
         }
 
+    async def reissue_activation_token(
+        self,
+        node_id: str,
+        *,
+        ttl_hours: int = 24,
+        reason: str = "",
+        actor: str = "master_admin",
+    ) -> dict[str, Any]:
+        """为已有节点重新生成 24h 有效期绑定码（严禁对 REVOKED 节点直接重签，必须先 RESTORE）。"""
+        node = await MasterRepository.get_node_by_id(node_id)
+        if not node:
+            raise HTTPException(status_code=404, detail="目标节点不存在")
+        if str(node.get("status") or "") == "REVOKED":
+            raise HTTPException(
+                status_code=409,
+                detail="已吊销 (REVOKED) 节点严禁直接重签绑定码，请先执行恢复节点 (RESTORE) 后再生成",
+            )
+
+        raw_token = f"ah_re_{secrets.token_urlsafe(18)}"
+        eff_ttl_hours = max(1, min(168, ttl_hours or 24))
+        expires_at = time.time() + eff_ttl_hours * 3600.0
+        updated = await MasterRepository.set_reissued_activation_token(
+            node_id,
+            token_hash=_hash_activation_token(raw_token),
+            expires_at=expires_at,
+        )
+        if not updated:
+            raise HTTPException(status_code=409, detail="重签绑定码失败，请刷新节点状态后重试")
+        updated.pop("activation_token_hash", None)
+
+        await MasterRepository.record_security_audit_event(
+            node_id=node_id,
+            level="L2",
+            event_type="NODE_TOKEN_REISSUED",
+            summary={
+                "ttl_hours": eff_ttl_hours,
+                "expires_at": round(expires_at, 3),
+                "reason": reason.strip()[:300],
+                "actor": actor,
+            },
+        )
+        return {
+            "node": updated,
+            "activation_token": raw_token,
+            "activation_token_expires_at": expires_at,
+            "master_pubkey": crypto_issuer.get_master_public_key_b64(),
+        }
+
+    async def update_node_config(
+        self,
+        node_id: str,
+        payload: Any,
+        *,
+        actor: str = "master_admin",
+    ) -> dict[str, Any]:
+        """在线更新节点名称、单位、角色、作用域、目录访问域、上架权及租约小时数。"""
+        node = await MasterRepository.get_node_by_id(node_id)
+        if not node:
+            raise HTTPException(status_code=404, detail="目标节点不存在")
+
+        updates: dict[str, Any] = {}
+        changes: dict[str, dict[str, Any]] = {}
+
+        def _record(field: str, before: Any, after: Any) -> None:
+            if before != after:
+                changes[field] = {"before": before, "after": after}
+
+        if payload.node_name is not None:
+            new_name = payload.node_name.strip()
+            if not new_name:
+                raise HTTPException(status_code=400, detail="节点名称不能为空")
+            old_name = str(node.get("node_name") or "")
+            updates["node_name"] = new_name
+            _record("node_name", old_name, new_name)
+
+        if payload.org_name is not None:
+            new_org = payload.org_name.strip()
+            old_org = str(node.get("org_name") or "")
+            updates["org_name"] = new_org
+            _record("org_name", old_org, new_org)
+
+        if payload.bound_role is not None:
+            old_role = str(node.get("bound_role") or "guest")
+            updates["bound_role"] = payload.bound_role
+            _record("bound_role", old_role, payload.bound_role)
+
+        if payload.bound_scope is not None:
+            old_scope = parse_scope_input(node.get("bound_scope_json"))
+            new_scope = parse_scope_input(payload.bound_scope)
+            updates["bound_scope_json"] = json.dumps(new_scope, ensure_ascii=False)
+            _record("bound_scope", old_scope, new_scope)
+
+        if payload.catalog_scope is not None:
+            try:
+                old_cat = json.loads(node.get("catalog_scope_json") or "[]")
+            except json.JSONDecodeError:
+                old_cat = []
+            clean_cat = [str(x).strip() for x in payload.catalog_scope if str(x).strip()]
+            updates["catalog_scope_json"] = json.dumps(clean_cat, ensure_ascii=False)
+            _record("catalog_scope", old_cat, clean_cat)
+
+        # NOTE: 仅在前端显式传入 market_access_expires_days 时重算准入到期时间，避免无关配置保存误改有效期
+        if payload.market_access_expires_days is not None:
+            old_exp = node.get("market_access_expires_at")
+            new_exp = round(time.time() + int(payload.market_access_expires_days) * 86400.0, 3)
+            updates["market_access_expires_at"] = new_exp
+            _record("market_access_expires_at", old_exp, new_exp)
+
+        if payload.lease_ttl_hours is not None:
+            old_lease = int(node.get("lease_ttl_hours") or 72)
+            new_lease = int(payload.lease_ttl_hours)
+            updates["lease_ttl_hours"] = new_lease
+            _record("lease_ttl_hours", old_lease, new_lease)
+
+        if payload.can_publish_market is not None:
+            old_can = int(node.get("can_publish_market") or 0) == 1
+            new_can = bool(payload.can_publish_market)
+            updates["can_publish_market"] = 1 if new_can else 0
+            _record("can_publish_market", old_can, new_can)
+            if not new_can:
+                old_auto = int(node.get("auto_publish_market") or 0) == 1
+                updates["auto_publish_market"] = 0
+                _record("auto_publish_market", old_auto, False)
+
+        if payload.auto_publish_market is not None and payload.can_publish_market is not False:
+            effective_can = (
+                bool(payload.can_publish_market)
+                if payload.can_publish_market is not None
+                else (int(node.get("can_publish_market") or 0) == 1)
+            )
+            old_auto = int(node.get("auto_publish_market") or 0) == 1
+            new_auto = bool(payload.auto_publish_market) if effective_can else False
+            updates["auto_publish_market"] = 1 if new_auto else 0
+            _record("auto_publish_market", old_auto, new_auto)
+
+        updated = await MasterRepository.update_node_config(
+            node_id,
+            updates=updates,
+            bump_policy=bool(changes),
+        )
+        if not updated:
+            raise HTTPException(status_code=404, detail="目标节点不存在")
+        updated.pop("activation_token_hash", None)
+
+        if changes:
+            await MasterRepository.record_security_audit_event(
+                node_id=node_id,
+                level="L2",
+                event_type="NODE_CONFIG_UPDATED",
+                summary={"changes": changes, "actor": actor},
+            )
+        return updated
+
     async def activate_node(self, payload: EdgeActivateRequest) -> dict[str, Any]:
-        """核销一次性激活码、绑定硬件指纹与双公钥并签发首份签名 PolicyBundle。"""
+        """核销一次性激活/重绑码（即用即焚）、绑定或更新硬件指纹与双公钥并签发 PolicyBundle。"""
         tok_hash = _hash_activation_token(payload.activation_token)
-        pending = await MasterRepository.get_node_by_token_hash(tok_hash)
-        if not pending:
+        target = await MasterRepository.get_node_by_token_hash(tok_hash)
+        if not target:
             raise HTTPException(status_code=401, detail="ACTIVATION_TOKEN_INVALID")
 
+        expires_at = float(target.get("activation_token_expires_at") or 0.0)
+        if expires_at > 0 and time.time() > expires_at:
+            raise HTTPException(status_code=401, detail="ACTIVATION_TOKEN_EXPIRED")
+
+        node_id = str(target["node_id"])
+        prev_status = str(target.get("status") or "")
+        old_fp = str(target.get("device_fingerprint_hash") or "")
+        old_sign_pub = str(target.get("node_sign_pubkey") or "")
+        is_rebind = prev_status != "PENDING_ACTIVATE" or bool(old_sign_pub)
+        new_fp = payload.device_fingerprint_hash.strip()
+
         try:
-            await MasterRepository.bind_activated_node(
-                node_id=str(pending["node_id"]),
-                device_fingerprint_hash=payload.device_fingerprint_hash.strip(),
+            updated = await MasterRepository.bind_activated_node(
+                node_id=node_id,
+                expected_token_hash=tok_hash,
+                device_fingerprint_hash=new_fp,
                 node_sign_pubkey=payload.node_sign_pubkey_b64.strip(),
                 node_enc_pubkey=payload.node_enc_pubkey_b64.strip(),
                 client_version=payload.client_version.strip(),
+                bump_policy=is_rebind,
             )
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-        bundle = await crypto_issuer.issue_policy_bundle(str(pending["node_id"]))
+        if is_rebind:
+            kept_ents = await MasterRepository.count_active_entitlements(node_id)
+            await MasterRepository.record_security_audit_event(
+                node_id=node_id,
+                level="L2",
+                event_type="NODE_REBOUND",
+                summary={
+                    "prev_status": prev_status,
+                    "old_fp": old_fp[:12],
+                    "new_fp": new_fp[:12],
+                    "kept_active_entitlements": kept_ents,
+                },
+            )
+
+        bundle = await crypto_issuer.issue_policy_bundle(node_id)
         return {
-            "node_id": pending["node_id"],
+            "node_id": node_id,
+            "is_rebind": is_rebind,
+            "audit_anchor": {
+                "last_seq": int(updated.get("last_audit_seq") or 0),
+                "last_hash": str(updated.get("last_audit_hash") or ""),
+            },
             "policy_bundle": bundle,
             "server_unix_ts": time.time(),
         }
 
     async def handle_heartbeat(self, node: dict[str, Any], payload: EdgeHeartbeatRequest) -> dict[str, Any]:
-        """处理客户端 60 秒轻量心跳，下发熔断指令或最新策略包。"""
+        """处理客户端 60 秒轻量心跳，下发熔断指令、策略更新或 5 分钟冷却内的租约续签。"""
         node_id = str(node["node_id"])
         status = str(node.get("status") or "")
         now_ts = time.time()
@@ -189,8 +378,28 @@ class MarketGateService:
         latest_ver = int(node.get("policy_version") or 1)
         if (payload.policy_version or 0) < latest_ver:
             bundle = await crypto_issuer.issue_policy_bundle(node_id)
+            await MasterRepository.touch_node_lease_renewed(node_id, now_ts)
             return {
                 "action": "UPDATE_POLICY",
+                "policy_version": latest_ver,
+                "policy_bundle": bundle,
+                "server_unix_ts": now_ts,
+            }
+
+        if getattr(payload, "renew_lease", False):
+            last_renewed = float(node.get("last_lease_renewed_at") or 0.0)
+            elapsed_since_renew = now_ts - last_renewed
+            if last_renewed > 0 and elapsed_since_renew < 300.0:
+                return {
+                    "action": "NOOP",
+                    "policy_version": latest_ver,
+                    "lease_cooldown_remaining_seconds": max(1, int(300.0 - elapsed_since_renew)),
+                    "server_unix_ts": now_ts,
+                }
+            bundle = await crypto_issuer.issue_policy_bundle(node_id)
+            await MasterRepository.touch_node_lease_renewed(node_id, now_ts)
+            return {
+                "action": "RENEW_LEASE",
                 "policy_version": latest_ver,
                 "policy_bundle": bundle,
                 "server_unix_ts": now_ts,
@@ -331,7 +540,7 @@ class MarketGateService:
     @staticmethod
     def _sanitize_im_untrusted_text(raw: str, max_len: int = 80) -> str:
         """清洗不可信客户端文本中的换行与控制字符并截断长度，防止 IM 推送文本伪造或注入指令。"""
-        cleaned = "".join(ch if (ch >= " " and ch != "\x7f") else " " for ch in str(raw or ""))
+        cleaned = "".join(ch if (ch >= " " and ch != "\x7f") else " " for ch in (raw or ""))
         cleaned = " ".join(cleaned.split())
         if len(cleaned) > max_len:
             return cleaned[:max_len] + "..."

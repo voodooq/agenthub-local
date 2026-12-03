@@ -103,6 +103,13 @@ class EdgeHeartbeatAgent:
         policy_ver = int(state.get("policy_version") or 0)
         from .policy_guard import get_stable_device_fingerprint
 
+        eval_cur = await edge_policy_guard.evaluate_edge_runtime_gate()
+        lease_ttl = max(1, int(eval_cur.lease_ttl_seconds or state.get("lease_ttl_seconds") or settings.edge_lease_ttl_seconds))
+        need_renew = (
+            eval_cur.lock_reason == "LEASE_EXPIRED_FAIL_CLOSED"
+            or eval_cur.lease_remaining_seconds < (lease_ttl / 3.0)
+        )
+
         fp = get_stable_device_fingerprint()
         active_sessions_count, current_activity_type = await collect_edge_activity_snapshot()
         import json
@@ -114,6 +121,7 @@ class EdgeHeartbeatAgent:
                 "policy_version": policy_ver,
                 "active_sessions_count": active_sessions_count,
                 "current_activity_type": current_activity_type,
+                "renew_lease": need_renew,
             },
             separators=(",", ":"),
         ).encode("utf-8")
@@ -144,7 +152,7 @@ class EdgeHeartbeatAgent:
             from .runbook_runner import runbook_runner
 
             await runbook_runner.unload_all_managed_cron_tasks()
-        elif action == "UPDATE_POLICY" and isinstance(data.get("policy_bundle"), dict):
+        elif action in ("UPDATE_POLICY", "RENEW_LEASE") and isinstance(data.get("policy_bundle"), dict):
             eval_res = await edge_policy_guard.verify_and_apply_bundle(
                 bundle=data["policy_bundle"],
                 master_base_url=raw_master_url,

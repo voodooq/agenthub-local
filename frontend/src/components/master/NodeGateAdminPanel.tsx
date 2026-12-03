@@ -19,6 +19,7 @@ import {
   EyeOff,
   Trash2,
   Monitor,
+  Pencil,
 } from 'lucide-react';
 import {
   apiFetch,
@@ -43,6 +44,36 @@ interface MasterNodeItem {
   last_heartbeat_at?: number | null;
   can_publish_market?: number;
   auto_publish_market?: number;
+  lease_ttl_hours?: number;
+  market_access_expires_at?: number | null;
+}
+
+function formatScopeInputStr(rawJson?: string): string {
+  if (!rawJson) return '';
+  try {
+    const parsed = JSON.parse(rawJson);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return Object.entries(parsed)
+        .map(([k, v]) => `${k}=${String(v)}`)
+        .join(',');
+    }
+  } catch {
+    return rawJson;
+  }
+  return '';
+}
+
+function formatCatalogScopeStr(rawJson?: string): string {
+  if (!rawJson) return 'general';
+  try {
+    const parsed = JSON.parse(rawJson);
+    if (Array.isArray(parsed)) {
+      return parsed.map((x) => String(x)).filter(Boolean).join(', ');
+    }
+  } catch {
+    return rawJson;
+  }
+  return 'general';
 }
 
 interface MarketRequestItem {
@@ -133,8 +164,28 @@ export function NodeGateAdminPanel() {
   const [orgName, setOrgName] = useState('');
   const [boundRole, setBoundRole] = useState('province_admin');
   const [boundScope, setBoundScope] = useState('region_code=310000');
+  const [leaseTtlHoursInput, setLeaseTtlHoursInput] = useState('72');
   const [issuedToken, setIssuedToken] = useState('');
+  const [reissuedTokenInfo, setReissuedTokenInfo] = useState<{
+    nodeId: string;
+    nodeName: string;
+    token: string;
+    expiresAt?: number;
+  } | null>(null);
   const [confirmDeleteNodeId, setConfirmDeleteNodeId] = useState<string | null>(null);
+
+  // 编辑既有节点配置模态状态
+  const [editingNode, setEditingNode] = useState<MasterNodeItem | null>(null);
+  const [editNodeName, setEditNodeName] = useState('');
+  const [editOrgName, setEditOrgName] = useState('');
+  const [editBoundRole, setEditBoundRole] = useState('province_admin');
+  const [editBoundScope, setEditBoundScope] = useState('');
+  const [editCatalogScope, setEditCatalogScope] = useState('general');
+  const [editLeaseHours, setEditLeaseHours] = useState('72');
+  const [editExpiresDays, setEditExpiresDays] = useState('');
+  const [editCanPublish, setEditCanPublish] = useState(false);
+  const [editAutoPublish, setEditAutoPublish] = useState(false);
+  const [savingNodeEdit, setSavingNodeEdit] = useState(false);
 
   // 新建能力草稿表单
   const [capName, setCapName] = useState('');
@@ -226,6 +277,7 @@ export function NodeGateAdminPanel() {
   const handleCreateNode = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!nodeName.trim()) return;
+    const parsedLease = Math.min(720, Math.max(24, Number.parseInt(leaseTtlHoursInput, 10) || 72));
     const res = await apiFetch('/api/v1/master/admin/nodes', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -234,15 +286,109 @@ export function NodeGateAdminPanel() {
         org_name: orgName.trim(),
         bound_role: boundRole,
         bound_scope: boundScope.trim(),
+        lease_ttl_hours: parsedLease,
       }),
     });
     const json = await res.json().catch(() => ({}));
     if (res.ok && json.data?.activation_token) {
       setIssuedToken(String(json.data.activation_token));
+      setReissuedTokenInfo(null);
       setNodeName('');
       setOrgName('');
-      setStatusBanner('已生成一次性激活码，请复制发送给目标客户端完成绑定');
+      setLeaseTtlHoursInput('72');
+      setStatusBanner(`已生成一次性激活码（24 小时有效，租约 ${parsedLease}h），请复制发送给目标客户端完成绑定`);
       loadAll();
+    } else if (!res.ok) {
+      setStatusBanner(String(json?.detail || '创建节点或签发激活码失败'));
+    }
+  };
+
+  const openEditNodeModal = (node: MasterNodeItem) => {
+    setEditingNode(node);
+    setEditNodeName(node.node_name || '');
+    setEditOrgName(node.org_name || '');
+    setEditBoundRole(node.bound_role || 'guest');
+    setEditBoundScope(formatScopeInputStr(node.bound_scope_json));
+    setEditCatalogScope(formatCatalogScopeStr(node.catalog_scope_json));
+    setEditLeaseHours(String(node.lease_ttl_hours || 72));
+    setEditExpiresDays('');
+    setEditCanPublish(Number(node.can_publish_market || 0) === 1);
+    setEditAutoPublish(Number(node.auto_publish_market || 0) === 1);
+  };
+
+  const handleSaveNodeConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingNode || !editNodeName.trim()) return;
+    setSavingNodeEdit(true);
+    try {
+      const parsedLease = Math.min(720, Math.max(24, Number.parseInt(editLeaseHours, 10) || 72));
+      const scopeList = editCatalogScope
+        .split(/[,，\s]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const bodyPayload: Record<string, unknown> = {
+        node_name: editNodeName.trim(),
+        org_name: editOrgName.trim(),
+        bound_role: editBoundRole,
+        bound_scope: editBoundScope.trim(),
+        catalog_scope: scopeList.length > 0 ? scopeList : ['general'],
+        lease_ttl_hours: parsedLease,
+        can_publish_market: editCanPublish,
+        auto_publish_market: editCanPublish ? editAutoPublish : false,
+      };
+      // 仅当管理员显式输入重设天数时才提交该字段以重算准入到期时间
+      const trimmedDays = editExpiresDays.trim();
+      if (trimmedDays) {
+        const parsedDays = Number.parseInt(trimmedDays, 10);
+        if (!Number.isNaN(parsedDays) && parsedDays >= 1 && parsedDays <= 3650) {
+          bodyPayload.market_access_expires_days = parsedDays;
+        }
+      }
+      const res = await apiFetch(`/api/v1/master/admin/nodes/${editingNode.node_id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(bodyPayload),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (res.ok) {
+        setStatusBanner(
+          `已更新节点「${editNodeName.trim()}」配置（策略版本已递增，原授权与已下载能力完整保留）`
+        );
+        setEditingNode(null);
+        loadAll();
+      } else {
+        setStatusBanner(String(json?.detail || '更新节点配置失败'));
+      }
+    } finally {
+      setSavingNodeEdit(false);
+    }
+  };
+
+  const handleReissueNodeToken = async (node: MasterNodeItem) => {
+    if (node.status === 'REVOKED') {
+      setStatusBanner('已吊销 (REVOKED) 节点严禁直接重签绑定码，请先点击「恢复节点」后再生成');
+      return;
+    }
+    const res = await apiFetch(`/api/v1/master/admin/nodes/${node.node_id}/reissue-token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ttl_hours: 24, reason: '管理后台重签绑定码' }),
+    });
+    const json = await res.json().catch(() => ({}));
+    if (res.ok && json.data?.activation_token) {
+      setReissuedTokenInfo({
+        nodeId: node.node_id,
+        nodeName: node.node_name,
+        token: String(json.data.activation_token),
+        expiresAt: Number(json.data.activation_token_expires_at || 0),
+      });
+      setIssuedToken('');
+      setStatusBanner(
+        `已为节点「${node.node_name}」签发新绑定码（24 小时有效、用后即焚），重绑将保留全部既有授权与本地已下载能力`
+      );
+      loadAll();
+    } else {
+      setStatusBanner(String(json?.detail || '签发绑定码失败'));
     }
   };
 
@@ -590,7 +736,7 @@ export function NodeGateAdminPanel() {
         <div className="space-y-4">
           <form
             onSubmit={handleCreateNode}
-            className="p-4 rounded-2xl border border-[var(--border-subtle)] bg-[var(--card-bg)] grid grid-cols-1 md:grid-cols-5 gap-2.5 text-xs"
+            className="p-4 rounded-2xl border border-[var(--border-subtle)] bg-[var(--card-bg)] grid grid-cols-1 md:grid-cols-6 gap-2.5 text-xs"
           >
             <input
               type="text"
@@ -625,6 +771,18 @@ export function NodeGateAdminPanel() {
               placeholder="作用域（region_code=310000）"
               className="px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] font-mono"
             />
+            <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)]">
+              <span className="text-[11px] text-[var(--fg-secondary)] shrink-0">租约(h)</span>
+              <input
+                type="number"
+                min={24}
+                max={720}
+                value={leaseTtlHoursInput}
+                onChange={(e) => setLeaseTtlHoursInput(e.target.value)}
+                title="离线租约有效期（24-720 小时，默认 72）"
+                className="w-full bg-transparent font-mono focus:outline-none"
+              />
+            </div>
             <button
               type="submit"
               className="px-3 py-1.5 rounded-xl bg-[var(--fg-primary)] text-[var(--bg-primary)] font-semibold flex items-center justify-center gap-1"
@@ -637,7 +795,7 @@ export function NodeGateAdminPanel() {
           {issuedToken && (
             <div className="p-3 rounded-xl border border-emerald-500/40 bg-emerald-500/10 text-xs flex items-center justify-between gap-2">
               <div className="font-mono break-all">
-                一次性激活码：<span className="font-semibold">{issuedToken}</span>
+                一次性激活码（24h 有效）：<span className="font-semibold">{issuedToken}</span>
               </div>
               <button
                 type="button"
@@ -647,6 +805,39 @@ export function NodeGateAdminPanel() {
                 <Copy className="w-3 h-3" />
                 <span>复制</span>
               </button>
+            </div>
+          )}
+
+          {reissuedTokenInfo && (
+            <div className="p-3 rounded-xl border border-sky-500/40 bg-sky-500/10 text-xs flex flex-wrap items-center justify-between gap-2">
+              <div className="space-y-0.5 min-w-0">
+                <div className="font-semibold text-sky-600 dark:text-sky-300">
+                  节点「{reissuedTokenInfo.nodeName}」({reissuedTokenInfo.nodeId}) 重绑绑定码（24h 有效 · 核销即焚）
+                </div>
+                <div className="font-mono break-all">
+                  {reissuedTokenInfo.token}
+                </div>
+                <div className="text-[10px] text-[var(--fg-secondary)]">
+                  在目标客户端点击「重绑 / 切换主控」输入此绑定码即可无损保留已批权限及本地已下载资产。
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => navigator.clipboard?.writeText(reissuedTokenInfo.token)}
+                  className="px-2.5 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--card-bg)] flex items-center gap-1"
+                >
+                  <Copy className="w-3 h-3" />
+                  <span>复制绑定码</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setReissuedTokenInfo(null)}
+                  className="px-2 py-1 rounded-lg border border-[var(--border-subtle)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+                >
+                  关闭
+                </button>
+              </div>
             </div>
           )}
 
@@ -667,10 +858,30 @@ export function NodeGateAdminPanel() {
                     </span>
                   </div>
                   <div className="text-[11px] text-[var(--fg-secondary)] font-mono">
-                    {n.node_id} · {n.bound_role} · v{n.policy_version}
+                    {n.node_id} · {n.bound_role} · 租约 {n.lease_ttl_hours || 72}h · v{n.policy_version}
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => openEditNodeModal(n)}
+                    className="px-2.5 py-1 rounded-lg border border-[var(--border-subtle)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--surface-hover)] flex items-center gap-1"
+                    title="在线修改节点名称、角色、作用域、目录范围与租约时长（保留全部授权）"
+                  >
+                    <Pencil className="w-3 h-3" />
+                    <span>编辑配置</span>
+                  </button>
+                  {n.status !== 'REVOKED' && (
+                    <button
+                      type="button"
+                      onClick={() => handleReissueNodeToken(n)}
+                      className="px-2.5 py-1 rounded-lg border border-sky-500/40 text-sky-600 dark:text-sky-400 hover:bg-sky-500/10 flex items-center gap-1"
+                      title="为当前节点重新生成 24 小时一次性绑定码，重绑时保留既定授权与已下载能力"
+                    >
+                      <KeyRound className="w-3 h-3" />
+                      <span>生成绑定码</span>
+                    </button>
+                  )}
                   {n.status === 'ACTIVE' && (
                     <>
                       <button
@@ -790,6 +1001,155 @@ export function NodeGateAdminPanel() {
               </div>
             ))}
           </div>
+
+          {editingNode && (
+            <div className="fixed inset-0 z-50 bg-black/45 dark:bg-black/75 flex items-center justify-center p-4">
+              <form
+                onSubmit={handleSaveNodeConfig}
+                className="w-full max-w-lg rounded-2xl border border-[var(--border-subtle)] bg-[var(--card-bg)] bg-surface-modal text-[var(--fg-primary)] shadow-2xl p-5 space-y-3 text-xs"
+                style={{ opacity: 1 }}
+              >
+                <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-2.5">
+                  <div>
+                    <div className="text-sm font-semibold">编辑节点配置 · {editingNode.node_name}</div>
+                    <div className="text-[11px] text-[var(--fg-secondary)] font-mono">{editingNode.node_id}</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setEditingNode(null)}
+                    className="px-2 py-1 rounded-lg border border-[var(--border-subtle)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+                  >
+                    关闭
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-[var(--fg-secondary)]">节点名称</label>
+                    <input
+                      type="text"
+                      required
+                      value={editNodeName}
+                      onChange={(e) => setEditNodeName(e.target.value)}
+                      className="w-full px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)]"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-[var(--fg-secondary)]">所属单位</label>
+                    <input
+                      type="text"
+                      value={editOrgName}
+                      onChange={(e) => setEditOrgName(e.target.value)}
+                      className="w-full px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)]"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-[var(--fg-secondary)]">绑定角色</label>
+                    <select
+                      value={editBoundRole}
+                      onChange={(e) => setEditBoundRole(e.target.value)}
+                      className="w-full px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)]"
+                    >
+                      <option value="province_admin">province_admin（省级）</option>
+                      <option value="club_admin">club_admin（俱乐部）</option>
+                      <option value="end_user">end_user（个人）</option>
+                      <option value="hq_admin">hq_admin（总部）</option>
+                      <option value="ops_admin">ops_admin（运维）</option>
+                      <option value="guest">guest（访客）</option>
+                    </select>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-[var(--fg-secondary)]">离线租约时长（24–720 小时）</label>
+                    <input
+                      type="number"
+                      min={24}
+                      max={720}
+                      required
+                      value={editLeaseHours}
+                      onChange={(e) => setEditLeaseHours(e.target.value)}
+                      className="w-full px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-[var(--fg-secondary)]">数据作用域 (bound_scope)</label>
+                    <input
+                      type="text"
+                      value={editBoundScope}
+                      onChange={(e) => setEditBoundScope(e.target.value)}
+                      placeholder="region_code=310000"
+                      className="w-full px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-[var(--fg-secondary)]">市场可见域（逗号分隔）</label>
+                    <input
+                      type="text"
+                      value={editCatalogScope}
+                      onChange={(e) => setEditCatalogScope(e.target.value)}
+                      placeholder="general, fencing"
+                      className="w-full px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] font-mono"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="text-[11px] text-[var(--fg-secondary)]">
+                    重设市场准入有效天数（留空则保持原到期时间不变）
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={3650}
+                    value={editExpiresDays}
+                    onChange={(e) => setEditExpiresDays(e.target.value)}
+                    placeholder="留空不更改原有准入到期时间"
+                    className="w-full px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] font-mono"
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center gap-4 pt-1">
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={editCanPublish}
+                      onChange={(e) => {
+                        setEditCanPublish(e.target.checked);
+                        if (!e.target.checked) setEditAutoPublish(false);
+                      }}
+                    />
+                    <span>允许向主控开发上架能力</span>
+                  </label>
+                  {editCanPublish && (
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={editAutoPublish}
+                        onChange={(e) => setEditAutoPublish(e.target.checked)}
+                      />
+                      <span>直通上架白名单</span>
+                    </label>
+                  )}
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-2 border-t border-[var(--border-subtle)]">
+                  <button
+                    type="button"
+                    onClick={() => setEditingNode(null)}
+                    className="px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] hover:bg-[var(--surface-hover)]"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingNodeEdit}
+                    className="px-4 py-1.5 rounded-xl bg-[var(--fg-primary)] text-[var(--bg-primary)] font-semibold disabled:opacity-50"
+                  >
+                    {savingNodeEdit ? '保存中...' : '保存并递增策略版本'}
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
         </div>
       )}
 

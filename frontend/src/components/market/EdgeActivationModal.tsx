@@ -148,10 +148,13 @@ export function EdgeActivationModal({
                 required
                 value={activationToken}
                 onChange={(e) => setActivationToken(e.target.value)}
-                placeholder="ah_act_..."
+                placeholder="ah_act_... 或 ah_re_..."
                 className="w-full pl-8 pr-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-primary)] text-[var(--fg-primary)] font-mono focus:outline-none focus:border-[var(--color-primary)]"
               />
             </div>
+            <p className="text-[10px] text-[var(--fg-secondary)] pt-0.5">
+              提示：使用管理后台为原节点新签发的重绑码（24h 有效）重绑后，既有市场权限与本地已下载资产将无缝保留，无需重新下载。
+            </p>
           </div>
 
           <label className="flex items-center gap-2 pt-1 cursor-pointer select-none">

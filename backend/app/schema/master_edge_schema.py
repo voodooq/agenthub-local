@@ -20,6 +20,30 @@ class CreateNodeTokenRequest(BaseModel):
     bound_scope: dict[str, str] | str = Field(
         default="", description="预设行级数据作用域（如 region_code=310000）"
     )
+    lease_ttl_hours: int = Field(
+        default=72, ge=24, le=720, description="节点离线租约时长（小时，校验范围 24-720）"
+    )
+
+
+class UpdateMasterNodeConfigRequest(BaseModel):
+    """主控管理员在线修改节点配置请求（未显式传入字段保持不变）。"""
+
+    node_name: str | None = Field(default=None, min_length=1, max_length=120)
+    org_name: str | None = Field(default=None, max_length=120)
+    bound_role: Literal["hq_admin", "ops_admin", "province_admin", "club_admin", "end_user", "guest"] | None = None
+    bound_scope: dict[str, str] | str | None = None
+    catalog_scope: list[str] | None = None
+    market_access_expires_days: int | None = Field(default=None, ge=1, le=3650)
+    lease_ttl_hours: int | None = Field(default=None, ge=24, le=720)
+    can_publish_market: bool | None = None
+    auto_publish_market: bool | None = None
+
+
+class ReissueNodeTokenRequest(BaseModel):
+    """主控管理员为现有节点重新生成一次性绑定码请求（默认 24 小时有效期）。"""
+
+    ttl_hours: int = Field(default=24, ge=1, le=168, description="绑定码有效期（小时）")
+    reason: str = Field(default="", max_length=300)
 
 
 class KillSwitchRequest(BaseModel):
@@ -193,6 +217,7 @@ class EdgeHeartbeatRequest(BaseModel):
     policy_version: int = Field(default=0, ge=0)
     active_sessions_count: int = Field(default=0, ge=0, le=9999)
     current_activity_type: str = Field(default="idle", max_length=32)
+    renew_lease: bool = Field(default=False, description="临近租约到期/过期后主动向主控请求续签 PolicyBundle")
 
 
 class EdgeMarketAccessApplyRequest(BaseModel):

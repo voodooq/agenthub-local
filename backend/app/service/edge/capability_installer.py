@@ -368,6 +368,75 @@ class CapabilityInstaller:
         return {"active_cap_count": len(active_cap_ids)}
 
     @classmethod
+    async def reconcile_on_rebind(
+        cls,
+        entitlements: list[dict[str, Any]] | None,
+        *,
+        verify_physical_files: bool = True,
+    ) -> dict[str, Any]:
+        """同节点重绑校准：清理取消授权能力、保留并核验仍授权能力的本地物理文件与运行态配置。"""
+        base_res = await cls.sync_policy_state_only(entitlements)
+        preserved_caps: list[str] = []
+        missing_caps: list[str] = []
+        if not verify_physical_files:
+            return {**base_res, "preserved_caps": preserved_caps, "missing_caps": missing_caps}
+
+        installed_rows = await EdgeRepository.list_installed_capabilities()
+        active_rows = [r for r in installed_rows if str(r.get("status") or "") == "ACTIVE"]
+        if not active_rows:
+            return {**base_res, "preserved_caps": preserved_caps, "missing_caps": missing_caps}
+
+        async with db_manager.get_connection() as conn:
+            for row in active_rows:
+                cap_id = str(row.get("cap_id") or "").strip()
+                cap_type = str(row.get("cap_type") or "").strip()
+                install_dir = str(row.get("install_dir") or "").strip()
+                local_id = str(row.get("local_asset_id") or "").strip()
+
+                phys_ok = True
+                if install_dir:
+                    p = Path(install_dir)
+                    if not p.is_dir() or not any(p.iterdir()):
+                        phys_ok = False
+                if phys_ok:
+                    if cap_type == "expert" and local_id:
+                        c = await (
+                            await conn.execute("SELECT 1 FROM agent_profiles WHERE id = ? LIMIT 1", (local_id,))
+                        ).fetchone()
+                        phys_ok = c is not None
+                    elif cap_type == "kb" and local_id:
+                        c = await (
+                            await conn.execute("SELECT 1 FROM knowledge_bases WHERE kb_id = ? LIMIT 1", (local_id,))
+                        ).fetchone()
+                        phys_ok = c is not None
+                    elif cap_type == "wiki" and local_id:
+                        c = await (
+                            await conn.execute("SELECT 1 FROM wiki_spaces WHERE id = ? LIMIT 1", (local_id,))
+                        ).fetchone()
+                        phys_ok = c is not None
+                    elif cap_type == "schema" and local_id:
+                        c = await (
+                            await conn.execute("SELECT 1 FROM schema_profiles WHERE id = ? LIMIT 1", (local_id,))
+                        ).fetchone()
+                        phys_ok = c is not None
+                    elif cap_type == "skill" and install_dir:
+                        phys_ok = (Path(install_dir) / "SKILL.md").is_file() or any(Path(install_dir).iterdir())
+
+                if phys_ok:
+                    preserved_caps.append(cap_id)
+                else:
+                    missing_caps.append(cap_id)
+
+        for missing_cid in missing_caps:
+            await EdgeRepository.mark_installed_capability_missing(missing_cid)
+
+        return {
+            **base_res,
+            "preserved_caps": preserved_caps,
+            "missing_caps": missing_caps,
+        }
+
+    @classmethod
     async def sync_entitlements(
         cls,
         entitlements: list[dict[str, Any]] | None,

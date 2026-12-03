@@ -354,7 +354,8 @@ async def connect_and_activate_master(payload: LocalConnectMasterRequest) -> dic
 
     # NOTE: 若本地已绑定其他主控或处于门禁锁定态且未勾选重置重绑，在发起请求前拦下，避免浪费主控一次性激活码
     existing_state = await EdgeRepository.get_edge_state()
-    if existing_state and existing_state.get("node_id") and not payload.reset_keystore:
+    prev_node_id = str(existing_state.get("node_id") or "").strip() if existing_state else ""
+    if existing_state and prev_node_id and not payload.reset_keystore:
         prev_clean_url = strip_url_credentials(str(existing_state.get("master_base_url") or ""))
         prev_lock = str(existing_state.get("lock_reason") or "")
         if (prev_clean_url and prev_clean_url != clean_base_url) or prev_lock in (
@@ -369,7 +370,7 @@ async def connect_and_activate_master(payload: LocalConnectMasterRequest) -> dic
 
     fp_hash = get_stable_device_fingerprint()
     try:
-        ks = edge_policy_guard.load_or_create_keystore(
+        ks, ks_is_staged = edge_policy_guard.prepare_activation_keystore(
             fingerprint_hash=fp_hash,
             reset=payload.reset_keystore,
         )
@@ -391,6 +392,7 @@ async def connect_and_activate_master(payload: LocalConnectMasterRequest) -> dic
         path=api_path,
         body_bytes=body_bytes,
         fingerprint_hash=fp_hash,
+        keystore_override=ks,
     )
     headers["Content-Type"] = "application/json"
 
@@ -412,13 +414,22 @@ async def connect_and_activate_master(payload: LocalConnectMasterRequest) -> dic
     if resp.status_code >= 400:
         raise HTTPException(status_code=resp.status_code, detail=_format_master_http_error(resp.status_code, resp.text))
 
-    bundle = resp.json()["data"]["policy_bundle"]
+    act_data = resp.json()["data"]
+    bundle = act_data["policy_bundle"]
+    audit_anchor = act_data.get("audit_anchor") if isinstance(act_data.get("audit_anchor"), dict) else {}
+    target_node_id = str(act_data.get("node_id") or (bundle.get("payload") or {}).get("node_id") or "")
+    is_cross_node = bool(prev_node_id and target_node_id and prev_node_id != target_node_id)
+    is_same_node_rebind = bool(prev_node_id and target_node_id and prev_node_id == target_node_id)
+    is_rebind = bool(act_data.get("is_rebind")) or is_same_node_rebind
+
     try:
         eval_res = await edge_policy_guard.verify_and_apply_bundle(
             bundle=bundle,
             master_base_url=stored_url,
             fingerprint_hash=fp_hash,
             reset_trust=payload.reset_keystore,
+            clear_telemetry_queue=is_cross_node,
+            keystore_override=ks,
         )
     except ValueError as exc:
         detail_msg = (
@@ -427,18 +438,58 @@ async def connect_and_activate_master(payload: LocalConnectMasterRequest) -> dic
             else f"主控返回策略包签名校验失败 ({exc})"
         )
         raise HTTPException(status_code=409, detail=detail_msg) from exc
-    return {"success": True, "data": asdict(eval_res)}
+
+    # 主控激活响应与策略验签全部成功后，再将暂存密钥箱原子写入磁盘（防输错激活码破坏现有密钥箱）
+    if ks_is_staged:
+        edge_policy_guard.persist_keystore_data(ks, fingerprint_hash=fp_hash)
+
+    from ...service.edge.capability_installer import capability_installer
+    from ...service.edge.telemetry_flusher import telemetry_flusher
+
+    reconcile_summary: dict[str, Any] = {}
+    if is_cross_node:
+        # 切换绑定到不同节点时清理所有旧节点托管资产缓存，避免串权残留
+        await capability_installer.sync_policy_state_only([])
+        reconcile_summary = await capability_installer.sync_policy_state_only(eval_res.entitlements)
+    else:
+        await telemetry_flusher.align_audit_anchor_after_rebind(
+            server_last_seq=int(audit_anchor.get("last_seq") or 0),
+            server_last_hash=str(audit_anchor.get("last_hash") or ""),
+        )
+        if is_rebind:
+            await telemetry_flusher.record_edge_audit(
+                level="L2",
+                event_type="NODE_REBOUND",
+                summary={
+                    "prev_node_id": prev_node_id or eval_res.node_id,
+                    "new_node_id": eval_res.node_id,
+                    "reset_keystore": payload.reset_keystore,
+                },
+            )
+            reconcile_summary = await capability_installer.reconcile_on_rebind(
+                eval_res.entitlements,
+                verify_physical_files=True,
+            )
+        else:
+            reconcile_summary = await capability_installer.sync_policy_state_only(eval_res.entitlements)
+
+    out_data = asdict(eval_res)
+    out_data["is_rebind"] = is_rebind
+    out_data["reconcile_summary"] = reconcile_summary
+    return {"success": True, "data": out_data}
 
 
 @router.post("/heartbeat-now")
 async def trigger_edge_heartbeat_now() -> dict[str, Any]:
-    """手动立即向主控发起一次心跳以拉取最新策略包或接收熔断状态。"""
+    """手动立即向主控发起一次心跳与租约续签，拉取最新策略包或接收熔断状态。"""
     eval_cur = await edge_policy_guard.evaluate_edge_runtime_gate()
     if not eval_cur.connected:
         raise HTTPException(status_code=400, detail="当前尚未连接主控端")
 
     from ...service.edge.heartbeat_agent import collect_edge_activity_snapshot
 
+    state = await EdgeRepository.get_edge_state()
+    raw_master_url = str((state or {}).get("master_base_url") or "")
     fp_hash = get_stable_device_fingerprint()
     active_sessions_count, current_activity_type = await collect_edge_activity_snapshot()
     try:
@@ -451,6 +502,7 @@ async def trigger_edge_heartbeat_now() -> dict[str, Any]:
                 "policy_version": eval_cur.policy_version,
                 "active_sessions_count": active_sessions_count,
                 "current_activity_type": current_activity_type,
+                "renew_lease": True,
             },
         )
     except HTTPException as exc:
@@ -465,9 +517,10 @@ async def trigger_edge_heartbeat_now() -> dict[str, Any]:
         raise
     hb_data = res.get("data") or {}
     action = hb_data.get("action")
-    if action == "UPDATE_POLICY" and hb_data.get("policy_bundle"):
+    if action in ("UPDATE_POLICY", "RENEW_LEASE") and hb_data.get("policy_bundle"):
         eval_new = await edge_policy_guard.verify_and_apply_bundle(
             bundle=hb_data["policy_bundle"],
+            master_base_url=raw_master_url,
             fingerprint_hash=fp_hash,
         )
         if eval_new.valid:
@@ -491,7 +544,10 @@ async def trigger_edge_heartbeat_now() -> dict[str, Any]:
         await telemetry_flusher.flush_pending_batch(limit=100)
     except Exception:
         pass
-    return {"success": True, "action": action or "NOOP", "data": asdict(eval_cur)}
+    out: dict[str, Any] = {"success": True, "action": action or "NOOP", "data": asdict(eval_cur)}
+    if hb_data.get("lease_cooldown_remaining_seconds"):
+        out["lease_cooldown_remaining_seconds"] = hb_data["lease_cooldown_remaining_seconds"]
+    return out
 
 
 @router.post("/market/access-request")
@@ -930,15 +986,15 @@ async def list_local_publishable_assets() -> dict[str, Any]:
         except Exception:
             m_cap_id = str(asset.get("cap_id") or local_id)
         info = master_snap.get(m_cap_id) or {}
-        pub_ver = str(info.get("published_version") or "").strip()
-        wm_ver = str(info.get("watermark") or "").strip()
+        pub_ver = (info.get("published_version") or "").strip()
+        wm_ver = (info.get("watermark") or "").strip()
         base_ver = max_semver([wm_ver, str(asset.get("current_version") or "").strip()])
         suggested = bump_semver_patch(base_ver) if base_ver else "1.0.0"
 
         asset["master_cap_id"] = m_cap_id
         asset["master_published_version"] = pub_ver
         asset["master_version_watermark"] = wm_ver
-        asset["master_status"] = str(info.get("status") or "")
+        asset["master_status"] = info.get("status") or ""
         asset["suggested_next_version"] = suggested
 
         deps = asset.get("dependencies")
@@ -954,8 +1010,8 @@ async def list_local_publishable_assets() -> dict[str, Any]:
                 except Exception:
                     d_cap_id = str(dep.get("cap_id") or d_local)
                 d_info = master_snap.get(d_cap_id) or {}
-                d_pub = str(d_info.get("published_version") or "").strip()
-                d_wm = str(d_info.get("watermark") or "").strip()
+                d_pub = (d_info.get("published_version") or "").strip()
+                d_wm = (d_info.get("watermark") or "").strip()
                 dep["master_cap_id"] = d_cap_id
                 dep["master_published_version"] = d_pub
                 dep["master_version_watermark"] = d_wm
@@ -1059,7 +1115,7 @@ async def _execute_publish_push(
         )
     except Exception:
         pre_main_cap_id = (payload.cap_id or "").strip()
-    main_wm = str((master_snap.get(pre_main_cap_id) or {}).get("watermark") or "").strip()
+    main_wm = ((master_snap.get(pre_main_cap_id) or {}).get("watermark") or "").strip()
     eff_main_ver = (
         bump_semver_patch(main_wm)
         if main_wm and compare_semver(requested_main_ver, main_wm) <= 0
@@ -1119,8 +1175,8 @@ async def _execute_publish_push(
                 )
             except Exception:
                 pre_dep_cap_id = (dep.cap_id or "").strip()
-            dep_wm = str((master_snap.get(pre_dep_cap_id) or {}).get("watermark") or "").strip()
-            dep_req_ver = str(dep.version or "").strip() or eff_main_ver
+            dep_wm = ((master_snap.get(pre_dep_cap_id) or {}).get("watermark") or "").strip()
+            dep_req_ver = (dep.version or "").strip() or eff_main_ver
             # 若主能力正在升版或该依赖在主控已有历史版本，防止停留在写死的 '1.0.0'，自动联动推进
             dep_eff_ver = dep_req_ver
             if dep_wm and compare_semver(dep_req_ver, dep_wm) <= 0:
@@ -1168,7 +1224,7 @@ async def _execute_publish_push(
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             # 二次按真实 name 解析后的 dep_cap_id 校准水位线（如 kb 的 cap_id 与 local_id 相同通常一致，skill 则用 name slug）
-            dep_wm2 = str((master_snap.get(dep_cap_id) or {}).get("watermark") or "").strip()
+            dep_wm2 = ((master_snap.get(dep_cap_id) or {}).get("watermark") or "").strip()
             if dep_wm2 and compare_semver(dep_eff_ver, dep_wm2) <= 0:
                 dep_eff_ver = max_semver([eff_main_ver, bump_semver_patch(dep_wm2)])
 
@@ -1300,7 +1356,7 @@ async def _execute_publish_push(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        main_wm2 = str((master_snap.get(resolved_cap_id) or {}).get("watermark") or "").strip()
+        main_wm2 = ((master_snap.get(resolved_cap_id) or {}).get("watermark") or "").strip()
         if main_wm2 and compare_semver(eff_main_ver, main_wm2) <= 0:
             eff_main_ver = bump_semver_patch(main_wm2)
 

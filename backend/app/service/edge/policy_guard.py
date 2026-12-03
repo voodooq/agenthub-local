@@ -104,6 +104,7 @@ class EdgeGateEvaluation:
     node_id: str = ""
     policy_version: int = 0
     lease_remaining_seconds: int = 0
+    lease_ttl_seconds: int = 259200
     identity_role: str = "guest"
     identity_scope: dict[str, str] | None = None
     market_status: str = "LOCKED"
@@ -249,33 +250,11 @@ class EdgePolicyGuard:
             info=b"agenthub-v1.8-edge-keystore",
         )
 
-    def load_or_create_keystore(
-        self,
-        *,
-        fingerprint_hash: str | None = None,
-        reset: bool = False,
-    ) -> dict[str, str]:
-        """加载或生成本地 Ed25519+X25519 密钥对；若指纹变化无法解密则返回漂移错误。"""
-        fp = fingerprint_hash or get_stable_device_fingerprint()
-        ks_path = self._keystore_path()
-        ks_path.parent.mkdir(parents=True, exist_ok=True)
-
-        if ks_path.is_file() and not reset:
-            raw_obj = json.loads(ks_path.read_text(encoding="utf-8"))
-            salt = base64.b64decode(raw_obj["salt"].encode("ascii"))
-            nonce = base64.b64decode(raw_obj["nonce"].encode("ascii"))
-            ct = base64.b64decode(raw_obj["ct"].encode("ascii"))
-            aes_key = self._derive_keystore_key(fp, salt)
-            try:
-                plain = AESGCM(aes_key).decrypt(nonce, ct, b"edge-keystore-v1")
-                loaded = json.loads(plain.decode("utf-8"))
-                return loaded
-            except InvalidTag as exc:
-                raise KeystoreDriftError("KEYSTORE_FINGERPRINT_DRIFT") from exc
-
+    @staticmethod
+    def _generate_keystore_data() -> dict[str, str]:
+        """在内存中生成一对新的 Ed25519 + X25519 密钥字典，不写盘。"""
         sign_priv = Ed25519PrivateKey.generate()
         enc_priv = X25519PrivateKey.generate()
-
         sign_priv_b64 = base64.b64encode(
             sign_priv.private_bytes(
                 encoding=serialization.Encoding.Raw,
@@ -302,13 +281,23 @@ class EdgePolicyGuard:
                 format=serialization.PublicFormat.Raw,
             )
         ).decode("ascii")
-
-        data = {
+        return {
             "sign_priv_b64": sign_priv_b64,
             "sign_pub_b64": sign_pub_b64,
             "enc_priv_b64": enc_priv_b64,
             "enc_pub_b64": enc_pub_b64,
         }
+
+    def persist_keystore_data(
+        self,
+        data: dict[str, str],
+        *,
+        fingerprint_hash: str | None = None,
+    ) -> None:
+        """将校验通过的密钥对加密写入本地安全密钥箱（防激活失败提前覆盖破坏旧密钥箱）。"""
+        fp = fingerprint_hash or get_stable_device_fingerprint()
+        ks_path = self._keystore_path()
+        ks_path.parent.mkdir(parents=True, exist_ok=True)
         salt = secrets.token_bytes(16)
         nonce = secrets.token_bytes(12)
         aes_key = self._derive_keystore_key(fp, salt)
@@ -326,6 +315,44 @@ class EdgePolicyGuard:
         )
         if os.name != "nt":
             os.chmod(ks_path, 0o600)
+
+    def prepare_activation_keystore(
+        self,
+        *,
+        fingerprint_hash: str | None = None,
+        reset: bool = False,
+    ) -> tuple[dict[str, str], bool]:
+        """为激活/重绑准备密钥对：若 reset=True 仅先在内存暂存，避免输错或过期绑定码时误毁旧密钥箱。"""
+        if reset:
+            return self._generate_keystore_data(), True
+        return self.load_or_create_keystore(fingerprint_hash=fingerprint_hash, reset=False), False
+
+    def load_or_create_keystore(
+        self,
+        *,
+        fingerprint_hash: str | None = None,
+        reset: bool = False,
+    ) -> dict[str, str]:
+        """加载或生成本地 Ed25519+X25519 密钥对；若指纹变化无法解密则返回漂移错误。"""
+        fp = fingerprint_hash or get_stable_device_fingerprint()
+        ks_path = self._keystore_path()
+        ks_path.parent.mkdir(parents=True, exist_ok=True)
+
+        if ks_path.is_file() and not reset:
+            raw_obj = json.loads(ks_path.read_text(encoding="utf-8"))
+            salt = base64.b64decode(raw_obj["salt"].encode("ascii"))
+            nonce = base64.b64decode(raw_obj["nonce"].encode("ascii"))
+            ct = base64.b64decode(raw_obj["ct"].encode("ascii"))
+            aes_key = self._derive_keystore_key(fp, salt)
+            try:
+                plain = AESGCM(aes_key).decrypt(nonce, ct, b"edge-keystore-v1")
+                loaded = json.loads(plain.decode("utf-8"))
+                return loaded
+            except InvalidTag as exc:
+                raise KeystoreDriftError("KEYSTORE_FINGERPRINT_DRIFT") from exc
+
+        data = self._generate_keystore_data()
+        self.persist_keystore_data(data, fingerprint_hash=fp)
         return data
 
     def build_signed_edge_headers(
@@ -339,9 +366,10 @@ class EdgePolicyGuard:
         fingerprint_hash: str | None = None,
         timestamp_override: float | None = None,
         nonce_override: str | None = None,
+        keystore_override: dict[str, str] | None = None,
     ) -> dict[str, str]:
         """为跨网调用主控 /api/v1/master/edge/* 构造 Ed25519 防重放签名头。"""
-        ks = self.load_or_create_keystore(fingerprint_hash=fingerprint_hash)
+        ks = keystore_override or self.load_or_create_keystore(fingerprint_hash=fingerprint_hash)
         sign_priv = Ed25519PrivateKey.from_private_bytes(
             base64.b64decode(ks["sign_priv_b64"].encode("ascii"))
         )
@@ -413,6 +441,8 @@ class EdgePolicyGuard:
         fingerprint_hash: str | None = None,
         now_wall_override: float | None = None,
         reset_trust: bool = False,
+        clear_telemetry_queue: bool | None = None,
+        keystore_override: dict[str, str] | None = None,
     ) -> EdgeGateEvaluation:
         """验签、解封只读凭据至内存并持久化最新策略包与时钟高水位线。"""
         existing = await EdgeRepository.get_edge_state()
@@ -447,21 +477,25 @@ class EdgePolicyGuard:
                 max_observed_wall_ts=now_wall,
                 lock_reason=lock_reason,
                 reset_watermark=reset_trust,
+                clear_telemetry_queue=clear_telemetry_queue,
             )
             await EdgeRepository.set_lock_reason(lock_reason, wipe_secrets=True)
             return EdgeGateEvaluation(connected=True, valid=False, lock_reason=lock_reason, node_id=node_id)
 
-        try:
-            ks = self.load_or_create_keystore(fingerprint_hash=fingerprint_hash)
-        except KeystoreDriftError:
-            edge_secret_vault.wipe_all()
-            await EdgeRepository.set_lock_reason("KEYSTORE_FINGERPRINT_DRIFT", wipe_secrets=True)
-            return EdgeGateEvaluation(
-                connected=True,
-                valid=False,
-                lock_reason="KEYSTORE_FINGERPRINT_DRIFT",
-                node_id=node_id,
-            )
+        if keystore_override is not None:
+            ks = keystore_override
+        else:
+            try:
+                ks = self.load_or_create_keystore(fingerprint_hash=fingerprint_hash)
+            except KeystoreDriftError:
+                edge_secret_vault.wipe_all()
+                await EdgeRepository.set_lock_reason("KEYSTORE_FINGERPRINT_DRIFT", wipe_secrets=True)
+                return EdgeGateEvaluation(
+                    connected=True,
+                    valid=False,
+                    lock_reason="KEYSTORE_FINGERPRINT_DRIFT",
+                    node_id=node_id,
+                )
 
         sealed = payload.get("encrypted_secrets") or {}
         if isinstance(sealed, dict) and sealed.get("ciphertext"):
@@ -488,6 +522,7 @@ class EdgePolicyGuard:
             max_observed_wall_ts=now_wall,
             lock_reason="",
             reset_watermark=reset_trust,
+            clear_telemetry_queue=clear_telemetry_queue,
         )
         return await self.evaluate_edge_runtime_gate(
             now_wall_override=now_wall,
@@ -576,6 +611,7 @@ class EdgePolicyGuard:
                 node_id=node_id,
                 policy_version=int(payload.get("policy_version") or 0),
                 lease_remaining_seconds=0,
+                lease_ttl_seconds=lease_ttl,
             )
 
         if now_wall > max_seen:
@@ -609,6 +645,7 @@ class EdgePolicyGuard:
             node_id=node_id,
             policy_version=int(payload.get("policy_version") or 1),
             lease_remaining_seconds=max(0, int(lease_ttl - elapsed)),
+            lease_ttl_seconds=lease_ttl,
             identity_role=str(identity.get("role") or "guest"),
             identity_scope=identity.get("scope") if isinstance(identity.get("scope"), dict) else {},
             market_status=str(market.get("status") or "LOCKED"),
