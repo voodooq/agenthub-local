@@ -47,6 +47,25 @@ def extract_template_placeholders(command_template: str) -> list[str]:
     return ordered
 
 
+def extract_extra_secrets(secret: dict[str, Any]) -> list[str]:
+    """提取需在日志与 IM 输出中重点擦除的凭据明文（私钥与网关 Token 用户名）。"""
+    out: list[str] = []
+    priv_pem = str(secret.get("private_key_pem") or "")
+    if priv_pem:
+        out.append(priv_pem)
+    username = str(secret.get("username") or "").strip()
+    if username.startswith("ibssh_"):
+        out.append(username)
+    return out
+
+
+def is_token_gateway_secret(secret: dict[str, Any]) -> bool:
+    """判定是否为 InstaBox 等无私钥 Token 网关凭据（兼容存量默认 private_key 模式）。"""
+    auth_mode = str(secret.get("auth_mode") or "").strip().lower()
+    username = str(secret.get("username") or "").strip()
+    return auth_mode == "token_gateway" or username.startswith("ibssh_")
+
+
 def scrub_ssh_output(
     text: str,
     *,
@@ -192,7 +211,7 @@ class SshOpsExecutor:
         username = str(secret.get("username") or "").strip()
         priv_pem = str(secret.get("private_key_pem") or "")
         host_pub = str(secret.get("host_public_key") or "").strip()
-        auth_mode = str(secret.get("auth_mode") or "private_key").strip().lower()
+        use_token_gateway = is_token_gateway_secret(secret)
 
         if not host or not username or not priv_pem or not host_pub:
             return {"success": False, "error": "SSH_VAULT_SECRET_INCOMPLETE"}
@@ -226,7 +245,7 @@ class SshOpsExecutor:
                 "-o",
                 "ServerAliveInterval=15",
             ]
-            if auth_mode == "token_gateway":
+            if use_token_gateway:
                 # InstaBox 等无私钥 Token 网关不走公钥认证，禁止发送占位私钥防止握手阶段被提前中断
                 cmd.extend(["-o", "PubkeyAuthentication=no"])
             else:
@@ -256,9 +275,7 @@ class SshOpsExecutor:
                 err_txt = err_b.decode("utf-8", errors="replace")
 
             max_b = spec.max_output_bytes
-            extra_secs = [priv_pem]
-            if username.startswith("ibssh_"):
-                extra_secs.append(username)
+            extra_secs = extract_extra_secrets(secret)
             clean_out = scrub_ssh_output(out_txt[:max_b], extra_secrets=extra_secs)
             clean_err = scrub_ssh_output(err_txt[:max_b], extra_secrets=extra_secs)
 

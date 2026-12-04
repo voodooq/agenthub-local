@@ -466,6 +466,14 @@ async function sendIlinkTyping(toUserId, status = 1) {
   }
 }
 
+function isIlinkBizError(parsed) {
+  if (!parsed || typeof parsed !== 'object') return false;
+  return (
+    (parsed.ret !== undefined && Number(parsed.ret) !== 0) ||
+    (parsed.errcode !== undefined && Number(parsed.errcode) !== 0)
+  );
+}
+
 async function sendIlinkTextMessage(toUserId, text) {
   if (!state.bot_token || !toUserId || !text) {
     return { ok: false, error: '未登录微信 ClawBot 或缺少收件人' };
@@ -497,9 +505,7 @@ async function sendIlinkTextMessage(toUserId, text) {
   } catch {
     parsed = {};
   }
-  const bizErr =
-    (parsed.ret !== undefined && Number(parsed.ret) !== 0) ||
-    (parsed.errcode !== undefined && Number(parsed.errcode) !== 0);
+  const bizErr = isIlinkBizError(parsed);
   if (!resp.ok || bizErr) {
     console.error(`[WeixinBridge] 发送文本失败 HTTP=${resp.status} body=${raw.slice(0, 240)}`);
     return { ok: false, status: resp.status, body: raw.slice(0, 240) };
@@ -630,9 +636,7 @@ async function sendIlinkItemList(toUserId, itemList, logLabel) {
   } catch {
     parsedResp = {};
   }
-  const bizErr =
-    (parsedResp.ret !== undefined && Number(parsedResp.ret) !== 0) ||
-    (parsedResp.errcode !== undefined && Number(parsedResp.errcode) !== 0);
+  const bizErr = isIlinkBizError(parsedResp);
   if (!sendResp.ok || bizErr) {
     console.error(`[WeixinBridge] ${logLabel}失败 HTTP=${sendResp.status} body=${rawText.slice(0, 300)}`);
     return { ok: false, status: sendResp.status, body: rawText.slice(0, 300) };
@@ -781,10 +785,7 @@ async function startGetUpdatesLoop() {
         continue;
       }
       const data = await resp.json();
-      const pollBizErr =
-        (data.ret !== undefined && Number(data.ret) !== 0) ||
-        (data.errcode !== undefined && Number(data.errcode) !== 0);
-      if (pollBizErr) {
+      if (isIlinkBizError(data)) {
         state.poll_errors += 1;
         state.last_poll_error = `ret=${data.ret ?? ''} errcode=${data.errcode ?? ''} ${String(data.errmsg || '').slice(0, 80)}`.trim();
         console.warn(`[WeixinBridge] getupdates 返回业务异常: ${state.last_poll_error}`);

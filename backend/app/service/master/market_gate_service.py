@@ -1008,13 +1008,14 @@ class MarketGateService:
             old_host = str(existing_secret.get("host") or "").strip()
             old_port = int(existing_secret.get("port") or 22)
             req_host = payload.expected_host.strip()
-            if (req_host and req_host != old_host) or (
-                payload.expected_port is not None and payload.expected_port != old_port
-            ):
-                raise HTTPException(
-                    status_code=400,
-                    detail="SSH_HOST_OR_PORT_CHANGED_REQUIRES_NEW_HOST_KEY",
-                )
+            is_ssh_vault = str(vault_row.get("conn_type") or "") == "ssh_ops" or is_ssh_runbook
+            if is_ssh_vault:
+                # 强制显式传参并与密文 Host/Port 严格匹配，防止缺省绕过重验 host_public_key
+                if not req_host or payload.expected_port is None or req_host != old_host or payload.expected_port != old_port:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="SSH_HOST_OR_PORT_CHANGED_REQUIRES_NEW_HOST_KEY",
+                    )
         elif is_ssh_runbook and (payload.expected_host.strip() or payload.expected_port is not None):
             raise HTTPException(status_code=400, detail="SSH_VAULT_SECRET_REQUIRED_WHEN_NOT_REUSED")
 

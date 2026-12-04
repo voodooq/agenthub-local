@@ -118,6 +118,12 @@ class MasterRunbookTestExecuteRequest(BaseModel):
     params: dict[str, Any] = Field(default_factory=dict)
 
 
+class ConfirmLocalRunbookRequest(BaseModel):
+    """边缘端 Web UI 提交变更类 Runbook 6 位一次性确认码请求。"""
+
+    code: str = Field(..., pattern=r"^\d{6}$", description="6 位一次性数字确认码")
+
+
 class PublishCapabilityVersionRequest(BaseModel):
     """原子发布指定版本或回滚至历史已通过测试的稳定版本。"""
 

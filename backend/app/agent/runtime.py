@@ -5613,35 +5613,60 @@ class AgentRuntime:
                             "reason": "合成微信原生 SILK 语音气泡",
                             "security": "SAFE",
                         }
-                        v_multi = await media_processor.synthesize_weixin_silk_voice_segments(voice_text)
-                        if v_multi.get("success"):
-                            seg_items = v_multi.get("segments") or []
-                            for seg in seg_items:
+                        v_res = await media_processor.synthesize_weixin_silk_voice(voice_text)
+                        md_fallback_name = ""
+                        try:
+                            from ..service.personal_workflow_service import personal_workflow_service
+
+                            md_doc = await personal_workflow_service.export_document(
+                                title="语音内容文本副本",
+                                content=voice_text,
+                                fmt="md",
+                            )
+                            if md_doc.get("success"):
+                                md_fallback_name = str(md_doc["file_name"])
                                 im_export_files.append(
                                     {
-                                        "kind": "voice",
-                                        "file_path": str(seg["file_path"]),
-                                        "file_name": str(seg["file_name"]),
-                                        "playtime_ms": int(seg["playtime_ms"]),
-                                        "sample_rate": int(seg["sample_rate"]),
-                                        "bits_per_sample": int(seg["bits_per_sample"]),
-                                        "text": str(seg["text"]),
+                                        "kind": "file",
+                                        "file_path": str(md_doc["file_path"]),
+                                        "file_name": md_fallback_name,
                                     }
                                 )
+                        except Exception:
+                            pass
+                        if v_res.get("success"):
+                            im_export_files.append(
+                                {
+                                    "kind": "voice",
+                                    "file_path": str(v_res["file_path"]),
+                                    "file_name": str(v_res["file_name"]),
+                                    "playtime_ms": int(v_res["playtime_ms"]),
+                                    "sample_rate": int(v_res["sample_rate"]),
+                                    "bits_per_sample": int(v_res["bits_per_sample"]),
+                                    "text": str(v_res["text"]),
+                                }
+                            )
+                            fallback_note = (
+                                f"并已同步附带 `.md` 文本副本 `{md_fallback_name}` 兜底（以防微信客户端拦截语音气泡）。"
+                                if md_fallback_name
+                                else ""
+                            )
                             tool_output = (
-                                f"已成功合成 {len(seg_items)} 条微信原生 SILK 语音气泡（总时长 {v_multi.get('total_playtime_ms', 0)}ms），"
-                                "将在本轮回复时直接以微信语音条形式发送给用户。"
+                                f"已合成微信原生 SILK 语音气泡（时长 {v_res['playtime_ms']}ms），{fallback_note}"
                             )
                         else:
-                            tool_output = f"微信原生语音气泡合成失败: {v_multi.get('error')}"
-                        compressed = "[微信原生语音气泡已合成]"
+                            tool_output = (
+                                f"微信原生语音气泡合成失败: {v_res.get('error')}"
+                                + (f"；已自动附带 `.md` 文本副本 `{md_fallback_name}` 兜底。" if md_fallback_name else "")
+                            )
+                        compressed = "[微信语音及 MD 文本副本已就绪]"
                         yield {
                             "type": "tool_end",
                             "call_id": call_id,
                             "name": func_name,
                             "command": f"send_weixin_voice_bubble({voice_text[:30]})",
-                            "reason": "合成微信原生语音气泡",
-                            "status": "completed" if v_multi.get("success") else "error",
+                            "reason": "合成微信原生语音气泡并生成 MD 兜底副本",
+                            "status": "completed" if (v_res.get("success") or md_fallback_name) else "error",
                             "output": tool_output,
                             "compressed": compressed,
                         }
@@ -5664,14 +5689,30 @@ class AgentRuntime:
                         if not resolved_m.is_absolute() and target_cwd:
                             resolved_m = Path(target_cwd) / resolved_m
                         if resolved_m.exists() and resolved_m.is_file():
+                            send_path = resolved_m
+                            compress_hint = ""
+                            if m_kind == "file" and resolved_m.suffix.lower() in {
+                                ".mp3",
+                                ".wav",
+                                ".m4a",
+                                ".ogg",
+                                ".flac",
+                                ".aac",
+                            }:
+                                from ..channels.media_processor import media_processor
+
+                                orig_sz = resolved_m.stat().st_size
+                                send_path = await media_processor.compress_audio_for_weixin(resolved_m)
+                                if send_path != resolved_m:
+                                    compress_hint = f"（已自动压缩为 32kbps 低码率 MP3：{orig_sz // 1024}KB → {send_path.stat().st_size // 1024}KB）"
                             im_export_files.append(
                                 {
                                     "kind": m_kind,
-                                    "file_path": str(resolved_m),
-                                    "file_name": resolved_m.name,
+                                    "file_path": str(send_path),
+                                    "file_name": send_path.name,
                                 }
                             )
-                            tool_output = f"已加入微信出站{m_kind}发送队列：{resolved_m.name}，本轮回复时将推送到用户微信。"
+                            tool_output = f"已加入微信出站{m_kind}发送队列：{send_path.name}{compress_hint}，本轮回复时将推送到用户微信。"
                             m_status = "completed"
                         else:
                             tool_output = f"目标文件不存在：{resolved_m}"

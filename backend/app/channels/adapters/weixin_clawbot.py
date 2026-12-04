@@ -135,47 +135,46 @@ class WeixinClawbotAdapter(BaseChannelAdapter):
                     resp_data = resp.json()
                 except Exception:
                     resp_data = {}
-                if voices_payload:
-                    v_res_list = resp_data.get("voice_results") or []
-                    if resp_data.get("delivered_voices", 0) > 0:
-                        logger.info(f"[WeixinClawbot] 原生语音气泡投递成功: {v_res_list}")
-                    else:
-                        logger.warning(f"[WeixinClawbot] 原生语音气泡投递失败: status={resp.status_code}, detail={v_res_list or resp_data}")
-                if files_payload:
-                    f_res_list = resp_data.get("file_results") or []
-                    delivered_f = int(resp_data.get("delivered_files", 0) or 0)
-                    if delivered_f < len(files_payload):
-                        logger.warning(f"[WeixinClawbot] 文件投递失败: status={resp.status_code}, detail={f_res_list or resp_data}")
-                        failed_lines: list[str] = []
-                        for idx, f_item in enumerate(files_payload):
-                            f_res = f_res_list[idx] if idx < len(f_res_list) and isinstance(f_res_list[idx], dict) else {}
-                            if not f_res.get("ok"):
-                                fname = str(f_item.get("file_name") or f_item.get("file_path") or f"file_{idx + 1}")
-                                ferr = str(f_res.get("error") or f_res.get("body") or f"HTTP {resp.status_code}")[:120]
-                                failed_lines.append(f"- {fname}：{ferr}")
-                        if failed_lines:
-                            notice = "⚠️ 部分附件投递至微信失败（已自动重试 3 次）：\n" + "\n".join(failed_lines)
-                            try:
-                                await client.post(
-                                    f"{bridge_url}/send",
-                                    headers=req_headers,
-                                    json={
-                                        "endpoint_token": inbound.endpoint_token,
-                                        "to_wxid": inbound.reply_context.get("to_wxid") or inbound.sender_id,
-                                        "chat_id": inbound.reply_context.get("chat_id") or inbound.chat_id,
-                                        "chunks": [notice],
-                                    },
-                                )
-                            except Exception:
-                                pass
-                if images_payload:
-                    i_res_list = resp_data.get("image_results") or []
-                    if resp_data.get("delivered_images", 0) == 0:
-                        logger.warning(f"[WeixinClawbot] 图片投递失败: status={resp.status_code}, detail={i_res_list or resp_data}")
-                if videos_payload:
-                    vd_res_list = resp_data.get("video_results") or []
-                    if resp_data.get("delivered_videos", 0) == 0:
-                        logger.warning(f"[WeixinClawbot] 视频投递失败: status={resp.status_code}, detail={vd_res_list or resp_data}")
+                failed_lines: list[str] = []
+                media_groups = (
+                    ("语音", voices_payload, resp_data.get("voice_results") or [], int(resp_data.get("delivered_voices", 0) or 0)),
+                    ("文件", files_payload, resp_data.get("file_results") or [], int(resp_data.get("delivered_files", 0) or 0)),
+                    ("图片", images_payload, resp_data.get("image_results") or [], int(resp_data.get("delivered_images", 0) or 0)),
+                    ("视频", videos_payload, resp_data.get("video_results") or [], int(resp_data.get("delivered_videos", 0) or 0)),
+                )
+                for label, sent_items, res_list, delivered_cnt in media_groups:
+                    if not sent_items:
+                        continue
+                    if delivered_cnt >= len(sent_items):
+                        if label == "语音":
+                            logger.info(f"[WeixinClawbot] 原生语音气泡投递成功: {res_list}")
+                        continue
+                    logger.warning(
+                        f"[WeixinClawbot] {label}投递失败: status={resp.status_code}, detail={res_list or resp_data}"
+                    )
+                    for idx, m_item in enumerate(sent_items):
+                        m_res = res_list[idx] if idx < len(res_list) and isinstance(res_list[idx], dict) else {}
+                        if not m_res.get("ok"):
+                            mname = str(
+                                m_item.get("file_name") or m_item.get("file_path") or f"{label}_{idx + 1}"
+                            )
+                            merr = str(m_res.get("error") or m_res.get("body") or f"HTTP {resp.status_code}")[:120]
+                            failed_lines.append(f"- [{label}] {mname}：{merr}")
+                if failed_lines:
+                    notice = "⚠️ 部分媒体附件投递至微信失败：\n" + "\n".join(failed_lines)
+                    try:
+                        await client.post(
+                            f"{bridge_url}/send",
+                            headers=req_headers,
+                            json={
+                                "endpoint_token": inbound.endpoint_token,
+                                "to_wxid": inbound.reply_context.get("to_wxid") or inbound.sender_id,
+                                "chat_id": inbound.reply_context.get("chat_id") or inbound.chat_id,
+                                "chunks": [notice],
+                            },
+                        )
+                    except Exception:
+                        pass
                 return {
                     "pushed": resp.status_code < 400,
                     "status_code": resp.status_code,

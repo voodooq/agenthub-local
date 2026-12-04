@@ -21,6 +21,7 @@ from ...core.proxy_helper import build_master_httpx_kwargs, strip_proxy_from_htt
 from ...repository.edge_repository import EdgeRepository
 from ...repository.master_repository import bump_semver_patch, compare_semver, max_semver
 from ...schema.master_edge_schema import (
+    ConfirmLocalRunbookRequest,
     EdgeCapabilityFeedbackRequest,
     LocalCapSubscribeRequest,
     LocalConnectMasterRequest,
@@ -716,21 +717,22 @@ async def execute_local_managed_runbook(cap_id: str, payload: dict[str, Any] | N
 
 
 @router.post("/runbooks/{cap_id}/confirm")
-async def confirm_local_managed_runbook(cap_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Web UI 对变更类（mutation）Runbook 提交 60 秒 6 位一次性确认码。"""
+async def confirm_local_managed_runbook(
+    cap_id: str,
+    payload: ConfirmLocalRunbookRequest,
+) -> dict[str, Any]:
+    """Web UI 对变更类（mutation）Runbook 提交 60 秒 6 位一次性确认码（强绑定 cap_id）。"""
     from ...service.edge.runbook_runner import runbook_runner
 
     eval_res = await edge_policy_guard.evaluate_edge_runtime_gate()
     if not eval_res.connected or not eval_res.valid:
         raise HTTPException(status_code=403, detail=eval_res.lock_reason or "EDGE_GATE_LOCKED")
 
-    raw_code = str((payload or {}).get("code") or "").strip() if isinstance(payload, dict) else ""
-    if not raw_code:
-        raise HTTPException(status_code=400, detail="CONFIRM_CODE_REQUIRED")
     res = await runbook_runner.resolve_ssh_confirmation_reply(
         sender_id="local_web",
         link_id="web_ui",
-        text=f"确认 {raw_code}",
+        text=f"确认 {payload.code}",
+        expected_cap_id=cap_id,
     )
     if not res.get("handled"):
         raise HTTPException(status_code=400, detail="CONFIRM_CODE_INVALID_OR_EXPIRED")

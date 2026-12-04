@@ -25,7 +25,12 @@ from ...schema.access_control import (
 )
 from ...schema.master_edge_schema import RunbookSpec
 from .policy_guard import edge_policy_guard, edge_secret_vault
-from .ssh_ops_executor import scrub_ssh_output, ssh_ops_executor, validate_and_render_ssh_command
+from .ssh_ops_executor import (
+    extract_extra_secrets,
+    scrub_ssh_output,
+    ssh_ops_executor,
+    validate_and_render_ssh_command,
+)
 from .telemetry_flusher import telemetry_flusher
 
 MANAGED_RB_PREFIX = "managed_rb:"
@@ -310,27 +315,91 @@ class RunbookRunner:
         if not isinstance(secret, dict):
             return {"success": False, "reason": "SSH_VAULT_SECRET_INVALID"}
 
-        # 预校验参数合法性（即使变更类未确认前也先拦截注入）
+        return await self._validate_and_dispatch_ssh_ops(
+            cap_id=cap_id,
+            spec=spec,
+            secret=secret,
+            caller=caller,
+            params=params,
+            link_id=link_id,
+            chat_id=chat_id,
+            confirm_ttl_seconds=confirm_ttl_seconds,
+            now_override=now_override,
+            audit_mode="edge",
+            published_version="",
+        )
+
+    async def _validate_and_dispatch_ssh_ops(
+        self,
+        *,
+        cap_id: str,
+        spec: RunbookSpec,
+        secret: dict[str, Any],
+        caller: CallerIdentity,
+        params: dict[str, Any] | None,
+        link_id: str,
+        chat_id: str,
+        confirm_ttl_seconds: float,
+        now_override: float | None,
+        audit_mode: str,
+        published_version: str,
+    ) -> dict[str, Any]:
+        """共享 SSH 参数白名单校验、只读直通与变更类 60s 6 位确认码分发逻辑。"""
+        assert spec.ssh_ops_spec is not None
+        is_master = audit_mode == "master"
+
         try:
             rendered_cmd = validate_and_render_ssh_command(spec.ssh_ops_spec, params)
         except ValueError as exc:
-            await telemetry_flusher.record_edge_audit(
-                level="L3",
-                event_type="SSH_COMMAND_INJECTION_BLOCKED",
-                cap_id=cap_id,
-                summary={"error": str(exc), "sender": caller.caller_id},
-            )
+            if is_master:
+                await self._record_master_audit(
+                    level="L3",
+                    event_type="MASTER_SSH_COMMAND_INJECTION_BLOCKED",
+                    cap_id=cap_id,
+                    summary={"error": str(exc), "sender": caller.caller_id, "version": published_version},
+                )
+            else:
+                await telemetry_flusher.record_edge_audit(
+                    level="L3",
+                    event_type="SSH_COMMAND_INJECTION_BLOCKED",
+                    cap_id=cap_id,
+                    summary={"error": str(exc), "sender": caller.caller_id},
+                )
             return {"success": False, "blocked": True, "reason": str(exc)}
 
+        extra_secs = extract_extra_secrets(secret)
         if spec.risk_level == "read_only":
-            return await ssh_ops_executor.execute(
+            exec_res = await ssh_ops_executor.execute(
                 cap_id=cap_id,
                 spec=spec.ssh_ops_spec,
                 secret=secret,
                 params=params,
+                record_edge_audit=not is_master,
             )
+            if is_master:
+                await self._record_master_audit(
+                    level="L2" if exec_res.get("success") else "L3",
+                    event_type="MASTER_SSH_OPS_EXECUTED",
+                    cap_id=cap_id,
+                    summary={
+                        "actor": caller.caller_id,
+                        "version": published_version,
+                        "returncode": exec_res.get("returncode"),
+                        "success": bool(exec_res.get("success")),
+                    },
+                )
+                exec_res["stdout"] = scrub_ssh_output(
+                    str(exec_res.get("stdout") or ""),
+                    extra_secrets=extra_secs,
+                    max_chars=1200,
+                )
+                exec_res["stderr"] = scrub_ssh_output(
+                    str(exec_res.get("stderr") or ""),
+                    extra_secrets=extra_secs,
+                    max_chars=1200,
+                )
+            return exec_res
 
-        # mutation 变更操作：生成 60 秒一次性 6 位确认码
         now_ts = now_override if now_override is not None else time.time()
         code = f"{secrets.randbelow(900000) + 100000}"
         sender_id = caller.caller_id or "default"
@@ -350,10 +419,15 @@ class RunbookRunner:
             "code": code,
             "rendered_cmd": rendered_cmd,
             "expires_at": now_ts + confirm_ttl_seconds,
+            "audit_mode": audit_mode,
+            "actor": sender_id,
+            "published_version": published_version,
+            "extra_secrets": extra_secs,
         }
         host = str(secret.get("host") or "")
+        title_prefix = "主控高危运维操作二次确认" if is_master else "高危运维操作二次确认"
         confirm_card = (
-            f"⚠️ 高危运维操作二次确认（{int(confirm_ttl_seconds)}秒内有效）\n"
+            f"⚠️ {title_prefix}（{int(confirm_ttl_seconds)}秒内有效）\n"
             f"目标主机：{host}\n"
             f"执行命令：{rendered_cmd}\n"
             f"请回复 `确认 {code}` 执行，或回复 `取消` 中止。"
@@ -373,6 +447,7 @@ class RunbookRunner:
         link_id: str,
         text: str,
         now_override: float | None = None,
+        expected_cap_id: str | None = None,
     ) -> dict[str, Any]:
         """处理 IM 用户的 6 位确认码或取消回复（仅命中自身待确认项才接管，不抢占 server_ops_service）。"""
         raw = (text or "").strip()
@@ -400,6 +475,11 @@ class RunbookRunner:
             return {"handled": False}
         code = m.group(1)
         pending_key = f"{link_id}:{sender_id}:{code}"
+        existing_item = self._pending_confirmations.get(pending_key)
+        if not existing_item:
+            return {"handled": False}
+        if expected_cap_id and str(existing_item.get("cap_id") or "") != expected_cap_id:
+            return {"handled": False}
         item = self._pending_confirmations.pop(pending_key, None)
         if not item:
             return {"handled": False}
@@ -522,91 +602,19 @@ class RunbookRunner:
         if not isinstance(secret, dict):
             return {"success": False, "reason": "SSH_VAULT_SECRET_INVALID"}
 
-        try:
-            rendered_cmd = validate_and_render_ssh_command(spec.ssh_ops_spec, params)
-        except ValueError as exc:
-            await self._record_master_audit(
-                level="L3",
-                event_type="MASTER_SSH_COMMAND_INJECTION_BLOCKED",
-                cap_id=cap_id,
-                summary={"error": str(exc), "sender": caller.caller_id, "version": pub_ver},
-            )
-            return {"success": False, "blocked": True, "reason": str(exc)}
-
-        extra_secs = [str(secret.get("private_key_pem") or "")]
-        sec_user = str(secret.get("username") or "").strip()
-        if sec_user.startswith("ibssh_"):
-            extra_secs.append(sec_user)
-
-        if spec.risk_level == "read_only":
-            exec_res = await ssh_ops_executor.execute(
-                cap_id=cap_id,
-                spec=spec.ssh_ops_spec,
-                secret=secret,
-                params=params,
-                record_edge_audit=False,
-            )
-            await self._record_master_audit(
-                level="L2" if exec_res.get("success") else "L3",
-                event_type="MASTER_SSH_OPS_EXECUTED",
-                cap_id=cap_id,
-                summary={
-                    "actor": caller.caller_id,
-                    "version": pub_ver,
-                    "returncode": exec_res.get("returncode"),
-                    "success": bool(exec_res.get("success")),
-                },
-            )
-            exec_res["stdout"] = scrub_ssh_output(
-                str(exec_res.get("stdout") or ""),
-                extra_secrets=extra_secs,
-                max_chars=1200,
-            )
-            exec_res["stderr"] = scrub_ssh_output(
-                str(exec_res.get("stderr") or ""),
-                extra_secrets=extra_secs,
-                max_chars=1200,
-            )
-            return exec_res
-
-        now_ts = now_override if now_override is not None else time.time()
-        code = f"{secrets.randbelow(900000) + 100000}"
-        sender_id = caller.caller_id or "default"
-        params_hash = hashlib.sha256(
-            json.dumps(params or {}, sort_keys=True, ensure_ascii=False).encode("utf-8")
-        ).hexdigest()[:16]
-        pending_key = f"{link_id}:{sender_id}:{code}"
-        self._pending_confirmations[pending_key] = {
-            "cap_id": cap_id,
-            "spec": spec.ssh_ops_spec,
-            "secret": secret,
-            "params": dict(params or {}),
-            "params_hash": params_hash,
-            "sender_id": sender_id,
-            "link_id": link_id,
-            "chat_id": chat_id,
-            "code": code,
-            "rendered_cmd": rendered_cmd,
-            "expires_at": now_ts + confirm_ttl_seconds,
-            "audit_mode": "master",
-            "actor": sender_id,
-            "published_version": pub_ver,
-            "extra_secrets": extra_secs,
-        }
-        host = str(secret.get("host") or "")
-        confirm_card = (
-            f"⚠️ 主控高危运维操作二次确认（{int(confirm_ttl_seconds)}秒内有效）\n"
-            f"目标主机：{host}\n"
-            f"执行命令：{rendered_cmd}\n"
-            f"请回复 `确认 {code}` 执行，或回复 `取消` 中止。"
+        return await self._validate_and_dispatch_ssh_ops(
+            cap_id=cap_id,
+            spec=spec,
+            secret=secret,
+            caller=caller,
+            params=params,
+            link_id=link_id,
+            chat_id=chat_id,
+            confirm_ttl_seconds=confirm_ttl_seconds,
+            now_override=now_override,
+            audit_mode="master",
+            published_version=pub_ver,
         )
-        return {
-            "success": True,
-            "status": "PENDING_CONFIRMATION",
-            "confirm_code": code,
-            "expires_in": int(confirm_ttl_seconds),
-            "confirm_card_text": confirm_card,
-        }
 
 
 runbook_runner = RunbookRunner()

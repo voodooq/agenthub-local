@@ -10,15 +10,10 @@ import {
   Copy,
   KeyRound,
   Loader2,
-  Pencil,
-  Play,
   Plus,
   RefreshCw,
   Rocket,
-  ShieldAlert,
   Terminal,
-  Trash2,
-  X,
 } from 'lucide-react';
 import { apiFetch } from '@/utils/apiClient';
 import {
@@ -28,13 +23,13 @@ import {
   PARAM_PATTERN_PRESETS,
   parseJsonObject,
   parseSshConnectString,
-  parseTestIssues,
-  renderCommandPreview,
   RunbookCapabilityItem,
   RunbookSpec,
   SSH_CMD_PRESETS,
   SshCmdPreset,
 } from './runbook-utils';
+import { RunbookListSection } from './RunbookListSection';
+import { RunbookTestExecuteDrawer } from './RunbookTestExecuteDrawer';
 
 interface RunbookOpsPanelProps {
   capabilities?: RunbookCapabilityItem[];
@@ -44,17 +39,6 @@ interface RunbookOpsPanelProps {
 interface ParamDraftConfig {
   pattern: string;
   description: string;
-}
-
-interface TestExecResult {
-  success: boolean;
-  blocked?: boolean;
-  version?: string;
-  risk_level?: string;
-  returncode?: number;
-  stdout?: string;
-  stderr?: string;
-  error?: string;
 }
 
 /**
@@ -101,7 +85,6 @@ export function RunbookOpsPanel({ capabilities: propCapabilities, onUpdated }: R
   const [generatingKey, setGeneratingKey] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [busyActionKey, setBusyActionKey] = useState('');
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState('');
 
   const [statusMsg, setStatusMsg] = useState('');
@@ -109,13 +92,8 @@ export function RunbookOpsPanel({ capabilities: propCapabilities, onUpdated }: R
   const [createdCapId, setCreatedCapId] = useState('');
   const [createdVersion, setCreatedVersion] = useState('1.0.0');
 
-  // 管理员试跑面板状态
+  // 管理员试跑面板目标
   const [testExecTarget, setTestExecTarget] = useState<RunbookCapabilityItem | null>(null);
-  const [testExecVersion, setTestExecVersion] = useState('');
-  const [testExecParams, setTestExecParams] = useState<Record<string, string>>({});
-  const [testExecRunning, setTestExecRunning] = useState(false);
-  const [testExecConfirmPending, setTestExecConfirmPending] = useState(false);
-  const [testExecResult, setTestExecResult] = useState<TestExecResult | null>(null);
 
   const loadSelfCapabilities = useCallback(async () => {
     try {
@@ -539,7 +517,6 @@ export function RunbookOpsPanel({ capabilities: propCapabilities, onUpdated }: R
         setBanner(`删除失败：${String(json?.detail || res.statusText)}`, true);
         return;
       }
-      setConfirmDeleteId(null);
       if (testExecTarget?.cap_id === capId) setTestExecTarget(null);
       setBanner(`已彻底删除运维剧本 ${capId}`);
       refreshAll();
@@ -547,78 +524,6 @@ export function RunbookOpsPanel({ capabilities: propCapabilities, onUpdated }: R
       setBanner(`删除异常：${err instanceof Error ? err.message : String(err)}`, true);
     } finally {
       setBusyActionKey('');
-    }
-  };
-
-  const openTestExecutePanel = (cap: RunbookCapabilityItem) => {
-    const defaultVer =
-      cap.published_version || cap.latest_draft_version || cap.versions?.[0]?.version || '1.0.0';
-    const verObj = (cap.versions || []).find((v) => v.version === defaultVer) || cap.versions?.[0];
-    const spec = parseJsonObject<RunbookSpec>(verObj?.sanitized_meta_json);
-    const initParams: Record<string, string> = {};
-    const phs = extractPlaceholders(spec?.ssh_ops_spec?.command_template || '');
-    for (const ph of phs) {
-      initParams[ph] = '';
-    }
-    setTestExecTarget(cap);
-    setTestExecVersion(defaultVer);
-    setTestExecParams(initParams);
-    setTestExecConfirmPending(false);
-    setTestExecResult(null);
-  };
-
-  const activeTestExecSpec = useMemo(() => {
-    if (!testExecTarget) return null;
-    const verObj =
-      (testExecTarget.versions || []).find((v) => v.version === testExecVersion) ||
-      testExecTarget.versions?.[0];
-    return {
-      verObj,
-      spec: parseJsonObject<RunbookSpec>(verObj?.sanitized_meta_json),
-    };
-  }, [testExecTarget, testExecVersion]);
-
-  const handleRunMasterTestExecute = async (confirmedMutation: boolean) => {
-    if (!testExecTarget || !activeTestExecSpec?.spec?.ssh_ops_spec) return;
-    const isMut = activeTestExecSpec.spec.risk_level === 'mutation';
-    if (isMut && !confirmedMutation) {
-      setTestExecConfirmPending(true);
-      return;
-    }
-
-    setTestExecRunning(true);
-    setTestExecResult(null);
-    try {
-      const res = await apiFetch(
-        `/api/v1/master/admin/capabilities/${testExecTarget.cap_id}/runbook/test-execute`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            version: testExecVersion,
-            params: testExecParams,
-          }),
-        }
-      );
-      const json = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setTestExecResult({
-          success: false,
-          blocked: true,
-          error: String(json?.detail || res.statusText),
-        });
-        return;
-      }
-      setTestExecConfirmPending(false);
-      setTestExecResult(json?.data as TestExecResult);
-      refreshAll();
-    } catch (err) {
-      setTestExecResult({
-        success: false,
-        error: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      setTestExecRunning(false);
     }
   };
 
@@ -687,354 +592,27 @@ export function RunbookOpsPanel({ capabilities: propCapabilities, onUpdated }: R
         )}
 
         {/* 已保存的 Runbook 列表 */}
-        <div className="mt-4 space-y-2.5">
-          <div className="flex items-center justify-between">
-            <span className="font-semibold text-zinc-800 dark:text-zinc-200">
-              已保存的托管运维剧本（{runbooks.length}）
-            </span>
-            {propCapabilities === undefined && (
-              <button
-                type="button"
-                onClick={loadSelfCapabilities}
-                className="inline-flex items-center gap-1 text-[11px] text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
-              >
-                <RefreshCw className="h-3 w-3" />
-                <span>刷新列表</span>
-              </button>
-            )}
-          </div>
-
-          {runbooks.length === 0 ? (
-            <div className="rounded-lg border border-dashed border-zinc-300 p-4 text-center text-zinc-500 dark:border-zinc-700">
-              暂无已保存的 Runbook 运维剧本，请使用下方配置向导创建第一条。
-            </div>
-          ) : (
-            <div className="space-y-2.5">
-              {runbooks.map((rb) => {
-                const pubVer = rb.published_version;
-                const latestDraft = rb.latest_draft_version;
-                const activeVerObj =
-                  (rb.versions || []).find((v) => v.version === latestDraft) ||
-                  (rb.versions || []).find((v) => v.version === pubVer) ||
-                  rb.versions?.[0];
-                const spec = parseJsonObject<RunbookSpec>(activeVerObj?.sanitized_meta_json);
-                const tpl = spec?.ssh_ops_spec?.command_template || '';
-                const phs = extractPlaceholders(tpl);
-                const issues = parseTestIssues(activeVerObj?.test_report_json);
-                const hasUnpublishedVer = Boolean(
-                  activeVerObj && activeVerObj.status !== 'PUBLISHED'
-                );
-                const sampleArgs = phs.map((p) => `${p}=示例值`).join(' ');
-                const imCmd = `/runbook ${rb.cap_id}${sampleArgs ? ` ${sampleArgs}` : ''}`;
-                const vault = rb.vault_summary;
-
-                return (
-                  <div
-                    key={rb.cap_id}
-                    className="rounded-xl border border-zinc-200 bg-zinc-50/70 p-3 dark:border-zinc-800 dark:bg-zinc-950/70"
-                  >
-                    <div className="flex flex-wrap items-start justify-between gap-2">
-                      <div className="space-y-1">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                            {rb.name}
-                          </span>
-                          <span className="rounded border border-zinc-300 px-1.5 py-0.5 font-mono text-[10px] dark:border-zinc-700">
-                            {rb.cap_id}
-                          </span>
-                          <span
-                            className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                              spec?.risk_level === 'mutation'
-                                ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300'
-                                : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300'
-                            }`}
-                          >
-                            {spec?.risk_level === 'mutation' ? '高危变更 · 强制二次确认' : '只读巡检'}
-                          </span>
-                          <span className="rounded border border-zinc-300 px-1.5 py-0.5 font-mono text-[10px] dark:border-zinc-700">
-                            {pubVer ? `线上 v${pubVer}` : '尚未发布'}
-                            {latestDraft && latestDraft !== pubVer ? ` · 草稿 v${latestDraft}` : ''}
-                          </span>
-                        </div>
-
-                        {vault?.has_secret && vault.host && (
-                          <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-zinc-600 dark:text-zinc-400">
-                            <span>
-                              目标：{vault.username}@{vault.host}:{vault.port || 22}
-                            </span>
-                            {vault.auth_mode === 'token_gateway' && (
-                              <span className="rounded bg-sky-500/15 px-1.5 py-0.5 font-sans text-[10px] text-sky-600 dark:text-sky-300">
-                                Token 无私钥网关
-                              </span>
-                            )}
-                            {vault.host_key_fingerprint && (
-                              <span className="text-[10px] opacity-80">
-                                指纹 {vault.host_key_fingerprint}
-                              </span>
-                            )}
-                          </div>
-                        )}
-
-                        {tpl && (
-                          <div className="font-mono text-[11px] text-zinc-800 dark:text-zinc-200">
-                            命令模板：<code className="rounded bg-zinc-200/70 px-1.5 py-0.5 dark:bg-zinc-800">{tpl}</code>
-                            {phs.length > 0 && (
-                              <span className="ml-2 text-zinc-500">
-                                参数：{phs.join(', ')}
-                              </span>
-                            )}
-                          </div>
-                        )}
-
-                        {issues.length > 0 && (
-                          <div className="text-[11px] text-rose-500">
-                            最近 Test Gate 拦截：{issues.join('；')}
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {spec?.runbook_kind === 'ssh_ops' && (
-                          <button
-                            type="button"
-                            onClick={() => openTestExecutePanel(rb)}
-                            className="inline-flex items-center gap-1 rounded-lg bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900"
-                          >
-                            <Play className="h-3 w-3" />
-                            <span>测试 / 运行</span>
-                          </button>
-                        )}
-                        {spec?.runbook_kind === 'ssh_ops' && (
-                          <button
-                            type="button"
-                            onClick={() => handleCopyText(`im:${rb.cap_id}`, imCmd)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-zinc-300 px-2 py-1 text-[11px] hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
-                            title={`复制微信指令：${imCmd}`}
-                          >
-                            {copiedKey === `im:${rb.cap_id}` ? (
-                              <Check className="h-3 w-3 text-emerald-500" />
-                            ) : (
-                              <Copy className="h-3 w-3" />
-                            )}
-                            <span>复制 IM 指令</span>
-                          </button>
-                        )}
-                        {hasUnpublishedVer && activeVerObj && (
-                          <button
-                            type="button"
-                            disabled={busyActionKey === `pub:${rb.cap_id}:${activeVerObj.version}`}
-                            onClick={() => handleTestAndPublish(rb.cap_id, activeVerObj.version)}
-                            className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-500 disabled:opacity-60"
-                          >
-                            {busyActionKey === `pub:${rb.cap_id}:${activeVerObj.version}` ? (
-                              <Loader2 className="h-3 w-3 animate-spin" />
-                            ) : (
-                              <Rocket className="h-3 w-3" />
-                            )}
-                            <span>Test Gate 并发布 v{activeVerObj.version}</span>
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => startReviseRunbook(rb)}
-                          className="inline-flex items-center gap-1 rounded-lg border border-zinc-300 px-2 py-1 text-[11px] hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
-                          title="基于此剧本修订命令或参数生成新版本（默认沿用原保险箱加密凭据）"
-                        >
-                          <Pencil className="h-3 w-3" />
-                          <span>修订新版</span>
-                        </button>
-                        {confirmDeleteId === rb.cap_id ? (
-                          <span className="inline-flex items-center gap-1">
-                            <button
-                              type="button"
-                              disabled={busyActionKey === `del:${rb.cap_id}`}
-                              onClick={() => handleDeleteRunbook(rb.cap_id)}
-                              className="rounded-lg bg-rose-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-rose-500"
-                            >
-                              确认删除
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteId(null)}
-                              className="rounded-lg border border-zinc-300 px-2 py-1 text-[11px] dark:border-zinc-700"
-                            >
-                              取消
-                            </button>
-                          </span>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteId(rb.cap_id)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 px-2 py-1 text-[11px] text-rose-500 hover:bg-rose-500/10"
-                          >
-                            <Trash2 className="h-3 w-3" />
-                            <span>删除</span>
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
+        <RunbookListSection
+          runbooks={runbooks}
+          showRefreshButton={propCapabilities === undefined}
+          busyActionKey={busyActionKey}
+          copiedKey={copiedKey}
+          onRefresh={loadSelfCapabilities}
+          onOpenTestExecute={setTestExecTarget}
+          onCopyText={handleCopyText}
+          onTestAndPublish={handleTestAndPublish}
+          onRevise={startReviseRunbook}
+          onDelete={handleDeleteRunbook}
+        />
       </div>
 
       {/* 管理员在线试跑抽屉 */}
-      {testExecTarget && activeTestExecSpec?.spec?.ssh_ops_spec && (
-        <div className="rounded-xl border border-sky-500/40 bg-white p-4 dark:bg-zinc-900 space-y-3">
-          <div className="flex items-center justify-between border-b border-zinc-200 pb-2 dark:border-zinc-800">
-            <div className="flex items-center gap-2">
-              <Play className="h-4 w-4 text-sky-600 dark:text-sky-400" />
-              <span className="text-sm font-semibold">
-                在线试跑：{testExecTarget.name} ({testExecTarget.cap_id})
-              </span>
-            </div>
-            <button
-              type="button"
-              onClick={() => setTestExecTarget(null)}
-              className="rounded p-1 text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
-
-          <div className="grid grid-cols-1 gap-2 md:grid-cols-3">
-            <label className="space-y-1">
-              <span className="text-[11px] text-zinc-500">试跑版本</span>
-              <select
-                value={testExecVersion}
-                onChange={(e) => {
-                  setTestExecVersion(e.target.value);
-                  setTestExecConfirmPending(false);
-                }}
-                className="w-full rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 font-mono dark:border-zinc-700 dark:bg-zinc-950"
-              >
-                {(testExecTarget.versions || []).map((v) => (
-                  <option key={v.version} value={v.version}>
-                    v{v.version} ({v.status}
-                    {v.test_passed ? ' · Test通过' : ' · 试跑前将自动过Test Gate'})
-                  </option>
-                ))}
-              </select>
-            </label>
-            {extractPlaceholders(activeTestExecSpec.spec.ssh_ops_spec.command_template).map((pKey) => (
-              <label key={pKey} className="space-y-1">
-                <span className="text-[11px] text-zinc-500 font-mono">
-                  参数 {pKey}
-                  {activeTestExecSpec.spec?.ssh_ops_spec?.params_schema?.[pKey]?.description
-                    ? `（${activeTestExecSpec.spec.ssh_ops_spec.params_schema[pKey].description}）`
-                    : ''}
-                </span>
-                <input
-                  value={testExecParams[pKey] || ''}
-                  onChange={(e) => {
-                    setTestExecParams((prev) => ({ ...prev, [pKey]: e.target.value }));
-                    setTestExecConfirmPending(false);
-                  }}
-                  placeholder={`输入 ${pKey}`}
-                  className="w-full rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 font-mono dark:border-zinc-700 dark:bg-zinc-950"
-                />
-              </label>
-            ))}
-          </div>
-
-          <div className="rounded-lg border border-zinc-200 bg-zinc-50 p-2.5 font-mono text-[11px] dark:border-zinc-800 dark:bg-zinc-950">
-            渲染命令预览：
-            <span className="ml-1.5 text-emerald-600 dark:text-emerald-400">
-              {renderCommandPreview(
-                activeTestExecSpec.spec.ssh_ops_spec.command_template,
-                testExecParams
-              )}
-            </span>
-          </div>
-
-          {activeTestExecSpec.verObj?.status === 'DRAFT' && (
-            <div className="text-[11px] text-amber-600 dark:text-amber-300">
-              当前所选为 DRAFT 草稿版：点击运行后服务端会先强制执行 Test Gate 静态参数与正则安全校验，通过后才建立 SSH 连接。
-            </div>
-          )}
-
-          {testExecConfirmPending ? (
-            <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 space-y-2">
-              <div className="flex items-center gap-1.5 font-semibold text-amber-700 dark:text-amber-300">
-                <ShieldAlert className="h-4 w-4" />
-                <span>高危变更命令二次确认</span>
-              </div>
-              <div className="text-[11px]">
-                即将向目标机器 {testExecTarget.vault_summary?.host || '受控主机'} 发送变更指令：
-                <code className="ml-1 rounded bg-black/10 px-1.5 py-0.5 font-mono dark:bg-white/10">
-                  {renderCommandPreview(
-                    activeTestExecSpec.spec.ssh_ops_spec.command_template,
-                    testExecParams
-                  )}
-                </code>
-              </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={testExecRunning}
-                  onClick={() => handleRunMasterTestExecute(true)}
-                  className="rounded-lg bg-rose-600 px-3 py-1.5 font-medium text-white hover:bg-rose-500 disabled:opacity-60"
-                >
-                  {testExecRunning ? '正在执行...' : '确认执行此变更命令'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setTestExecConfirmPending(false)}
-                  className="rounded-lg border border-zinc-300 px-3 py-1.5 dark:border-zinc-700"
-                >
-                  取消
-                </button>
-              </div>
-            </div>
-          ) : (
-            <button
-              type="button"
-              disabled={testExecRunning}
-              onClick={() => handleRunMasterTestExecute(false)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-1.5 font-medium text-white hover:bg-sky-500 disabled:opacity-60"
-            >
-              {testExecRunning ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Play className="h-3.5 w-3.5" />
-              )}
-              <span>
-                {activeTestExecSpec.spec.risk_level === 'mutation'
-                  ? '预览并确认执行变更命令'
-                  : '立即试跑校验'}
-              </span>
-            </button>
-          )}
-
-          {testExecResult && (
-            <div
-              className={`rounded-lg border p-3 font-mono text-[11px] space-y-1.5 ${
-                testExecResult.success
-                  ? 'border-emerald-500/40 bg-emerald-500/10'
-                  : 'border-rose-500/40 bg-rose-500/10'
-              }`}
-            >
-              <div className="font-sans font-semibold">
-                {testExecResult.success
-                  ? `✅ 执行成功（退出码 ${testExecResult.returncode ?? 0}）`
-                  : `⛔ 执行失败 / 被拦截：${testExecResult.error || `退出码 ${testExecResult.returncode ?? -1}`}`}
-              </div>
-              {testExecResult.stdout && (
-                <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded bg-black/5 p-2 dark:bg-black/30">
-                  {testExecResult.stdout}
-                </pre>
-              )}
-              {testExecResult.stderr && (
-                <pre className="max-h-36 overflow-auto whitespace-pre-wrap rounded bg-rose-500/10 p-2 text-rose-600 dark:text-rose-300">
-                  {testExecResult.stderr}
-                </pre>
-              )}
-            </div>
-          )}
-        </div>
+      {testExecTarget && (
+        <RunbookTestExecuteDrawer
+          target={testExecTarget}
+          onClose={() => setTestExecTarget(null)}
+          onExecuted={refreshAll}
+        />
       )}
 
       {/* 新建 / 修订 Runbook 编排表单 */}

@@ -498,73 +498,55 @@ class MediaProcessor:
                     except Exception:
                         pass
 
-    @staticmethod
-    def split_voice_text_segments(
-        text: str,
-        *,
-        max_segment_chars: int = 240,
-        max_segments: int = 6,
-    ) -> list[str]:
-        """按句末标点与换行智能切分长语音文本，使每条原生 SILK 气泡保持在 55 秒以内。"""
-        raw = (text or "").strip()
-        if not raw:
-            return []
-        if len(raw) <= max_segment_chars:
-            return [raw]
-
-        import re
-
-        pieces = [p.strip() for p in re.split(r"(?<=[。！？!?\n；;])", raw) if p.strip()]
-        segments: list[str] = []
-        buf = ""
-        for piece in pieces:
-            if len(piece) > max_segment_chars:
-                if buf:
-                    segments.append(buf)
-                    buf = ""
-                for idx in range(0, len(piece), max_segment_chars):
-                    segments.append(piece[idx : idx + max_segment_chars].strip())
-                continue
-            if buf and len(buf) + len(piece) > max_segment_chars:
-                segments.append(buf)
-                buf = piece
-            else:
-                buf = f"{buf}{piece}" if buf else piece
-        if buf:
-            segments.append(buf)
-        return [s for s in segments if s][:max_segments]
-
-    async def synthesize_weixin_silk_voice_segments(
+    async def compress_audio_for_weixin(
         self,
-        text: str,
+        file_path: Path,
         *,
-        voice: str = "zh-CN-XiaoxiaoNeural",
-        max_segment_chars: int = 240,
-        max_segments: int = 6,
-    ) -> dict[str, Any]:
-        """将长文本分段合成为多条微信原生 SILK v3 语音气泡，规避大体积 MP3 跨海上传失败。"""
-        segs = self.split_voice_text_segments(
-            text,
-            max_segment_chars=max_segment_chars,
-            max_segments=max_segments,
-        )
-        if not segs:
-            return {"success": False, "error": "语音文本不能为空", "segments": []}
-        items: list[dict[str, Any]] = []
-        total_ms = 0
-        for seg_text in segs:
-            res = await self.synthesize_weixin_silk_voice(seg_text, voice=voice)
-            if not res.get("success"):
-                if not items:
-                    return {"success": False, "error": str(res.get("error") or "合成失败"), "segments": []}
-                break
-            items.append(res)
-            total_ms += int(res.get("playtime_ms") or 0)
-        return {
-            "success": len(items) > 0,
-            "segments": items,
-            "total_playtime_ms": total_ms,
-        }
+        max_bytes: int = 512 * 1024,
+    ) -> Path:
+        """大体积音频自动转码为 32kbps 单声道 MP3，规避微信跨海 CDN 500 与超时。"""
+        audio_exts = {".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac"}
+        if not file_path.is_file() or file_path.suffix.lower() not in audio_exts:
+            return file_path
+        orig_size = file_path.stat().st_size
+        if orig_size <= max_bytes:
+            return file_path
+
+        out_path = self.get_cache_dir() / f"{file_path.stem}_32k_{uuid.uuid4().hex[:6]}.mp3"
+
+        def _transcode_sync() -> bool:
+            cmd = [
+                "ffmpeg",
+                "-y",
+                "-i",
+                str(file_path),
+                "-ac",
+                "1",
+                "-ar",
+                "22050",
+                "-b:a",
+                "32k",
+                str(out_path),
+            ]
+            proc = subprocess.run(cmd, capture_output=True, timeout=25)
+            return proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0
+
+        try:
+            ok = await asyncio.to_thread(_transcode_sync)
+            if ok and out_path.stat().st_size < orig_size:
+                logger.info(
+                    f"[MediaProcessor] 微信音频自动低码率压缩完成: {file_path.name} "
+                    f"{orig_size}B -> {out_path.stat().st_size}B"
+                )
+                return out_path
+        except Exception as err:
+            logger.debug(f"[MediaProcessor] 微信音频低码率压缩回退原文件: {err}")
+        if out_path.exists():
+            try:
+                out_path.unlink()
+            except OSError:
+                pass
+        return file_path
 
     # ────────────────────────── 4. 统一入站多模态处理 & 7天 GC ──────────────────────────
 
