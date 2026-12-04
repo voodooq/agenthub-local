@@ -490,7 +490,7 @@ class ChannelGateway:
                     "   - 当用户让你**查以前的聊天记录 / 核对以前说过的话**：主动调用 `search_im_chat_history` 查真实落库记录并准确作答；\n"
                     "   - 当用户让你**设置定时提醒 / 周期提醒**：必须主动调用 `create_im_reminder` 处理；\n"
                     "   - 当用户询问**实时天气 / 联网搜索资讯**：必须主动调用 `get_weather`、`web_search` 或 `web_fetch`；\n"
-                    "   - 当用户要求**用语音回复 / 发语音给我 / 念给我听**：调用 `send_weixin_voice_bubble(text=...)` 发送微信原生语音气泡；\n"
+                    "   - **语音与大音频投递提醒**：微信个人号客户端目前会静默拦截机器人发出的原生语音气泡（`voice_item`），因此不要仅依赖 `send_weixin_voice_bubble` 交付重要内容；当用户需要听读或保存长内容时，优先调用 `export_and_send_document(title=..., content=..., format='md')` 发送 `.md` 文档附件；若用户明确要求 `.mp3` 音频附件，应先转码为低码率单声道（如 32kbps、尽量控制在 500KB 以内）再调用 `send_weixin_media(file_path=..., media_type='file')` 发送，并同步附带 `.md` 文本副本兜底；\n"
                     "   - 当用户要求**发送本地图片、视频或文件到微信**：调用 `send_weixin_media(file_path=..., media_type='image'|'video'|'file')`；\n"
                     "   - **绘制中文图片/海报/图表/PDF 铁律**：生成 PDF/Word/MD 文档优先调用 `export_and_send_document`；Linux 容器内绘图必须显式指定中文字体 `/usr/share/fonts/truetype/wqy/wqy-microhei.ttc`；\n"
                     "   - 当用户询问你**能否听语音 / 语音识别 / 看图片**，或直接发送语音条/图片时：网关已为你接入微信语音自动转文字与图片识别能力（OCR + 视觉理解），请如实肯定并欢迎用户直接发语音条或图片给你，**严禁回复“目前还不能做语音识别”或“我只能处理文字对话”**！\n"
@@ -1126,23 +1126,27 @@ class ChannelGateway:
                         pk, pv = seg.split("=", 1)
                         params[pk.strip()] = pv.strip()
                 role_mode = normalize_agenthub_role(settings.agenthub_role)
-                if not edge_connected and role_mode in ("master", "hybrid"):
-                    rb_res = await runbook_runner.execute_master_ssh_ops_runbook(
-                        cap_id,
-                        caller=effective_caller,
-                        owner_mode=int(link.get("owner_mode") or 0) == 1,
-                        params=params,
-                        link_id=str(link["link_id"]),
-                        chat_id=inbound.chat_id,
-                    )
-                else:
-                    rb_res = await runbook_runner.execute_ssh_ops_runbook(
-                        cap_id,
-                        caller=effective_caller,
-                        params=params,
-                        link_id=str(link["link_id"]),
-                        chat_id=inbound.chat_id,
-                    )
+                try:
+                    if not edge_connected and role_mode in ("master", "hybrid"):
+                        rb_res = await runbook_runner.execute_master_ssh_ops_runbook(
+                            cap_id,
+                            caller=effective_caller,
+                            owner_mode=int(link.get("owner_mode") or 0) == 1,
+                            params=params,
+                            link_id=str(link["link_id"]),
+                            chat_id=inbound.chat_id,
+                        )
+                    else:
+                        rb_res = await runbook_runner.execute_ssh_ops_runbook(
+                            cap_id,
+                            caller=effective_caller,
+                            params=params,
+                            link_id=str(link["link_id"]),
+                            chat_id=inbound.chat_id,
+                        )
+                except Exception as rb_exc:
+                    logger.exception(f"[Gateway] /runbook 执行异常 cap={cap_id}: {rb_exc}")
+                    rb_res = {"success": False, "error": f"执行异常: {rb_exc}"}
                 if rb_res.get("status") == "PENDING_CONFIRMATION":
                     reply_text = str(rb_res.get("confirm_card_text") or "")
                 elif rb_res.get("success"):

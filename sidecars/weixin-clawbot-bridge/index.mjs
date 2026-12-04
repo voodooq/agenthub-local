@@ -488,70 +488,118 @@ async function sendIlinkTextMessage(toUserId, text) {
     method: 'POST',
     headers: buildIlinkHeaders(),
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(15_000),
   });
   const raw = await resp.text();
-  return { ok: resp.ok, status: resp.status, body: raw.slice(0, 200) };
+  let parsed = {};
+  try {
+    parsed = JSON.parse(raw || '{}');
+  } catch {
+    parsed = {};
+  }
+  const bizErr =
+    (parsed.ret !== undefined && Number(parsed.ret) !== 0) ||
+    (parsed.errcode !== undefined && Number(parsed.errcode) !== 0);
+  if (!resp.ok || bizErr) {
+    console.error(`[WeixinBridge] 发送文本失败 HTTP=${resp.status} body=${raw.slice(0, 240)}`);
+    return { ok: false, status: resp.status, body: raw.slice(0, 240) };
+  }
+  return { ok: true, status: resp.status, body: raw.slice(0, 200) };
 }
 
 async function uploadEncryptedBufferToIlinkCdn(toUserId, plainBuf, mediaType) {
   const baseUrl = (state.ilink_base_url || DEFAULT_ILINK_BASE).replace(/\/+$/, '');
-  const fileKey = crypto.randomBytes(16).toString('hex');
-  const aesKey = crypto.randomBytes(16);
-  const aesKeyHex = aesKey.toString('hex');
   const rawSize = plainBuf.length;
   const rawMd5 = crypto.createHash('md5').update(plainBuf).digest('hex');
+  const maxAttempts = 3;
+  let lastErr = null;
 
-  const cipher = crypto.createCipheriv('aes-128-ecb', aesKey, null);
-  const encBuf = Buffer.concat([cipher.update(plainBuf), cipher.final()]);
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const fileKey = crypto.randomBytes(16).toString('hex');
+    const aesKey = crypto.randomBytes(16);
+    const aesKeyHex = aesKey.toString('hex');
+    const cipher = crypto.createCipheriv('aes-128-ecb', aesKey, null);
+    const encBuf = Buffer.concat([cipher.update(plainBuf), cipher.final()]);
 
-  const upResp = await fetch(`${baseUrl}/ilink/bot/getuploadurl`, {
-    method: 'POST',
-    headers: buildIlinkHeaders(),
-    signal: AbortSignal.timeout(15_000),
-    body: JSON.stringify({
-      filekey: fileKey,
-      media_type: mediaType, // 1=IMAGE, 2=VIDEO, 3=FILE, 4=VOICE
-      to_user_id: toUserId,
-      rawsize: rawSize,
-      rawfilemd5: rawMd5,
-      filesize: encBuf.length,
-      no_need_thumb: true,
-      aeskey: aesKeyHex,
-      base_info: { channel_version: '2.0.1' },
-    }),
-  });
-  if (!upResp.ok) {
-    throw new Error(`getuploadurl HTTP ${upResp.status}`);
+    try {
+      const upResp = await fetch(`${baseUrl}/ilink/bot/getuploadurl`, {
+        method: 'POST',
+        headers: buildIlinkHeaders(),
+        signal: AbortSignal.timeout(20_000),
+        body: JSON.stringify({
+          filekey: fileKey,
+          media_type: mediaType, // 1=IMAGE, 2=VIDEO, 3=FILE, 4=VOICE
+          to_user_id: toUserId,
+          rawsize: rawSize,
+          rawfilemd5: rawMd5,
+          filesize: encBuf.length,
+          no_need_thumb: true,
+          aeskey: aesKeyHex,
+          base_info: { channel_version: '2.0.1' },
+        }),
+      });
+      if (!upResp.ok) {
+        throw new Error(`getuploadurl HTTP ${upResp.status}`);
+      }
+      const upData = await upResp.json();
+      const uploadParam = String(upData.upload_param || '').trim();
+      const directUploadUrl = String(upData.upload_full_url || '').trim();
+      if (!uploadParam && !directUploadUrl) {
+        throw new Error('getuploadurl 未返回 upload_param/upload_full_url');
+      }
+
+      const cdnUploadUrl =
+        directUploadUrl ||
+        `${DEFAULT_ILINK_CDN_BASE}/upload?encrypted_query_param=${encodeURIComponent(uploadParam)}&filekey=${encodeURIComponent(fileKey)}`;
+      const cdnResp = await fetch(cdnUploadUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': String(encBuf.length),
+        },
+        body: encBuf,
+        signal: AbortSignal.timeout(90_000),
+      });
+      if (!cdnResp.ok) {
+        const errSnippet = (await cdnResp.text().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 180);
+        const err = new Error(`CDN 上传失败 HTTP ${cdnResp.status}${errSnippet ? `: ${errSnippet}` : ''}`);
+        if (cdnResp.status >= 500 && attempt < maxAttempts) {
+          console.warn(
+            `[WeixinBridge] CDN 上传第 ${attempt}/${maxAttempts} 次遇 ${cdnResp.status} (${rawSize}B)，准备重试...`
+          );
+          lastErr = err;
+          await new Promise((r) => setTimeout(r, 1500 * attempt));
+          continue;
+        }
+        throw err;
+      }
+
+      const encryptedQueryParam = String(
+        cdnResp.headers.get('x-encrypted-param') || upData.download_param || uploadParam
+      ).trim();
+
+      return {
+        baseUrl,
+        rawSize,
+        media: {
+          encrypt_query_param: encryptedQueryParam,
+          aes_key: Buffer.from(aesKeyHex, 'utf8').toString('base64'),
+          encrypt_type: 1,
+        },
+      };
+    } catch (err) {
+      lastErr = err;
+      const msg = String(err?.message || err);
+      const retryable = /timeout|aborted|ECONNRESET|ETIMEDOUT|fetch failed|HTTP 5\d\d/i.test(msg);
+      if (retryable && attempt < maxAttempts) {
+        console.warn(`[WeixinBridge] CDN 上传第 ${attempt}/${maxAttempts} 次异常(${msg})，退避重试...`);
+        await new Promise((r) => setTimeout(r, 1500 * attempt));
+        continue;
+      }
+      throw err;
+    }
   }
-  const upData = await upResp.json();
-  const uploadParam = String(upData.upload_param || '').trim();
-  if (!uploadParam) {
-    throw new Error('getuploadurl 未返回 upload_param');
-  }
-
-  const cdnUploadUrl = `${DEFAULT_ILINK_CDN_BASE}/upload?encrypted_query_param=${encodeURIComponent(uploadParam)}&filekey=${encodeURIComponent(fileKey)}`;
-  const cdnResp = await fetch(cdnUploadUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/octet-stream' },
-    body: encBuf,
-    signal: AbortSignal.timeout(30_000),
-  });
-  if (!cdnResp.ok) {
-    throw new Error(`CDN 上传失败 HTTP ${cdnResp.status}`);
-  }
-  const encryptedQueryParam = String(
-    cdnResp.headers.get('x-encrypted-param') || upData.download_param || uploadParam
-  ).trim();
-
-  return {
-    baseUrl,
-    rawSize,
-    media: {
-      encrypt_query_param: encryptedQueryParam,
-      aes_key: Buffer.from(aesKeyHex, 'utf8').toString('base64'),
-      encrypt_type: 1,
-    },
-  };
+  throw lastErr || new Error('CDN 上传重试耗尽');
 }
 
 async function sendIlinkItemList(toUserId, itemList, logLabel) {
@@ -732,10 +780,25 @@ async function startGetUpdatesLoop() {
         await new Promise((r) => setTimeout(r, 3000));
         continue;
       }
+      const data = await resp.json();
+      const pollBizErr =
+        (data.ret !== undefined && Number(data.ret) !== 0) ||
+        (data.errcode !== undefined && Number(data.errcode) !== 0);
+      if (pollBizErr) {
+        state.poll_errors += 1;
+        state.last_poll_error = `ret=${data.ret ?? ''} errcode=${data.errcode ?? ''} ${String(data.errmsg || '').slice(0, 80)}`.trim();
+        console.warn(`[WeixinBridge] getupdates 返回业务异常: ${state.last_poll_error}`);
+        if (Number(data.errcode) === -14 || Number(data.ret) === -14 || state.poll_errors >= 3) {
+          // 隔夜休眠或会话超时后重置游标，避免持过期 get_updates_buf 无限空转
+          state.get_updates_buf = '';
+          savePersistedSession();
+        }
+        await new Promise((r) => setTimeout(r, Math.min(15_000, 2000 * state.poll_errors)));
+        continue;
+      }
       state.last_poll_ok_at = Date.now();
       state.poll_errors = 0;
       state.last_poll_error = '';
-      const data = await resp.json();
       let needSave = false;
       if (typeof data.get_updates_buf === 'string' && data.get_updates_buf && data.get_updates_buf !== state.get_updates_buf) {
         state.get_updates_buf = data.get_updates_buf;

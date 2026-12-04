@@ -5613,25 +5613,27 @@ class AgentRuntime:
                             "reason": "合成微信原生 SILK 语音气泡",
                             "security": "SAFE",
                         }
-                        v_res = await media_processor.synthesize_weixin_silk_voice(voice_text)
-                        if v_res.get("success"):
-                            im_export_files.append(
-                                {
-                                    "kind": "voice",
-                                    "file_path": str(v_res["file_path"]),
-                                    "file_name": str(v_res["file_name"]),
-                                    "playtime_ms": int(v_res["playtime_ms"]),
-                                    "sample_rate": int(v_res["sample_rate"]),
-                                    "bits_per_sample": int(v_res["bits_per_sample"]),
-                                    "text": str(v_res["text"]),
-                                }
-                            )
+                        v_multi = await media_processor.synthesize_weixin_silk_voice_segments(voice_text)
+                        if v_multi.get("success"):
+                            seg_items = v_multi.get("segments") or []
+                            for seg in seg_items:
+                                im_export_files.append(
+                                    {
+                                        "kind": "voice",
+                                        "file_path": str(seg["file_path"]),
+                                        "file_name": str(seg["file_name"]),
+                                        "playtime_ms": int(seg["playtime_ms"]),
+                                        "sample_rate": int(seg["sample_rate"]),
+                                        "bits_per_sample": int(seg["bits_per_sample"]),
+                                        "text": str(seg["text"]),
+                                    }
+                                )
                             tool_output = (
-                                f"已成功合成微信原生 SILK 语音气泡（时长 {v_res['playtime_ms']}ms），"
+                                f"已成功合成 {len(seg_items)} 条微信原生 SILK 语音气泡（总时长 {v_multi.get('total_playtime_ms', 0)}ms），"
                                 "将在本轮回复时直接以微信语音条形式发送给用户。"
                             )
                         else:
-                            tool_output = f"微信原生语音气泡合成失败: {v_res.get('error')}"
+                            tool_output = f"微信原生语音气泡合成失败: {v_multi.get('error')}"
                         compressed = "[微信原生语音气泡已合成]"
                         yield {
                             "type": "tool_end",
@@ -5639,7 +5641,7 @@ class AgentRuntime:
                             "name": func_name,
                             "command": f"send_weixin_voice_bubble({voice_text[:30]})",
                             "reason": "合成微信原生语音气泡",
-                            "status": "completed" if v_res.get("success") else "error",
+                            "status": "completed" if v_multi.get("success") else "error",
                             "output": tool_output,
                             "compressed": compressed,
                         }

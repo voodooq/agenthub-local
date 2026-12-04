@@ -498,6 +498,74 @@ class MediaProcessor:
                     except Exception:
                         pass
 
+    @staticmethod
+    def split_voice_text_segments(
+        text: str,
+        *,
+        max_segment_chars: int = 240,
+        max_segments: int = 6,
+    ) -> list[str]:
+        """按句末标点与换行智能切分长语音文本，使每条原生 SILK 气泡保持在 55 秒以内。"""
+        raw = (text or "").strip()
+        if not raw:
+            return []
+        if len(raw) <= max_segment_chars:
+            return [raw]
+
+        import re
+
+        pieces = [p.strip() for p in re.split(r"(?<=[。！？!?\n；;])", raw) if p.strip()]
+        segments: list[str] = []
+        buf = ""
+        for piece in pieces:
+            if len(piece) > max_segment_chars:
+                if buf:
+                    segments.append(buf)
+                    buf = ""
+                for idx in range(0, len(piece), max_segment_chars):
+                    segments.append(piece[idx : idx + max_segment_chars].strip())
+                continue
+            if buf and len(buf) + len(piece) > max_segment_chars:
+                segments.append(buf)
+                buf = piece
+            else:
+                buf = f"{buf}{piece}" if buf else piece
+        if buf:
+            segments.append(buf)
+        return [s for s in segments if s][:max_segments]
+
+    async def synthesize_weixin_silk_voice_segments(
+        self,
+        text: str,
+        *,
+        voice: str = "zh-CN-XiaoxiaoNeural",
+        max_segment_chars: int = 240,
+        max_segments: int = 6,
+    ) -> dict[str, Any]:
+        """将长文本分段合成为多条微信原生 SILK v3 语音气泡，规避大体积 MP3 跨海上传失败。"""
+        segs = self.split_voice_text_segments(
+            text,
+            max_segment_chars=max_segment_chars,
+            max_segments=max_segments,
+        )
+        if not segs:
+            return {"success": False, "error": "语音文本不能为空", "segments": []}
+        items: list[dict[str, Any]] = []
+        total_ms = 0
+        for seg_text in segs:
+            res = await self.synthesize_weixin_silk_voice(seg_text, voice=voice)
+            if not res.get("success"):
+                if not items:
+                    return {"success": False, "error": str(res.get("error") or "合成失败"), "segments": []}
+                break
+            items.append(res)
+            total_ms += int(res.get("playtime_ms") or 0)
+        return {
+            "success": len(items) > 0,
+            "segments": items,
+            "total_playtime_ms": total_ms,
+        }
+
     # ────────────────────────── 4. 统一入站多模态处理 & 7天 GC ──────────────────────────
 
     @staticmethod
