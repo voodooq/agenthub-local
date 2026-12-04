@@ -255,11 +255,17 @@ class SshOpsExecutor:
             if self._spawn_hook_for_test is not None:
                 rc, out_txt, err_txt = await self._spawn_hook_for_test(cmd, key_path, kh_path)
             else:
-                proc = await asyncio.create_subprocess_exec(
-                    *cmd,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                )
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        *cmd,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                except FileNotFoundError:
+                    return {
+                        "success": False,
+                        "error": "SSH_CLIENT_NOT_INSTALLED: 当前运行环境缺少 ssh 客户端（请在容器安装 openssh-client 或重建镜像）",
+                    }
                 self._active_processes.add(proc)
                 try:
                     out_b, err_b = await asyncio.wait_for(

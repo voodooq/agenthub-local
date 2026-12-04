@@ -30,6 +30,7 @@ import {
 import { SecurityAuditDashboard } from './SecurityAuditDashboard';
 import { RetroInboxPanel } from './RetroInboxPanel';
 import { RunbookOpsPanel } from './RunbookOpsPanel';
+import { MarketGatesApprovalPanel } from './MarketGatesApprovalPanel';
 import type { VaultSummary } from './runbook-utils';
 
 interface MasterNodeItem {
@@ -480,9 +481,10 @@ export function NodeGateAdminPanel() {
     }
   };
 
-  const handleForceUninstallEntitlement = async (ent: EntitlementItem) => {
+  const handleForceUninstallEntitlement = async (ent: EntitlementItem, skipConfirm = false) => {
     const label = ent.cap_name || ent.cap_id;
     if (
+      !skipConfirm &&
       !confirm(
         `确定要强制卸载节点 ${ent.node_id} 上的能力「${label}」吗？\n操作后将吊销该能力及专属捆绑组件授权，客户端在下次同步/心跳时将自动彻底卸载（历史对话记录保留不受影响）。`
       )
@@ -684,11 +686,10 @@ export function NodeGateAdminPanel() {
               key={tab.id}
               type="button"
               onClick={() => setSubTab(tab.id as AdminSubTab)}
-              className={`px-3 py-1.5 rounded-xl text-xs font-medium flex items-center gap-1.5 border transition-colors ${
-                subTab === tab.id
+              className={`px-3 py-1.5 rounded-xl text-xs font-medium flex items-center gap-1.5 border transition-colors ${subTab === tab.id
                   ? 'bg-[var(--fg-primary)] text-[var(--bg-primary)] border-transparent'
                   : 'border-[var(--border-subtle)] bg-[var(--card-bg)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]'
-              }`}
+                }`}
             >
               {tab.icon}
               <span>{tab.label}</span>
@@ -896,11 +897,10 @@ export function NodeGateAdminPanel() {
                             Number(n.auto_publish_market || 0) === 1
                           )
                         }
-                        className={`px-2.5 py-1 rounded-lg border text-[11px] transition-colors ${
-                          Number(n.can_publish_market || 0) === 1
+                        className={`px-2.5 py-1 rounded-lg border text-[11px] transition-colors ${Number(n.can_publish_market || 0) === 1
                             ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-500'
                             : 'border-[var(--border-subtle)] text-[var(--fg-secondary)] hover:bg-[var(--surface-hover)]'
-                        }`}
+                          }`}
                       >
                         {Number(n.can_publish_market || 0) === 1 ? '已授上架权' : '允许开发上架'}
                       </button>
@@ -914,11 +914,10 @@ export function NodeGateAdminPanel() {
                               !(Number(n.auto_publish_market || 0) === 1)
                             )
                           }
-                          className={`px-2.5 py-1 rounded-lg border text-[11px] transition-colors ${
-                            Number(n.auto_publish_market || 0) === 1
+                          className={`px-2.5 py-1 rounded-lg border text-[11px] transition-colors ${Number(n.auto_publish_market || 0) === 1
                               ? 'border-indigo-500/40 bg-indigo-500/10 text-indigo-400'
                               : 'border-[var(--border-subtle)] text-[var(--fg-secondary)] hover:bg-[var(--surface-hover)]'
-                          }`}
+                            }`}
                         >
                           {Number(n.auto_publish_market || 0) === 1 ? '直通上架白名单' : '仅传草稿'}
                         </button>
@@ -1158,111 +1157,14 @@ export function NodeGateAdminPanel() {
 
       {/* 2. 市场准入与授权审批 */}
       {subTab === 'gates' && (
-        <div className="space-y-4 text-xs">
-          <div className="space-y-2">
-            <h4 className="font-semibold text-[var(--fg-secondary)]">第一道门：能力市场准入待审队列</h4>
-            {marketReqs.length === 0 ? (
-              <div className="p-3 rounded-xl border border-[var(--border-subtle)] text-[var(--fg-secondary)]">
-                暂无市场准入申请
-              </div>
-            ) : (
-              marketReqs.map((req) => (
-                <div
-                  key={req.request_id}
-                  className="p-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--card-bg)] flex flex-wrap items-center justify-between gap-2"
-                >
-                  <div>
-                    <div className="font-semibold flex items-center gap-2">
-                      <span className="font-mono">{req.node_id}</span>
-                      <span className="px-1.5 py-0.5 rounded border border-[var(--border-subtle)] text-[10px]">
-                        {req.status}
-                      </span>
-                      <span className="text-[11px] text-[var(--fg-secondary)]">
-                        自动体检：{req.auto_check_passed ? '全部通过' : '未通过'}
-                      </span>
-                    </div>
-                    <div className="text-[11px] text-[var(--fg-secondary)] mt-0.5">
-                      申请理由：{req.apply_reason || '无'} · 客户端 v{req.client_version}
-                    </div>
-                  </div>
-                  {req.status === 'PENDING' && (
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => handleReviewMarket(req.request_id, true)}
-                        className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white flex items-center gap-1"
-                      >
-                        <CheckCircle2 className="w-3.5 h-3.5" />
-                        <span>批准入场</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleReviewMarket(req.request_id, false)}
-                        className="px-2.5 py-1 rounded-lg border border-rose-500/40 text-rose-500 flex items-center gap-1"
-                      >
-                        <XCircle className="w-3.5 h-3.5" />
-                        <span>驳回</span>
-                      </button>
-                    </div>
-                  )}
-                </div>
-              ))
-            )}
-          </div>
-
-          <div className="space-y-2">
-            <h4 className="font-semibold text-[var(--fg-secondary)]">第二道门：节点单项能力调用申请</h4>
-            {entitlements.length === 0 ? (
-              <div className="p-3 rounded-xl border border-[var(--border-subtle)] text-[var(--fg-secondary)]">
-                暂无能力授权申请
-              </div>
-            ) : (
-              entitlements.map((ent) => (
-                <div
-                  key={ent.id}
-                  className="p-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--card-bg)] flex flex-wrap items-center justify-between gap-2"
-                >
-                  <div>
-                    <div className="font-semibold">
-                      {ent.cap_name || ent.cap_id} ({ent.cap_type || 'cap'}) ·{' '}
-                      <span className="font-mono text-[11px]">{ent.node_id}</span>
-                    </div>
-                    <div className="text-[11px] text-[var(--fg-secondary)]">
-                      状态：{ent.status} · 版本：v{ent.granted_version} · 说明：{ent.apply_reason || '无'}
-                    </div>
-                  </div>
-                  {ent.status === 'PENDING' ? (
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => handleReviewEntitlement(ent.id, true)}
-                        className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white"
-                      >
-                        批准授权
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleReviewEntitlement(ent.id, false)}
-                        className="px-2.5 py-1 rounded-lg border border-rose-500/40 text-rose-500"
-                      >
-                        拒绝
-                      </button>
-                    </div>
-                  ) : ent.status === 'ACTIVE' ? (
-                    <button
-                      type="button"
-                      onClick={() => handleForceUninstallEntitlement(ent)}
-                      className="px-2.5 py-1 rounded-lg border border-rose-500/50 bg-rose-500/10 text-rose-500 hover:bg-rose-500/20 font-medium"
-                      title="吊销授权并通知客户端彻底卸载此能力"
-                    >
-                      强制卸载
-                    </button>
-                  ) : null}
-                </div>
-              ))
-            )}
-          </div>
-        </div>
+        <MarketGatesApprovalPanel
+          nodes={nodes}
+          marketReqs={marketReqs}
+          entitlements={entitlements}
+          onReviewMarket={handleReviewMarket}
+          onReviewEntitlement={handleReviewEntitlement}
+          onForceUninstallEntitlement={handleForceUninstallEntitlement}
+        />
       )}
 
       {/* 3. 多版本能力发布中心 */}

@@ -154,11 +154,17 @@ async def probe_ssh_host_key(host: str, port: int = 22) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="SSH_OPS_PORT_INVALID")
 
     cmd = ["ssh-keyscan", "-T", "5", "-p", str(port_int), "--", clean_host]
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail="SSH_KEYSCAN_NOT_INSTALLED: 当前运行环境缺少 ssh-keyscan（请在容器安装 openssh-client 或重建镜像）",
+        ) from exc
     try:
         out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=5.0)
     except asyncio.TimeoutError as exc:

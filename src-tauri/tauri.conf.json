@@ -1,6 +1,6 @@
 {
   "productName": "AgentHub",
-  "version": "1.11.4",
+  "version": "1.11.5",
   "identifier": "com.agenthub.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
