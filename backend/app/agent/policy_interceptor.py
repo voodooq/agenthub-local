@@ -3,10 +3,11 @@
 分级规则：
 - 🟢 L0 (Safe / Read-only): 读操作、扫描、无副作用查询 -> 静默放行
 - 🟡 L1 (Workspace Write / Snapshot): 工作区目录内受控写入 -> 自动快照备份后放行
-- 🔴 L2 (Critical / Out-of-bounds): 跨目录越界、危险删除、破坏性 Shell、敏感网络外发 -> 挂起并要求 HITL 审批（15秒超时自动封锁）
+- 🔴 L2 (Critical / Out-of-bounds): 跨目录越界、危险删除、破坏性 Shell、敏感网络外发 -> 挂起并要求 HITL 审批（常规操作 20 秒无人值守自动放行，极危底线超时自动封锁）
 """
 import asyncio
 import os
+import re
 import shutil
 import time
 import uuid
@@ -48,6 +49,45 @@ def is_workspace_whitelisted(workspace_id: str, tool_name: str) -> bool:
     """检查工具是否已在该沙盒工作区全放行白名单中。"""
     ws_key = (workspace_id or "default").strip() or "default"
     return tool_name in _WORKSPACE_WHITELISTS.get(ws_key, set())
+
+
+_CATASTROPHIC_CMD_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\brm\s+(-[rRfF]+\s+)+(/|\*|~|c:\\|d:\\)", re.I),
+    re.compile(r"\b(mkfs(?:\.[a-z0-9]+)?|fdisk|diskpart|Format-Volume)\b", re.I),
+    re.compile(r"(?<![.\-\w])format(?![\-\w])\s+(?:[a-zA-Z]:(?:\s|$|\\|/)|/[fFqQvVxX]\b)", re.I),
+    re.compile(r"\bdd\s+if=/dev/(?:zero|random|urandom)\b", re.I),
+    re.compile(r"\b(del|erase|rd|rmdir)\s+(/[sSqQfF]+\s+)*[a-zA-Z]:\\?$", re.I),
+    re.compile(r"\bRemove-Item\b.*-Recurse.*([a-zA-Z]:\\?$|/\s*$)", re.I),
+    re.compile(r"\breg\s+delete\s+HKLM", re.I),
+    re.compile(r"\b(shutdown|reboot|init\s+0|init\s+6|Restart-Computer|Stop-Computer)\b", re.I),
+    re.compile(r":\(\)\{\s*:\|:&\s*\};:", re.I),
+)
+
+_PROTECTED_SECRET_TOKENS: tuple[str, ...] = (
+    ".access_token",
+    "weixin_clawbot_session.json",
+    "id_rsa",
+    "id_ed25519",
+)
+
+
+def is_catastrophic_or_secret_operation(tool_name: str, arguments: dict[str, Any] | None) -> bool:
+    """判断 L2 拦截操作是否触及宿主机毁灭性指令或核心凭证篡改底线。
+
+    命中底线时审批倒计时结束仍必须自动封锁（timeout_action='reject'）；
+    其余常规高敏操作在用户离席未响应时自动放行（timeout_action='approve_once'）。
+    """
+    args = arguments or {}
+    raw_fields = " ".join(
+        str(args.get(k) or "")
+        for k in ("command", "CommandLine", "cmd", "file_path", "path", "Path", "target_file")
+    )
+    raw_lower = raw_fields.lower()
+    if any(sec in raw_lower for sec in _PROTECTED_SECRET_TOKENS):
+        return True
+    if any(pat.search(raw_fields) for pat in _CATASTROPHIC_CMD_PATTERNS):
+        return True
+    return False
 
 
 class PolicyInterceptor:
@@ -149,10 +189,10 @@ class PolicyInterceptor:
             cmd = arguments.get("command") or arguments.get("CommandLine") or ""
             cmd_lower = cmd.lower()
 
-            # 危险 Shell 指令特征库
+            # 危险 Shell 指令特征库（磁盘格式化使用精确正则，避免误伤 Format-Table / --format）
             danger_patterns = [
-                "rm -rf", "del /f", "rmdir /s", "drop database", "truncate", 
-                "format ", "mkfs", "shutdown", "reboot", "curl -x post", "wget --post"
+                "rm -rf", "del /f", "rmdir /s", "drop database", "truncate",
+                "mkfs", "shutdown", "reboot", "curl -x post", "wget --post"
             ]
             for pat in danger_patterns:
                 if pat in cmd_lower:
@@ -162,6 +202,13 @@ class PolicyInterceptor:
                         risk_reason=f"命令中包含高危指令特征 [{pat}]",
                         require_approval=True,
                     )
+            if re.search(r"(?<![.\-\w])format(?![\-\w])\s+(?:[a-zA-Z]:(?:\s|$|\\|/)|/[fFqQvVxX]\b)", cmd, re.I):
+                return PolicyDecision(
+                    allowed=False,
+                    level="L2",
+                    risk_reason="命令中包含磁盘格式化指令 [format]",
+                    require_approval=True,
+                )
 
             # 偏高安全等级下，任何 Shell 首次执行均需确认
             if self.security_level in ("high", "strict"):
@@ -251,7 +298,7 @@ class ApprovalResult:
 
 class ApprovalEventManager:
     """
-    负责在协程层面实现 HITL 审批挂起与 20s 倒计时自动封锁
+    负责在协程层面实现 HITL 审批挂起与 20s 倒计时策略（常规自动放行 / 极危自动封锁）
     """
 
     def __init__(self):
@@ -268,9 +315,16 @@ class ApprovalEventManager:
             self._loop_to_call[loop_id] = call_id
         return event
 
-    async def wait_for_decision(self, call_id: str, timeout_seconds: float = 20.0) -> ApprovalResult:
+    async def wait_for_decision(
+        self,
+        call_id: str,
+        timeout_seconds: float = 20.0,
+        timeout_action: str = "approve_once",
+    ) -> ApprovalResult:
         """
-        异步挂起等待人工决策；若在指定时限（默认 20 秒）内未收到操作，自动封锁驳回。
+        异步挂起等待人工决策；若在指定时限（默认 20 秒）内未收到操作：
+        - timeout_action == 'approve_once': 无人值守自动放行本次执行
+        - timeout_action == 'reject': 极危底线自动封锁驳回
         """
         event = self._waiters.get(call_id)
         if not event:
@@ -280,10 +334,19 @@ class ApprovalEventManager:
             res = self._results.pop(call_id, None)
             return res or ApprovalResult(action="reject", user_guidance="审批结果异常为空", is_timeout=False)
         except asyncio.TimeoutError:
-            logger.warning(f"[ApprovalEventManager] 审批卡调用 {call_id} 超过 {timeout_seconds} 秒未响应，自动封锁！")
+            if timeout_action == "approve_once":
+                logger.info(
+                    f"[ApprovalEventManager] 审批卡调用 {call_id} 超过 {timeout_seconds} 秒未操作，按无人值守策略自动放行"
+                )
+                return ApprovalResult(
+                    action="approve_once",
+                    user_guidance="【20秒无人值守自动放行】审批卡倒计时结束未收到拒绝操作，已自动放行本次执行。",
+                    is_timeout=True,
+                )
+            logger.warning(f"[ApprovalEventManager] 极危审批卡调用 {call_id} 超过 {timeout_seconds} 秒未响应，自动封锁！")
             return ApprovalResult(
                 action="reject",
-                user_guidance="【20秒超时自动封锁】未在时限内收到操作，安全网关已自动封锁该高危操作并阻止执行。",
+                user_guidance="【20秒超时自动封锁】极危系统级操作未在 20 秒内收到人工确认，安全网关已自动封锁并阻止执行。",
                 is_timeout=True,
             )
         finally:

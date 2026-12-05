@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch } from '@/utils/api';
+import { convertAudioBlobTo16kMonoWav } from '@/utils/audioRecorder';
 
 interface VoiceFirstInputBarProps {
   expertId?: string;
@@ -141,12 +142,13 @@ export function VoiceFirstInputBar({
     async (blob: Blob, editAfterRecognize: boolean) => {
       setIsTranscribing(true);
       try {
+        const prepared = await convertAudioBlobTo16kMonoWav(blob);
         const fd = new FormData();
-        fd.append('file', blob, 'voice_input.webm');
+        fd.append('file', prepared.blob, prepared.filename);
         if (expertId) fd.append('expert_id', expertId);
         if (kbId) fd.append('kb_id', kbId);
 
-        const res = await apiFetch('/api/v1/mobile/voice-query', {
+        const res = await apiFetch('/api/v1/audio/transcriptions', {
           method: 'POST',
           body: fd,
         });
@@ -155,7 +157,7 @@ export function VoiceFirstInputBar({
           throw new Error('语音接口返回异常');
         }
         const data = await res.json();
-        const transcript = String(data?.transcript || '').trim();
+        const transcript = String(data?.text || data?.transcript || '').trim();
         if (!transcript) {
           if (data?.fallback === 'browser_speech_or_text') {
             tryBrowserSpeechFallback(editAfterRecognize);

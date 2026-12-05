@@ -34,7 +34,9 @@ class LocalShellExecutor:
     # 1. 黑名单高危破坏性指令正则（直接 DENY 拦截）
     _DENY_PATTERNS = [
         re.compile(r"\brm\s+(-[rRfF]+\s+)+(/|\*|~|c:\\|d:\\)", re.I),
-        re.compile(r"\b(format|mkfs|fdisk|diskpart)\b", re.I),
+        re.compile(r"\b(mkfs(?:\.[a-z0-9]+)?|fdisk|diskpart|Format-Volume)\b", re.I),
+        # NOTE: 仅匹配 Windows/DOS 磁盘格式化指令（如 format C: / format d: /q），避免误伤 Format-Table / --format
+        re.compile(r"(?<![.\-\w])format(?![\-\w])\s+(?:[a-zA-Z]:(?:\s|$|\\|/)|/[fFqQvVxX]\b)", re.I),
         re.compile(r"\bdd\s+if=", re.I),
         re.compile(r"\b(del|erase|rd|rmdir)\s+(/[sSqQfF]+\s+)*[a-zA-Z]:\\?$", re.I),
         re.compile(r"\bRemove-Item\b.*-Recurse.*([a-zA-Z]:\\?$|/\s*$)", re.I),

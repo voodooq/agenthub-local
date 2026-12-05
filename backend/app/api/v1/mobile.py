@@ -65,62 +65,74 @@ async def _analyze_image_content(
     content_type: str,
     mode: Literal["equipment", "notice", "whiteboard"],
 ) -> str:
-    """调用多模态视觉节点提取图片中的规格参数或文字内容。"""
+    """调用多模态视觉节点提取图片中的规格参数或文字内容（无视觉编码器时自动降级本地 RapidOCR）。"""
     vision_node = await _find_vision_node()
+    if vision_node is not None:
+        b64_img = base64.b64encode(image_bytes).decode("utf-8")
+        mime = content_type or "image/jpeg"
+
+        if mode == "equipment":
+            prompt = (
+                "请仔细识别图片中的运动/业务装备标签、牛数（如 350N/800N/900N）、剑条刻度、型号与安全认证标志。"
+                "用简洁准确的中文列出识别到的全部规格参数与关键字段。"
+            )
+        elif mode == "whiteboard":
+            prompt = (
+                "请识别白板或手写草图中的所有文字、流程节点、时间节点与会议决策要点，"
+                "整理为清晰的 Markdown 条目。"
+            )
+        else:
+            prompt = (
+                "请完整准确提取图片中的通知单据、表格或文件正文内容，"
+                "保留日期、金额、条件限制并整理为标准 Markdown 格式。"
+            )
+
+        payload = {
+            "model": vision_node["model"],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64_img}"}},
+                    ],
+                }
+            ],
+            "temperature": 0.2,
+            "max_tokens": 1024,
+            "stream": False,
+        }
+        headers = {"Authorization": f"Bearer {vision_node['api_key']}"}
+        try:
+            async with httpx.AsyncClient(timeout=45.0) as client:
+                resp = await client.post(
+                    f"{vision_node['base_url']}/chat/completions",
+                    json=payload,
+                    headers=headers,
+                )
+                resp.raise_for_status()
+                text = str(resp.json()["choices"][0]["message"]["content"] or "").strip()
+                cleaned = re.sub(r"<think>.*?(</think>|$)", "", text, flags=re.DOTALL).strip()
+                if cleaned:
+                    return cleaned
+        except Exception as err:
+            logger.warning(f"[MobileSnap] 视觉模型 [{vision_node['source']}] 识别失败，尝试离线 RapidOCR 降级: {err}")
+
+    from ...channels.media_processor import media_processor
+
+    ocr_res = await media_processor.analyze_image_bytes(
+        image_bytes=image_bytes,
+        mime_type=content_type or "image/jpeg",
+    )
+    ocr_text = str(ocr_res.get("ocr_text") or "").strip()
+    if ocr_text:
+        return ocr_text
     if vision_node is None:
         raise HTTPException(
             status_code=501,
-            detail="算力池中暂未配置支持视觉识别的多模态模型节点，请在桌面端接入视觉模型后使用。",
+            detail="算力池中暂未配置支持视觉识别的多模态模型节点，且离线 OCR 未识别到文字，请在桌面端接入视觉模型后重试。",
         )
-
-    b64_img = base64.b64encode(image_bytes).decode("utf-8")
-    mime = content_type or "image/jpeg"
-
-    if mode == "equipment":
-        prompt = (
-            "请仔细识别图片中的运动/业务装备标签、牛数（如 350N/800N/900N）、剑条刻度、型号与安全认证标志。"
-            "用简洁准确的中文列出识别到的全部规格参数与关键字段。"
-        )
-    elif mode == "whiteboard":
-        prompt = (
-            "请识别白板或手写草图中的所有文字、流程节点、时间节点与会议决策要点，"
-            "整理为清晰的 Markdown 条目。"
-        )
-    else:
-        prompt = (
-            "请完整准确提取图片中的通知单据、表格或文件正文内容，"
-            "保留日期、金额、条件限制并整理为标准 Markdown 格式。"
-        )
-
-    payload = {
-        "model": vision_node["model"],
-        "messages": [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": prompt},
-                    {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64_img}"}},
-                ],
-            }
-        ],
-        "temperature": 0.2,
-        "max_tokens": 1024,
-        "stream": False,
-    }
-    headers = {"Authorization": f"Bearer {vision_node['api_key']}"}
-    try:
-        async with httpx.AsyncClient(timeout=45.0) as client:
-            resp = await client.post(
-                f"{vision_node['base_url']}/chat/completions",
-                json=payload,
-                headers=headers,
-            )
-            resp.raise_for_status()
-            text = str(resp.json()["choices"][0]["message"]["content"] or "").strip()
-            return re.sub(r"<think>.*?(</think>|$)", "", text, flags=re.DOTALL).strip()
-    except Exception as err:
-        logger.error(f"[MobileSnap] 视觉模型 [{vision_node['source']}] 识别失败: {err}")
-        raise HTTPException(status_code=502, detail=f"图像识别失败: {err}")
+    raise HTTPException(status_code=502, detail="图像识别失败且离线 OCR 未提取到有效文字")
 
 
 async def _verify_equipment_with_rules(

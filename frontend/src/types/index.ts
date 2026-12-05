@@ -432,6 +432,7 @@ export interface PendingApprovalCall {
   policy_level: 'L0' | 'L1' | 'L2';
   risk_reason: string;
   snapshot_path?: string | null;
+  timeout_action?: 'approve_once' | 'reject';
 }
 
 export interface TaskLoopResponse {

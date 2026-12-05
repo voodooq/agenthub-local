@@ -32,6 +32,60 @@ _TEMPERATURE_UNSUPPORTED_MODELS: set[tuple[str, str]] = set()
 # 进程级缓存：本地服务 /props 槽位与 n_ctx 探测结果 {host: (ts, info_dict)}，TTL 60 秒
 _LOCAL_SLOTS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _LOCAL_SLOTS_TTL_SECS = 60.0
+# 进程级短 TTL 缓存：服务端暂未加载 vision encoder 的模型 {(endpoint, model_lower): expire_ts}
+_VISION_UNSUPPORTED_UNTIL: dict[tuple[str, str], float] = {}
+
+
+class VisionEncoderNotSupportedError(RuntimeError):
+    """目标 OpenAI 兼容服务端尚未挂载 vision encoder 或不支持 image_url 多模态输入。"""
+
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.message = message
+
+
+def is_vision_unsupported_error(status_code: int, err_body: str) -> bool:
+    """识别 OpenAI 兼容接口因未启用视觉编码器或不支持 image_url 返回的 4xx 错误。"""
+    if status_code not in (400, 415, 422):
+        return False
+    err_lower = (err_body or "").lower()
+    vision_markers = (
+        "without the vision encoder",
+        "cannot read images",
+        "mmproj",
+        "vision encoder",
+        "does not support image",
+        "image input is not supported",
+        "images are not supported",
+        "vision is not supported",
+        "not a multimodal model",
+        "multimodal is not supported",
+        "image_url",
+        "content must be a string",
+        "expected string",
+        "invalid type: sequence",
+    )
+    return any(marker in err_lower for marker in vision_markers)
+
+
+def _normalize_chat_endpoint(base_url: str) -> str:
+    """规范化 OpenAI 兼容 /chat/completions 完整端点地址。"""
+    effective_base = (base_url or "https://api.openai.com/v1").rstrip("/")
+    if not effective_base.endswith("/chat/completions"):
+        return f"{effective_base}/chat/completions"
+    return effective_base
+
+
+def _messages_have_image_url(oai_messages: list[dict[str, Any]]) -> bool:
+    """检测消息列表中是否包含 image_url 多模态内容块。"""
+    for msg in oai_messages:
+        content = msg.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "image_url":
+                    return True
+    return False
 
 
 def _extract_host_root(base_url: str, default_host: str = "http://127.0.0.1:8080") -> str:
@@ -139,7 +193,7 @@ class ProviderAdapter:
     @staticmethod
     def pick_light_model(models: list[str] | None, fallback: str = "") -> str:
         """从通道可用模型列表中智能挑选最偏轻量/低成本的模型名，列表为空时再回退 fallback"""
-        clean_models = [str(m).strip() for m in (models or []) if str(m).strip()]
+        clean_models = [m.strip() for m in (models or []) if m.strip()]
         if not clean_models:
             return fallback
 
@@ -269,7 +323,7 @@ class ProviderAdapter:
         elif valid_type == "llama_server" and not effective_base_url:
             effective_base_url = "http://127.0.0.1:8080/v1"
 
-        resolved_max_ctx = max(0, int(max_context_tokens or 0))
+        resolved_max_ctx = max(0, max_context_tokens or 0)
         if resolved_max_ctx == 0 and valid_type in ("llama_server", "ollama"):
             resolved_max_ctx = 8192
 
@@ -306,7 +360,7 @@ class ProviderAdapter:
                     models_str,
                     role_binding,
                     tool_call_mode,
-                    int(priority),
+                    priority,
                     1 if is_enabled else 0,
                     resolved_max_ctx,
                 ),
@@ -335,7 +389,7 @@ class ProviderAdapter:
             "models": models or [],
             "role_binding": role_binding,
             "tool_call_mode": tool_call_mode,
-            "priority": int(priority),
+            "priority": priority,
             "is_enabled": 1 if is_enabled else 0,
             "max_context_tokens": resolved_max_ctx,
         }
@@ -552,6 +606,11 @@ class ProviderAdapter:
                     elif isinstance(data, list):
                         model_list = [item.get("id") for item in data if isinstance(item, dict) and item.get("id")]
 
+                    # 测试连接成功时清理该主机的视觉降级短缓存，以便用户重新加载 vision encoder 后立即生效
+                    endpoint_prefix = _normalize_chat_endpoint(base_url)
+                    for cached_key in [k for k in list(_VISION_UNSUPPORTED_UNTIL.keys()) if k[0] == endpoint_prefix]:
+                        _VISION_UNSUPPORTED_UNTIL.pop(cached_key, None)
+
                     msg = f"连接成功！延迟 {latency}ms"
                     if model_list:
                         msg += f"，探测到 {len(model_list)} 个可用模型"
@@ -584,6 +643,31 @@ class ProviderAdapter:
             }
 
     @classmethod
+    def is_model_vision_temporarily_disabled(cls, base_url: str, model_name: str) -> bool:
+        """检查目标模型是否因服务端未加载 vision encoder 而处于短 TTL 文本降级期。"""
+        endpoint = _normalize_chat_endpoint(base_url)
+        key = (endpoint, (model_name or "").strip().lower())
+        expire_ts = _VISION_UNSUPPORTED_UNTIL.get(key)
+        if not expire_ts:
+            return False
+        if time.time() >= expire_ts:
+            _VISION_UNSUPPORTED_UNTIL.pop(key, None)
+            return False
+        return True
+
+    @classmethod
+    def mark_model_vision_unsupported(
+        cls,
+        base_url: str,
+        model_name: str,
+        ttl_seconds: float = 120.0,
+    ) -> None:
+        """短暂标记目标模型当前服务端未启用 vision encoder，避免同轮或短时重复 400 失败。"""
+        endpoint = _normalize_chat_endpoint(base_url)
+        key = (endpoint, (model_name or "").strip().lower())
+        _VISION_UNSUPPORTED_UNTIL[key] = time.time() + max(10.0, ttl_seconds)
+
+    @classmethod
     async def stream_openai_compatible(
         cls,
         base_url: str,
@@ -599,11 +683,7 @@ class ProviderAdapter:
         调用标准 OpenAI 兼容接口 (/v1/chat/completions) 流式生成：
         无缝支持 DeepSeek、OpenAI、硅基流动、OpenRouter、本地 Ollama 以及 llama-server (timings/cache_n)
         """
-        effective_base = (base_url or "https://api.openai.com/v1").rstrip("/")
-        if not effective_base.endswith("/chat/completions"):
-            endpoint = f"{effective_base}/chat/completions"
-        else:
-            endpoint = effective_base
+        endpoint = _normalize_chat_endpoint(base_url)
 
         oai_messages: list[dict[str, Any]] = []
         if system_instruction:
@@ -639,12 +719,22 @@ class ProviderAdapter:
         if include_usage:
             payload["stream_options"] = {"include_usage": True}
 
+        has_image_url = _messages_have_image_url(oai_messages)
         async with httpx.AsyncClient(timeout=90.0) as client:
             for attempt in range(3):
                 async with client.stream("POST", endpoint, headers=headers, json=payload) as resp:
                     if resp.status_code != 200:
-                        err_body = (await resp.aread()).decode("utf-8", errors="replace")[:300]
+                        err_body = (await resp.aread()).decode("utf-8", errors="replace")[:400]
                         err_lower = err_body.lower()
+                        if has_image_url and is_vision_unsupported_error(resp.status_code, err_body):
+                            cls.mark_model_vision_unsupported(base_url, model_name, ttl_seconds=120.0)
+                            logger.warning(
+                                f"[ProviderAdapter] 模型 {model_name}@{endpoint} 未启用 vision encoder ({resp.status_code})，触发自动降级离线 OCR 重试"
+                            )
+                            raise VisionEncoderNotSupportedError(
+                                resp.status_code,
+                                f"OpenAI 兼容接口报错 ({resp.status_code}): {err_body}",
+                            )
                         if attempt < 2 and resp.status_code in (400, 422):
                             # 1. 若第三方兼容中转拒收 stream_options，则自动记忆剔除该字段并透明重连重试
                             if (

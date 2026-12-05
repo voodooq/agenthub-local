@@ -33,14 +33,14 @@ async def _emit_managed_cap_telemetry(
         from ..service.edge.retro_distiller import edge_retro_distiller
         from ..service.edge.telemetry_flusher import telemetry_flusher
 
-        cap_id = str(managed_cap["cap_id"])
-        cap_ver = str(managed_cap.get("version") or "1.0.0")
+        cap_id = managed_cap["cap_id"]
+        cap_ver = managed_cap.get("version") or "1.0.0"
         await telemetry_flusher.record_edge_audit(
             level="L1",
             event_type="CAP_INVOKED",
             cap_id=cap_id,
             summary={
-                "cap_type": str(managed_cap.get("cap_type") or "expert"),
+                "cap_type": managed_cap.get("cap_type") or "expert",
                 "cap_version": cap_ver,
                 "confidence": round(float(confidence_score), 3),
                 "success": True,
@@ -1592,14 +1592,15 @@ class AgentRuntime:
         managed_cap_info: dict[str, str] | None = None
         pending_clarification_followups: list[dict[str, Any]] = []
         if active_scene == "agent" and agent_id:
+            from ..schema.context_injector import (
+                ManagedOntologyAuthError,
+                build_agent_schema_context,
+                resolve_agent_ontology_client,
+            )
+
             try:
                 from ..repository.agent_repository import AgentProfileRepository
                 from ..repository.schema_repository import SchemaProfileRepository
-                from ..schema.context_injector import (
-                    ManagedOntologyAuthError,
-                    build_agent_schema_context,
-                    resolve_agent_ontology_client,
-                )
                 from ..schema.intent_router import route_query_intent
 
                 agent_row = await AgentProfileRepository.get_agent(agent_id)
@@ -1812,7 +1813,7 @@ class AgentRuntime:
         is_weixin_claw_owner = (
             caller_channel == "im_bot"
             and owner_mode
-            and str((im_context or {}).get("channel_type") or "") == "weixin_clawbot"
+            and ((im_context or {}).get("channel_type") or "") == "weixin_clawbot"
         )
         has_workspace_mutations = False
         executed_mutating_shell = False
@@ -1922,7 +1923,11 @@ class AgentRuntime:
             """
             nonlocal active_loop_obj, tracked_loop_id, step_idx
 
-            from .policy_interceptor import add_workspace_whitelist, is_workspace_whitelisted
+            from .policy_interceptor import (
+                add_workspace_whitelist,
+                is_catastrophic_or_secret_operation,
+                is_workspace_whitelisted,
+            )
 
             # 0. 仅针对已开启主人全权限的微信私人助理 (weixin_clawbot)：守住安全底线并免除 PC 端 20s 弹窗阻塞
             if is_weixin_claw_owner:
@@ -1960,6 +1965,7 @@ class AgentRuntime:
             eff_loop = await _ensure_active_loop(initial_status="waiting_approval")
             loop_id = eff_loop.id if eff_loop else f"loop_{conv_id}"
             call_id = f"call_{uuid.uuid4().hex[:8]}"
+            eff_timeout_action = "reject" if is_catastrophic_or_secret_operation(t_name, t_args) else "approve_once"
             from ..schema.loop_schema import PendingApprovalCall
             pending_call = PendingApprovalCall(
                 call_id=call_id,
@@ -1968,6 +1974,7 @@ class AgentRuntime:
                 policy_level="L2",
                 risk_reason=r_reason,
                 snapshot_path=snap_path,
+                timeout_action=eff_timeout_action,
             )
             approval_payload = pending_call.model_dump()
 
@@ -1990,9 +1997,13 @@ class AgentRuntime:
                 "scratchpad_md": active_loop_obj.scratchpad_md if active_loop_obj else "",
             }
 
-            # 3. 注册并异步挂起协程，等待人工操作或 20 秒超时自动封锁
+            # 3. 注册并异步挂起协程，等待人工操作或 20 秒超时自动放行/极危自动封锁
             approval_event_manager.register(call_id, loop_id=loop_id)
-            decision_res = await approval_event_manager.wait_for_decision(call_id, timeout_seconds=20.0)
+            decision_res = await approval_event_manager.wait_for_decision(
+                call_id,
+                timeout_seconds=20.0,
+                timeout_action=eff_timeout_action,
+            )
 
             # 4. 恢复 Loop 状态为 executing 并清除待审批项
             await TaskLoopRepository.update_loop_status(
@@ -2018,8 +2029,12 @@ class AgentRuntime:
                 if result_holder is not None:
                     result_holder["allowed"] = True
                     result_holder["args"] = t_args
-                    result_holder["guidance"] = "用户已批准本次执行"
-                    result_holder["is_timeout"] = False
+                    result_holder["guidance"] = (
+                        decision_res.user_guidance or "【20秒无人值守自动放行】已自动放行本次执行"
+                        if decision_res.is_timeout
+                        else "用户已批准本次执行"
+                    )
+                    result_holder["is_timeout"] = decision_res.is_timeout
             elif decision_res.action == "approve_all":
                 policy_gate.add_to_whitelist(t_name)
                 add_workspace_whitelist(ws_id, t_name)
@@ -2538,9 +2553,9 @@ class AgentRuntime:
                             )
                             if clarification_res.needs_clarification and clarification_res.suggested_followups:
                                 pending_clarification_followups = [
-                                    {"label": str(s).strip()[:32], "prompt": str(s).strip(), "force_live": False}
+                                    {"label": s.strip()[:32], "prompt": s.strip(), "force_live": False}
                                     for s in clarification_res.suggested_followups[:3]
-                                    if str(s).strip()
+                                    if s.strip()
                                 ]
                 except Exception as e:
                     logger.error(f"[AgentRuntime] 专家知识底座检索注入异常: {e}", exc_info=True)
@@ -3150,7 +3165,7 @@ class AgentRuntime:
                                 _emit_managed_cap_telemetry(
                                     managed_cap=managed_cap_info,
                                     confidence_score=float(conf_rep.score),
-                                    requires_confirmation=bool(conf_rep.requires_confirmation),
+                                    requires_confirmation=conf_rep.requires_confirmation,
                                     critique_notes=critique_notes_str,
                                     user_query=effective_user_message,
                                 )
@@ -7392,7 +7407,7 @@ class AgentRuntime:
                                 _emit_managed_cap_telemetry(
                                     managed_cap=managed_cap_info,
                                     confidence_score=float(conf_rep.score),
-                                    requires_confirmation=bool(conf_rep.requires_confirmation),
+                                    requires_confirmation=conf_rep.requires_confirmation,
                                     critique_notes=critique_notes_str,
                                     user_query=effective_user_message,
                                 )

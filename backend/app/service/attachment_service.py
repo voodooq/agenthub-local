@@ -608,6 +608,30 @@ class AttachmentService:
 
         return result
 
+    @classmethod
+    def extract_image_ocr_text(cls, file_path: str | Path) -> tuple[str, str]:
+        """使用内置纯 CPU RapidOCR 提取图片中的全部可见文字，供非视觉模型降级读取。"""
+        path_obj = Path(file_path)
+        if not path_obj.is_file():
+            return "", "file_missing"
+        try:
+            from ..vfs.document_extractor import get_ocr_engine
+
+            ocr_eng = get_ocr_engine()
+            if ocr_eng is None:
+                return "", "ocr_unavailable"
+            raw_bytes = path_obj.read_bytes()
+            ocr_res, _ = ocr_eng(raw_bytes)
+            if not ocr_res:
+                return "", "rapidocr_empty"
+            lines = [str(item[1]).strip() for item in ocr_res if len(item) > 1 and str(item[1]).strip()]
+            joined = "\n".join(lines).strip()
+            preview, _ = cls._truncate_text(joined)
+            return preview, "rapidocr"
+        except Exception as ocr_err:
+            logger.debug(f"[AttachmentService] RapidOCR 提取图片 {path_obj.name} 文字失败: {ocr_err}")
+            return "", "ocr_error"
+
     @staticmethod
     def _clean_workspace_id(workspace_id: str | None) -> str:
         """规范化工作区 ID，防止非法路径段穿越"""

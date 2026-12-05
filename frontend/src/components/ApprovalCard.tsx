@@ -15,6 +15,8 @@ interface ApprovalCardProps {
 export function ApprovalCard({ loopId, approvalCall, onResolved }: ApprovalCardProps) {
   const { t } = useLanguage();
   const TOTAL_SECONDS = 20;
+  const timeoutAction = approvalCall.timeout_action ?? 'approve_once';
+  const isAutoApproveTimeout = timeoutAction === 'approve_once';
   const [timeLeft, setTimeLeft] = useState(TOTAL_SECONDS);
   const [isModifying, setIsModifying] = useState(false);
   const [isRejecting, setIsRejecting] = useState(false);
@@ -23,18 +25,18 @@ export function ApprovalCard({ loopId, approvalCall, onResolved }: ApprovalCardP
   );
   const [userGuidance, setUserGuidance] = useState('');
   const [submitting, setSubmitting] = useState(false);
-  const [isAutoBlocked, setIsAutoBlocked] = useState(false);
+  const [isTimeoutTriggered, setIsTimeoutTriggered] = useState(false);
   const [jsonError, setJsonError] = useState<string | null>(null);
 
   const submittingRef = useRef(false);
   submittingRef.current = submitting;
 
-  // 20 秒倒计时：未操作时自动触发封锁与驳回
+  // 20 秒倒计时：常规操作无人值守自动放行，极危底线操作超时自动封锁
   useEffect(() => {
     if (timeLeft <= 0) {
-      if (!submittingRef.current && !isAutoBlocked) {
-        setIsAutoBlocked(true);
-        void handleAction('reject', true);
+      if (!submittingRef.current && !isTimeoutTriggered) {
+        setIsTimeoutTriggered(true);
+        void handleAction(isAutoApproveTimeout ? 'approve_once' : 'reject', true);
       }
       return;
     }
@@ -44,7 +46,7 @@ export function ApprovalCard({ loopId, approvalCall, onResolved }: ApprovalCardP
     }, 1000);
 
     return () => clearInterval(timer);
-  }, [timeLeft, isAutoBlocked]);
+  }, [timeLeft, isTimeoutTriggered, isAutoApproveTimeout]);
 
   const handleAction = async (
     action: 'approve_once' | 'approve_all' | 'modify_args' | 'reject',
@@ -113,7 +115,9 @@ export function ApprovalCard({ loopId, approvalCall, onResolved }: ApprovalCardP
         <div className="flex items-center gap-2 min-w-0">
           <ShieldAlert className="w-4 h-4 text-rose-500 shrink-0 animate-pulse" />
           <span className="text-xs sm:text-sm font-semibold text-rose-500 truncate">
-            {t('安全风控拦截 · 请确认是否放行')}
+            {isAutoApproveTimeout
+              ? t('安全风控确认 · 20秒无操作将自动放行')
+              : t('极危操作拦截 · 请人工确认是否放行')}
           </span>
           <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-rose-500/15 border border-rose-500/30 text-rose-400 shrink-0">
             {approvalCall.tool_name}
@@ -122,7 +126,11 @@ export function ApprovalCard({ loopId, approvalCall, onResolved }: ApprovalCardP
 
         <div className="flex items-center gap-1 text-xs font-mono px-2 py-0.5 rounded-md bg-rose-500/15 border border-rose-500/35 text-rose-400 shrink-0">
           <Clock className="w-3.5 h-3.5" />
-          {timeLeft > 0 ? <span>{timeLeft}s</span> : <span>{t('已封锁')}</span>}
+          {timeLeft > 0 ? (
+            <span>{isAutoApproveTimeout ? `${timeLeft}s 自动放行` : `${timeLeft}s 后封锁`}</span>
+          ) : (
+            <span>{isAutoApproveTimeout ? t('已自动放行') : t('已封锁')}</span>
+          )}
         </div>
       </div>
 

@@ -243,16 +243,23 @@ class MediaProcessor:
             return None
 
     def _run_sherpa_sync(self, wav_path: Path) -> str:
-        """读取 16k WAV 并执行纯 CPU SenseVoice 离线识别。"""
-        import numpy as np  # type: ignore
-
+        """读取 16k WAV 并执行纯 CPU SenseVoice 离线识别（兼容无 numpy 精简桌面包）。"""
         rec = self._get_sherpa_recognizer()
         if rec is None:
             return ""
         with wave.open(str(wav_path), "rb") as wf:
             sample_rate = wf.getframerate()
             frames = wf.readframes(wf.getnframes())
-        samples = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+        try:
+            import numpy as np  # type: ignore
+
+            samples = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+        except ImportError:
+            import array
+
+            pcm_arr = array.array("h")
+            pcm_arr.frombytes(frames)
+            samples = [sample / 32768.0 for sample in pcm_arr]
         stream = rec.create_stream()
         stream.accept_waveform(sample_rate, samples)
         rec.decode_stream(stream)
@@ -698,7 +705,7 @@ class MediaProcessor:
         self._last_gc_ts = now_ts
 
         cache_dir = self.get_cache_dir()
-        cutoff = now_ts - max(1, int(max_age_days)) * 86400.0
+        cutoff = now_ts - max(1, max_age_days) * 86400.0
         removed = 0
         for p in cache_dir.iterdir():
             if not p.is_file():

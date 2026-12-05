@@ -180,7 +180,7 @@ class EnginePoolService:
         total_retries = max_retries or max(4, getattr(settings, "auto_failover_retry", 3))
         retries_left = total_retries
         effective_agent_role = agent_role or ("scrubber" if task_role == "light" else "primary")
-        is_owner_private_im = caller_channel in ("im_bot", "wiki_im") and bool(owner_mode)
+        is_owner_private_im = caller_channel in ("im_bot", "wiki_im") and owner_mode
         allow_cli_subscription = (task_role != "light") and (
             (caller_channel not in SHARED_OR_PROXY_NON_CLI_CHANNELS) or is_owner_private_im
         )
@@ -203,6 +203,7 @@ class EnginePoolService:
         # 检查是否有图片、PDF、Office 或文本/代码附件，装配多模态 inline_data 与安全正文预览
         attachment_guidance = ""
         inline_blobs: list[dict[str, str]] = []
+        image_attachment_items: list[dict[str, str]] = []
         has_visual_or_pdf = False
 
         if attachments:
@@ -231,6 +232,9 @@ class EnginePoolService:
                 if file_path and os.path.exists(file_path):
                     if category == "image" or effective_mime.startswith("image/"):
                         has_visual_or_pdf = True
+                        image_attachment_items.append(
+                            {"name": name, "file_path": str(file_path), "rel_path": str(rel_path or "")}
+                        )
                         if attachments_inline_only:
                             visual_refs.append(f"`{name}` ({rel_path or file_path})")
                         else:
@@ -328,9 +332,9 @@ class EnginePoolService:
         if clean_tail:
             tail_block = f"\n\n<agenthub_tail_context>\n{clean_tail}\n</agenthub_tail_context>"
             attached_to_turn_user = False
-            if int(step_index or 0) > 0:
+            if step_index > 0:
                 for h_item in effective_history_dicts:
-                    if h_item.get("role") == "user" and int(h_item.get("turn_id") or 1) == int(turn_id or 1):
+                    if h_item.get("role") == "user" and int(h_item.get("turn_id") or 1) == (turn_id or 1):
                         h_item["content"] = str(h_item.get("content") or "") + tail_block
                         attached_to_turn_user = True
                         break
@@ -458,13 +462,30 @@ class EnginePoolService:
                     else:
                         yield {"type": "start", "account": prov_name, "model": target_m}
                     image_blobs = [
-                        b for b in inline_blobs if str(b.get("mime_type") or "").lower().startswith("image/") and b.get("data")
+                        b for b in inline_blobs if (b.get("mime_type") or "").lower().startswith("image/") and b.get("data")
                     ]
-                    supports_oai_vision = ptype in ("openai_compat", "ollama", "llama_server") and bool(image_blobs)
+                    eff_oai_base_url = (
+                        prov.get("base_url")
+                        or (
+                            "http://127.0.0.1:8080/v1"
+                            if ptype == "llama_server"
+                            else ("http://127.0.0.1:11434/v1" if ptype == "ollama" else "")
+                        )
+                    )
+                    vision_temporarily_disabled = (
+                        ptype in ("openai_compat", "ollama", "llama_server")
+                        and bool(image_blobs)
+                        and provider_adapter.is_model_vision_temporarily_disabled(eff_oai_base_url, target_m)
+                    )
+                    supports_oai_vision = (
+                        ptype in ("openai_compat", "ollama", "llama_server")
+                        and bool(image_blobs)
+                        and not vision_temporarily_disabled
+                    )
                     non_multimodal_note = (
                         "\n\n[通道提示: 当前使用纯文本兼容协议接口，图片/PDF 二进制视觉字节流未直接传输；"
                         "若需直接识图或读取扫描版 PDF，请切换至原生多模态 Gemini 模型，或在任务模式按上方磁盘绝对路径调用本地工具读取。]"
-                        if has_visual_or_pdf and not supports_oai_vision
+                        if has_visual_or_pdf and not supports_oai_vision and not vision_temporarily_disabled
                         else ""
                     )
                     sanitized_history = [
@@ -476,7 +497,38 @@ class EnginePoolService:
                         }
                         for hm in effective_history_dicts
                     ]
-                    if supports_oai_vision:
+
+                    async def _build_ocr_fallback_messages() -> list[dict[str, Any]]:
+                        """当本地 OpenAI 兼容服务端未挂载 vision encoder 时，使用内置离线 RapidOCR 提取图片文字并构造纯文本消息。"""
+                        ocr_blocks: list[str] = []
+                        for img_item in image_attachment_items:
+                            img_path = img_item.get("file_path") or ""
+                            img_name = img_item.get("name") or "image"
+                            ocr_txt, ocr_engine = await asyncio.to_thread(
+                                attachment_service.extract_image_ocr_text,
+                                img_path,
+                            )
+                            if ocr_txt:
+                                ocr_blocks.append(
+                                    f"### 图片 `{img_name}` ({ocr_engine} 离线文字识别结果)\n```text\n{ocr_txt}\n```"
+                                )
+                            else:
+                                ocr_blocks.append(
+                                    f"### 图片 `{img_name}`\n(内置离线 RapidOCR 未提取到文字，可能是纯图形/照片；如需深度分析请在任务模式读取磁盘路径 `{img_path}`)"
+                                )
+                        ocr_section = ""
+                        if ocr_blocks:
+                            ocr_section = (
+                                "\n\n【本地离线 RapidOCR 自动识图降级内容】:\n"
+                                "检测到当前本地模型服务端尚未挂载 `vision encoder`（不支持直接接收 `image_url` 二进制图片），"
+                                "AgentHub 已自动通过内置离线 `RapidOCR` 提取图片全部文字内容供你直接分析：\n\n"
+                                + "\n\n".join(ocr_blocks)
+                            )
+                        return sanitized_history + [{"role": "user", "content": prompt_with_attachments + ocr_section}]
+
+                    if vision_temporarily_disabled and image_attachment_items:
+                        custom_msgs = await _build_ocr_fallback_messages()
+                    elif supports_oai_vision:
                         user_oai_content: Any = [
                             {"type": "text", "text": prompt_with_attachments + non_multimodal_note},
                             *[
@@ -487,9 +539,10 @@ class EnginePoolService:
                                 for b in image_blobs
                             ],
                         ]
+                        custom_msgs = sanitized_history + [{"role": "user", "content": user_oai_content}]
                     else:
                         user_oai_content = prompt_with_attachments + non_multimodal_note
-                    custom_msgs = sanitized_history + [{"role": "user", "content": user_oai_content}]
+                        custom_msgs = sanitized_history + [{"role": "user", "content": user_oai_content}]
                     est_prompt_tokens = (
                         estimate_tokens(system_instruction)
                         + (8 if system_instruction else 0)
@@ -503,8 +556,8 @@ class EnginePoolService:
                         model_name=target_m,
                         estimated_prompt_tokens=est_prompt_tokens,
                     )
-                    full_custom_text = ""
-                    full_thinking_text = ""
+                    full_custom_text: str = ""
+                    full_thinking_text: str = ""
                     think_splitter = ThinkStreamSplitter() if task_role == "primary" else None
                     stream_completed = False
                     should_persist_on_abort = False
@@ -558,33 +611,50 @@ class EnginePoolService:
                             while custom_downgrades:
                                 yield custom_downgrades.pop(0)
                         elif ptype in ("openai_compat", "ollama", "llama_server"):
-                            default_local_url = (
-                                "http://127.0.0.1:8080/v1"
-                                if ptype == "llama_server"
-                                else ("http://127.0.0.1:11434/v1" if ptype == "ollama" else "")
-                            )
+                            from ..core.provider_adapter import VisionEncoderNotSupportedError
+
                             default_local_key = "local" if ptype in ("ollama", "llama_server") else ""
                             should_persist_on_abort = True
-                            async for ch in provider_adapter.stream_openai_compatible(
-                                base_url=prov.get("base_url") or default_local_url,
-                                api_key=prov.get("api_key") or default_local_key,
-                                model_name=target_m,
-                                messages=custom_msgs,
-                                system_instruction=system_instruction,
-                                temperature=temperature,
-                                on_usage=lambda u, t: collector.record_raw_usage(usage=u, timings=t),
-                                emit_thinking_tags=(task_role == "primary"),
-                            ):
-                                if cancel_event and cancel_event.is_set():
-                                    break
-                                for seg_kind, seg_text in _split_custom_segments(ch):
-                                    collector.mark_chunk(seg_text)
-                                    if seg_kind == "thinking":
-                                        full_thinking_text += seg_text
-                                        yield {"type": "thinking_chunk", "content": seg_text, "account": prov_name}
-                                    else:
-                                        full_custom_text += seg_text
-                                        yield {"type": "chunk", "content": seg_text, "account": prov_name}
+
+                            async def _consume_oai_stream(req_msgs: list[dict[str, Any]]) -> AsyncGenerator[dict[str, Any], None]:
+                                nonlocal full_custom_text, full_thinking_text
+                                async for ch in provider_adapter.stream_openai_compatible(
+                                    base_url=eff_oai_base_url,
+                                    api_key=prov.get("api_key") or default_local_key,
+                                    model_name=target_m,
+                                    messages=req_msgs,
+                                    system_instruction=system_instruction,
+                                    temperature=temperature,
+                                    on_usage=lambda u, t: collector.record_raw_usage(usage=u, timings=t),
+                                    emit_thinking_tags=(task_role == "primary"),
+                                ):
+                                    if cancel_event and cancel_event.is_set():
+                                        break
+                                    for seg_kind, seg_text in _split_custom_segments(ch):
+                                        collector.mark_chunk(seg_text)
+                                        if seg_kind == "thinking":
+                                            full_thinking_text += seg_text
+                                            yield {"type": "thinking_chunk", "content": seg_text, "account": prov_name}
+                                        else:
+                                            full_custom_text += seg_text
+                                            yield {"type": "chunk", "content": seg_text, "account": prov_name}
+
+                            try:
+                                async for evt in _consume_oai_stream(custom_msgs):
+                                    yield evt
+                            except VisionEncoderNotSupportedError:
+                                if not image_attachment_items:
+                                    raise
+                                if task_role == "primary":
+                                    ocr_hint_msg = (
+                                        "检测到模型服务端未挂载 vision encoder（不支持直接传图），"
+                                        "已自动切换内置离线 RapidOCR 提取图片文字并重试...\n"
+                                    )
+                                    full_thinking_text += ocr_hint_msg
+                                    yield {"type": "thinking_chunk", "content": ocr_hint_msg, "account": prov_name}
+                                fallback_msgs = await _build_ocr_fallback_messages()
+                                async for evt in _consume_oai_stream(fallback_msgs):
+                                    yield evt
                         elif ptype == "anthropic":
                             should_persist_on_abort = True
                             async for ch in provider_adapter.stream_anthropic(
@@ -760,7 +830,7 @@ class EnginePoolService:
                         not cls._is_cli_account(a)
                         and (
                             a.status == "active"
-                            or (a.status == "cooldown" and str(a.cooldown_until or "") <= now_str_check)
+                            or (a.status == "cooldown" and (a.cooldown_until or "") <= now_str_check)
                         )
                         for a in all_accs
                     )
@@ -800,7 +870,7 @@ class EnginePoolService:
                     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
                     for cand in await AccountRepository.get_all():
                         is_cand_ready = cand.status == "active" or (
-                            cand.status == "cooldown" and str(cand.cooldown_until or "") <= now_utc
+                            cand.status == "cooldown" and (cand.cooldown_until or "") <= now_utc
                         )
                         if not is_cand_ready:
                             continue
@@ -826,7 +896,7 @@ class EnginePoolService:
                         if cand.auth_type != "api_key":
                             continue
                         if cand.status == "active" or (
-                            cand.status == "cooldown" and str(cand.cooldown_until or "") <= now_utc
+                            cand.status == "cooldown" and (cand.cooldown_until or "") <= now_utc
                         ):
                             api_key_fallback = cand
                             break
@@ -945,8 +1015,8 @@ class EnginePoolService:
                 }
 
             tracker.record_request_start()
-            full_response_text = ""
-            full_thinking_text = ""
+            full_response_text: str = ""
+            full_thinking_text: str = ""
             legacy_splitter = ThinkStreamSplitter() if task_role == "primary" else None
             encountered_rate_limit = False
             encountered_auth_error = False

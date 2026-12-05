@@ -31,6 +31,10 @@ class PendingApprovalCall(BaseModel):
     policy_level: PolicyLevel = Field("L2", description="安全拦截级别 (L0/L1/L2)")
     risk_reason: str = Field(..., description="触发拦截的高危原因描述")
     snapshot_path: str | None = Field(None, description="已生成的安全快照路径 (针对 L1/L2)")
+    timeout_action: Literal["approve_once", "reject"] = Field(
+        "approve_once",
+        description="20秒倒计时结束无操作时的默认动作：常规操作自动放行(approve_once)，极危操作自动封锁(reject)",
+    )
 
 
 class LoopStepItem(BaseModel):

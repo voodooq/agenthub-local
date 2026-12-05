@@ -40,8 +40,9 @@ import {
   Code2,
   ArrowDown,
   Mic,
-  MicOff,
+  Check,
 } from 'lucide-react';
+import { startVoiceRecorder, VoiceRecorderController } from '@/utils/audioRecorder';
 
 import { useDevDebugMode } from '@/hooks/useDevDebugMode';
 import { useDeviceProfile } from '@/hooks/useDeviceProfile';
@@ -240,7 +241,13 @@ function DesktopWorkbench() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [canUsePcVoice, setCanUsePcVoice] = useState(false);
   const [isPcVoiceListening, setIsPcVoiceListening] = useState(false);
-  const pcVoiceRecRef = useRef<any>(null);
+  const [isPcVoiceTranscribing, setIsPcVoiceTranscribing] = useState(false);
+  const [pcVoiceDurationSec, setPcVoiceDurationSec] = useState(0);
+  const [pcVoiceLevel, setPcVoiceLevel] = useState(0);
+  const [pcVoiceNotice, setPcVoiceNotice] = useState<string | null>(null);
+  const pcVoiceRecorderRef = useRef<VoiceRecorderController | null>(null);
+  const pcVoiceTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const pcVoiceNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [hasMountedKb, setHasMountedKb] = useState(false);
   const [isSkillPickerOpen, setIsSkillPickerOpen] = useState(false);
   const [selectedSopSkill, setSelectedSopSkill] = useState<SkillItem | null>(null);
@@ -762,14 +769,137 @@ function DesktopWorkbench() {
     prevCanvasOpenRef.current = canvasState.isOpen;
   }, [canvasState.isOpen]);
 
-  // 检测 PC 端安全上下文语音输入支持（非 HTTPS 局域网 IP 访问时不强占按钮位）
+  const showPcVoiceNotice = useCallback((msg: string) => {
+    setPcVoiceNotice(msg);
+    if (pcVoiceNoticeTimerRef.current) {
+      clearTimeout(pcVoiceNoticeTimerRef.current);
+    }
+    pcVoiceNoticeTimerRef.current = setTimeout(() => {
+      setPcVoiceNotice((prev) => (prev === msg ? null : prev));
+    }, 3800);
+  }, []);
+
+  const clearPcVoiceTimer = useCallback(() => {
+    if (pcVoiceTimerRef.current) {
+      clearInterval(pcVoiceTimerRef.current);
+      pcVoiceTimerRef.current = null;
+    }
+  }, []);
+
+  const stopAndTranscribePcVoice = useCallback(async () => {
+    const controller = pcVoiceRecorderRef.current;
+    if (!controller) return;
+    pcVoiceRecorderRef.current = null;
+    clearPcVoiceTimer();
+    setIsPcVoiceListening(false);
+    setPcVoiceLevel(0);
+    setIsPcVoiceTranscribing(true);
+
+    try {
+      const wavBlob = await controller.stop();
+      if (!wavBlob || wavBlob.size <= 44) {
+        showPcVoiceNotice('录音时长过短，请重试');
+        return;
+      }
+      const fd = new FormData();
+      fd.append('file', wavBlob, 'voice_input.wav');
+      const res = await apiFetch('/api/v1/audio/transcriptions', {
+        method: 'POST',
+        body: fd,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showPcVoiceNotice(data?.detail || '语音转写服务暂不可用，请检查录音或配置 ASR');
+        return;
+      }
+      const transcript = String(data?.text || '').trim();
+      if (!transcript) {
+        showPcVoiceNotice(data?.detail || '未识别到清晰人声，请靠近麦克风重试');
+        return;
+      }
+      setInputPrompt((prev) => {
+        const next = prev ? `${prev.trimEnd()} ${transcript}` : transcript;
+        return next;
+      });
+      requestAnimationFrame(() => {
+        textareaRef.current?.focus();
+      });
+    } catch (err: any) {
+      showPcVoiceNotice(err?.message || '语音识别请求失败，请重试');
+    } finally {
+      setIsPcVoiceTranscribing(false);
+      setPcVoiceDurationSec(0);
+    }
+  }, [clearPcVoiceTimer, showPcVoiceNotice]);
+
+  const cancelPcVoiceRecording = useCallback(() => {
+    const controller = pcVoiceRecorderRef.current;
+    pcVoiceRecorderRef.current = null;
+    clearPcVoiceTimer();
+    if (controller) {
+      controller.cancel();
+    }
+    setIsPcVoiceListening(false);
+    setPcVoiceLevel(0);
+    setPcVoiceDurationSec(0);
+  }, [clearPcVoiceTimer]);
+
+  const startPcVoiceRecording = useCallback(async () => {
+    if (isPcVoiceListening || isPcVoiceTranscribing) return;
+    setPcVoiceNotice(null);
+    setPcVoiceDurationSec(0);
+    setPcVoiceLevel(0);
+    try {
+      const controller = await startVoiceRecorder({
+        maxDurationSec: 60,
+        onLevel: (lv) => setPcVoiceLevel(lv),
+        onMaxDurationReached: () => {
+          void stopAndTranscribePcVoice();
+        },
+      });
+      pcVoiceRecorderRef.current = controller;
+      setIsPcVoiceListening(true);
+      clearPcVoiceTimer();
+      pcVoiceTimerRef.current = setInterval(() => {
+        setPcVoiceDurationSec((sec) => sec + 1);
+      }, 1000);
+    } catch (err: any) {
+      cancelPcVoiceRecording();
+      const rawMsg = String(err?.message || err?.name || '');
+      if (/NotAllowedError|Permission|denied/i.test(rawMsg)) {
+        showPcVoiceNotice('麦克风权限被拒绝，请在系统或浏览器中允许麦克风访问');
+      } else if (/NotFoundError|device/i.test(rawMsg)) {
+        showPcVoiceNotice('未检测到可用的麦克风输入设备');
+      } else {
+        showPcVoiceNotice(rawMsg || '无法启动麦克风录音，请检查设备权限');
+      }
+    }
+  }, [
+    cancelPcVoiceRecording,
+    clearPcVoiceTimer,
+    isPcVoiceListening,
+    isPcVoiceTranscribing,
+    showPcVoiceNotice,
+    stopAndTranscribePcVoice,
+  ]);
+
+  // 检测 PC 端安全上下文语音输入支持（基于 MediaRecorder / WebAudio WAV 采集，不再依赖谷歌 SpeechRecognition）
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    const hasSpeech = Boolean(
-      (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition
-    );
-    setCanUsePcVoice(Boolean(window.isSecureContext && hasSpeech));
-  }, []);
+    const isLocalOrigin = ['localhost', '127.0.0.1'].includes(window.location.hostname);
+    const hasGetUserMedia = Boolean(navigator.mediaDevices?.getUserMedia);
+    setCanUsePcVoice(Boolean((window.isSecureContext || isLocalOrigin) && hasGetUserMedia));
+    return () => {
+      if (pcVoiceRecorderRef.current) {
+        pcVoiceRecorderRef.current.cancel();
+        pcVoiceRecorderRef.current = null;
+      }
+      clearPcVoiceTimer();
+      if (pcVoiceNoticeTimerRef.current) {
+        clearTimeout(pcVoiceNoticeTimerRef.current);
+      }
+    };
+  }, [clearPcVoiceTimer]);
 
   // 检测是否挂载/发布了知识库，新建对话时默认进入 Task 模式
   useEffect(() => {
@@ -5492,44 +5622,63 @@ function DesktopWorkbench() {
                         onOpenAccountModal={() => setIsAccountOpen(true)}
                       />
 
-                      {/* PC 端语音输入（仅在 window.isSecureContext 且支持语音识别时按需显示） */}
+                      {/* PC 端语音输入（基于纯内存 16kHz WAV 采集 + 离线/云端多级 ASR，摆脱谷歌 SpeechRecognition 依赖） */}
                       {canUsePcVoice && !isStreaming && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (isPcVoiceListening && pcVoiceRecRef.current) {
-                              pcVoiceRecRef.current.stop();
-                              setIsPcVoiceListening(false);
-                              return;
-                            }
-                            const SpeechRec =
-                              (window as any).SpeechRecognition ||
-                              (window as any).webkitSpeechRecognition;
-                            if (!SpeechRec) return;
-                            const rec = new SpeechRec();
-                            rec.lang = 'zh-CN';
-                            rec.interimResults = false;
-                            rec.onresult = (ev: any) => {
-                              const transcript = ev.results?.[0]?.[0]?.transcript || '';
-                              if (transcript) {
-                                setInputPrompt((prev) => (prev ? `${prev} ${transcript}` : transcript));
-                              }
-                            };
-                            rec.onend = () => setIsPcVoiceListening(false);
-                            rec.onerror = () => setIsPcVoiceListening(false);
-                            pcVoiceRecRef.current = rec;
-                            setIsPcVoiceListening(true);
-                            rec.start();
-                          }}
-                          className={`p-2 rounded-full transition-colors ${
-                            isPcVoiceListening
-                              ? 'bg-emerald-500/20 text-emerald-500 animate-pulse'
-                              : 'text-muted-foreground hover:text-foreground hover:bg-surface-50'
-                          }`}
-                          title={isPcVoiceListening ? '点击停止语音识别' : '语音输入'}
-                        >
-                          {isPcVoiceListening ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
-                        </button>
+                        <div className="relative flex items-center gap-1">
+                          {pcVoiceNotice && (
+                            <div className="absolute bottom-full right-0 mb-2 whitespace-nowrap px-2.5 py-1.5 rounded-lg bg-rose-500/95 text-white text-[11px] shadow-lg z-30 pointer-events-none">
+                              {pcVoiceNotice}
+                            </div>
+                          )}
+                          {isPcVoiceListening ? (
+                            <div className="flex items-center gap-1.5 pl-2.5 pr-1 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/40 text-emerald-400">
+                              <div className="flex items-end gap-0.5 h-3.5" aria-hidden="true">
+                                {[0.45, 0.9, 0.65, 1].map((scale, idx) => (
+                                  <span
+                                    key={idx}
+                                    className="w-0.5 rounded-full bg-emerald-400 transition-all duration-75"
+                                    style={{
+                                      height: `${Math.max(25, Math.min(100, Math.round((0.2 + pcVoiceLevel * 0.8) * scale * 100)))}%`,
+                                    }}
+                                  />
+                                ))}
+                              </div>
+                              <span className="text-[11px] font-mono tabular-nums">
+                                {`${String(Math.floor(pcVoiceDurationSec / 60)).padStart(2, '0')}:${String(pcVoiceDurationSec % 60).padStart(2, '0')}`}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => void stopAndTranscribePcVoice()}
+                                className="p-1 rounded-full bg-emerald-500 hover:bg-emerald-400 text-white transition-colors"
+                                title="结束录音并识别文字"
+                              >
+                                <Check className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={cancelPcVoiceRecording}
+                                className="p-1 rounded-full hover:bg-rose-500/20 text-muted-foreground hover:text-rose-400 transition-colors"
+                                title="取消录音"
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            </div>
+                          ) : isPcVoiceTranscribing ? (
+                            <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-full bg-surface-100 border border-border text-xs text-muted-foreground">
+                              <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-500" />
+                              <span>识别中...</span>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => void startPcVoiceRecording()}
+                              className="p-2 rounded-full transition-colors text-muted-foreground hover:text-foreground hover:bg-surface-50"
+                              title="语音输入（点击开始录音）"
+                            >
+                              <Mic className="w-4 h-4" />
+                            </button>
+                          )}
+                        </div>
                       )}
 
                       {/* 发送 / 停止生成切换按钮 */}
