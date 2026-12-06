@@ -696,7 +696,10 @@ class ChannelGateway:
                 if inbound.text and inbound.text not in ("[收到图片消息]", "[收到语音消息]", "[收到媒体附件]", "[收到文件消息]"):
                     prompt_sections.append(inbound.text)
                 elif not prompt_sections:
-                    prompt_sections.append(inbound.text)
+                    if media_attachments and inbound.text == "[收到图片消息]":
+                        prompt_sections.append("[收到用户发送的图片，请直接识别图片画面内容并做出回应]")
+                    else:
+                        prompt_sections.append(inbound.text)
                 eff_user_msg = "\n\n".join(prompt_sections)
 
                 preferred_wd = getattr(self, "_session_workdirs", {}).get(session_key, "")

@@ -293,6 +293,21 @@ class EnginePoolService:
                             f"- ⚠️ 真实文件与全量读取约束: 该文件已真实落盘于上述路径。若预览仅展示前几行或大表被截断，严禁仅凭预览推断全表或自行创建 Mock/示例数据替代，必须使用脚本直接读取上述路径全量解析！\n"
                             f"- 文档内容预览:\n```text\n{preview_txt}\n```"
                         )
+                elif (category == "image" or effective_mime.startswith("image/")) and (
+                    att_dict.get("data") or att_dict.get("base64")
+                ):
+                    has_visual_or_pdf = True
+                    raw_b64 = str(att_dict.get("data") or att_dict.get("base64") or "").strip()
+                    if "," in raw_b64 and raw_b64.startswith("data:"):
+                        raw_b64 = raw_b64.split(",", 1)[1]
+                    if raw_b64:
+                        inline_blobs.append({"mime_type": effective_mime, "data": raw_b64})
+                        if not attachments_inline_only:
+                            att_sections.append(
+                                f"【用户附带上传的图片附件】:\n"
+                                f"- 文件名: `{name}`\n"
+                                f"- 说明: 图片已通过多模态视觉通道内联传输，请直接识别画面内容并回答。"
+                            )
                 elif not attachments_inline_only:
                     att_sections.append(
                         f"【用户提及附件】: `{name}` (本地磁盘暂未定位到文件 `{file_path}`；严禁自造 Mock 文件替代，请核查沙盒清单或向用户报错确认)"

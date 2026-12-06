@@ -185,6 +185,9 @@ function detectMediaMimeAndExt(buf, fallbackMime, fallbackName) {
   if (headAscii.includes('#!SILK_V3')) {
     mime = 'audio/silk';
     ext = '.silk';
+  } else if (headAscii.startsWith('RIFF') && head.length >= 12 && head.subarray(8, 12).toString('latin1') === 'WEBP') {
+    mime = 'image/webp';
+    ext = '.webp';
   } else if (headAscii.startsWith('RIFF')) {
     mime = 'audio/wav';
     ext = '.wav';
@@ -197,6 +200,9 @@ function detectMediaMimeAndExt(buf, fallbackMime, fallbackName) {
   } else if (headAscii.startsWith('ID3') || (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0)) {
     mime = 'audio/mpeg';
     ext = '.mp3';
+  } else if (headAscii.startsWith('GIF87a') || headAscii.startsWith('GIF89a')) {
+    mime = 'image/gif';
+    ext = '.gif';
   } else if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
     mime = 'image/png';
     ext = '.png';
@@ -215,11 +221,14 @@ function detectMediaMimeAndExt(buf, fallbackMime, fallbackName) {
 }
 
 async function downloadAndDecryptIlinkMedia(mediaObj, fallbackAesKey = '', directUrl = '') {
+  const fullUrl = String(mediaObj?.full_url || mediaObj?.download_full_url || '').trim();
   const eqp = String(
     mediaObj?.encrypt_query_param || mediaObj?.encrypted_query_param || ''
   ).trim();
   let downloadUrl = '';
-  if (eqp) {
+  if (fullUrl) {
+    downloadUrl = fullUrl;
+  } else if (eqp) {
     downloadUrl = `${DEFAULT_ILINK_CDN_BASE}/download?encrypted_query_param=${encodeURIComponent(eqp)}`;
   } else {
     downloadUrl = String(directUrl || mediaObj?.url || mediaObj?.cdn_url || '').trim();
@@ -352,7 +361,8 @@ async function extractAndHydrateIlinkMsg(msg) {
     if (item.type === 2 || item.image_item) {
       const img = item.image_item || item;
       mediaSources.push({
-        mediaObj: img.media || img,
+        mediaObj: img.hd_media || img.media || img.thumb_media || img,
+        backupMediaObj: img.media && img.hd_media ? img.media : img.thumb_media || null,
         fallbackAesKey: String(img.aeskey || img.aes_key || ''),
         directUrl: String(img.url || img.pic_url || img.cdn_url || img.aeskey_url || ''),
       });
@@ -378,7 +388,10 @@ async function extractAndHydrateIlinkMsg(msg) {
     const src = mediaSources[i];
     if (!att || !src) continue;
     if (att.kind === 'image' && !att.base64) {
-      const dl = await downloadAndDecryptIlinkMedia(src.mediaObj, src.fallbackAesKey, src.directUrl);
+      let dl = await downloadAndDecryptIlinkMedia(src.mediaObj, src.fallbackAesKey, src.directUrl);
+      if (!dl && src.backupMediaObj) {
+        dl = await downloadAndDecryptIlinkMedia(src.backupMediaObj, src.fallbackAesKey, src.directUrl);
+      }
       if (dl) {
         att.base64 = dl.base64;
         const meta = detectMediaMimeAndExt(dl.buffer, att.mime_type, att.name);

@@ -7,6 +7,7 @@
 3. 零外部强制依赖的多格式内容提取：纯文本容错解码、.xlsx (openpyxl 优先 + zipfile/xml 兜底)、.docx/.pptx (标准库 zipfile/xml)。
 4. 跨步/跨轮路径防失忆：通过标准化 <agenthub_attachments> 锚点持久化物理绝对路径，并在历史上下文回放时展开，根治 `./attachments FileNotFoundError`。
 """
+import base64
 import hashlib
 import io
 import json
@@ -857,6 +858,35 @@ class AttachmentService:
             d = dict(att) if isinstance(att, dict) else att.model_dump()
             src_path = cls._locate_existing_source_file(d)
             if src_path is None:
+                # 兼容微信/IM 渠道仅通过内存 Base64 (data/base64) 传入的媒体附件，直接落盘至当前工作区沙盒
+                raw_inline_b64 = str(d.get("data") or d.get("base64") or "").strip()
+                if raw_inline_b64:
+                    try:
+                        if "," in raw_inline_b64 and raw_inline_b64.startswith("data:"):
+                            raw_inline_b64 = raw_inline_b64.split(",", 1)[1]
+                        inline_bytes = base64.b64decode(raw_inline_b64)
+                        if inline_bytes:
+                            preferred_name = str(d.get("name") or "").strip() or "attachment.bin"
+                            saved = await cls.save_bytes_to_workspace_attachments(
+                                workspace_id=eff_ws_id,
+                                safe_name=preferred_name,
+                                raw_bytes=inline_bytes,
+                                conversation_id=conversation_id,
+                                register_artifact=True,
+                            )
+                            d["name"] = saved["stored_name"]
+                            d["file_path"] = saved["file_path"]
+                            d["rel_path"] = saved["rel_path"]
+                            d["url"] = saved["url"]
+                            if not d.get("size_str"):
+                                d["size_str"] = cls.format_size_str(len(inline_bytes))
+                            d.pop("data", None)
+                            d.pop("base64", None)
+                            logger.info(
+                                f"[AttachmentService] 已将内存 Base64 附件 `{preferred_name}` 落盘至工作区 [{eff_ws_id}]: {saved['file_path']}"
+                            )
+                    except Exception as b64_err:
+                        logger.warning(f"[AttachmentService] 内存 Base64 附件落盘失败: {b64_err}")
                 normalized_list.append(d)
                 continue
 
@@ -874,6 +904,8 @@ class AttachmentService:
                 d["file_path"] = str(src_path.resolve())
                 d["rel_path"] = rel_path
                 d["url"] = f"/api/v1/chat/uploads/ws/{quote(eff_ws_id, safe='')}/{quote(stored_name, safe='')}"
+                d.pop("data", None)
+                d.pop("base64", None)
                 try:
                     from ..repository.artifact_repository import ArtifactRepository
 
@@ -912,6 +944,8 @@ class AttachmentService:
             d["url"] = saved["url"]
             if not d.get("size_str"):
                 d["size_str"] = cls.format_size_str(len(raw_bytes))
+            d.pop("data", None)
+            d.pop("base64", None)
             logger.info(
                 f"[AttachmentService] 已自动将附件 `{preferred_name}` 迁入工作区 [{eff_ws_id}] 沙盒: {saved['file_path']}"
             )

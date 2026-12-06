@@ -378,22 +378,44 @@ class MediaProcessor:
 
     # ────────────────────────── 2. 无 GPU 图片文字 OCR 与 Vision 打包 ──────────────────────────
 
+    @staticmethod
+    def _sniff_image_mime_and_ext(image_bytes: bytes, fallback_mime: str = "image/jpeg") -> tuple[str, str]:
+        """根据文件头魔数精确识别图片 MIME 类型与标准后缀。"""
+        if image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png", ".png"
+        if image_bytes.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg", ".jpg"
+        if image_bytes.startswith((b"GIF87a", b"GIF89a")):
+            return "image/gif", ".gif"
+        if len(image_bytes) >= 12 and image_bytes[:4] == b"RIFF" and image_bytes[8:12] == b"WEBP":
+            return "image/webp", ".webp"
+        low = (fallback_mime or "image/jpeg").lower()
+        if "png" in low:
+            return "image/png", ".png"
+        if "webp" in low:
+            return "image/webp", ".webp"
+        if "gif" in low:
+            return "image/gif", ".gif"
+        return "image/jpeg", ".jpg"
+
     async def analyze_image_bytes(
         self,
         image_bytes: bytes,
         mime_type: str = "image/jpeg",
     ) -> dict[str, Any]:
-        """纯 CPU 调用 RapidOCR（2 线程）提取图片文字，同时编码 Base64 供云端 Vision 通道透传。"""
+        """纯 CPU 调用 RapidOCR（2 线程）提取图片文字，落盘缓存并返回 file_path 与 Base64 载荷。"""
         if not image_bytes:
-            return {"ocr_text": "", "base64": "", "mime_type": mime_type}
+            return {"ocr_text": "", "base64": "", "mime_type": mime_type, "file_path": ""}
 
+        eff_mime, ext = self._sniff_image_mime_and_ext(image_bytes, mime_type)
         cache_dir = self.get_cache_dir()
-        ext = ".png" if "png" in mime_type.lower() else ".jpg"
         tmp_img = cache_dir / f"img_{int(time.time())}_{uuid.uuid4().hex[:8]}{ext}"
+        saved_file_path = ""
         try:
             tmp_img.write_bytes(image_bytes)
-        except Exception:
-            pass
+            saved_file_path = str(tmp_img.resolve())
+        except Exception as write_err:
+            logger.debug(f"[MediaProcessor] 写入临时图片缓存异常: {write_err}")
 
         ocr_text = ""
         async with self._cpu_infer_sem:
@@ -412,8 +434,10 @@ class MediaProcessor:
         return {
             "ocr_text": ocr_text,
             "base64": b64_data,
-            "mime_type": mime_type or "image/jpeg",
-            "data_uri": f"data:{mime_type or 'image/jpeg'};base64,{b64_data}",
+            "mime_type": eff_mime,
+            "ext": ext,
+            "file_path": saved_file_path,
+            "data_uri": f"data:{eff_mime};base64,{b64_data}",
         }
 
     # ────────────────────────── 3. 可选轻量语音合成 (edge-tts) ──────────────────────────
@@ -670,13 +694,22 @@ class MediaProcessor:
                     if img_res.get("ocr_text"):
                         ocr_texts.append(img_res["ocr_text"])
                     if img_res.get("base64"):
+                        det_ext = str(img_res.get("ext") or ".jpg")
+                        stem = Path(fname or f"wechat_image_{idx + 1}").stem or f"wechat_image_{idx + 1}"
+                        eff_img_name = f"{stem}{det_ext}"
                         image_attachments.append(
                             {
-                                "name": fname or f"image_{idx}.jpg",
+                                "name": eff_img_name,
+                                "file_path": img_res.get("file_path") or "",
                                 "mime_type": img_res["mime_type"],
+                                "category": "image",
                                 "data": img_res["base64"],
                             }
                         )
+                else:
+                    file_summaries.append(
+                        f"[系统提示: 收到图片消息 `{fname}`，但从上游渠道 CDN 下载图片字节流为空或已过期，请提示用户重新发送一次图片]"
+                    )
 
             elif kind == "file":
                 raw_bytes = await self._load_attachment_bytes(att)
