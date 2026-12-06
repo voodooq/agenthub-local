@@ -247,6 +247,27 @@ export function linkifyBareFilePathsInMarkdown(markdown: string): string {
       }
     }
 
+    // 2.5 跳过 LaTeX 数学公式区间 ($$...$$ 与单行 $...$)，防止公式内分式或符号被误转为文件链接
+    if (markdown[i] === '$') {
+      if (markdown[i + 1] === '$') {
+        const closeBlock = markdown.indexOf('$$', i + 2);
+        if (closeBlock !== -1) {
+          flushProse();
+          output.push(markdown.slice(i, closeBlock + 2));
+          i = closeBlock + 2;
+          continue;
+        }
+      } else {
+        const closeInline = markdown.indexOf('$', i + 1);
+        if (closeInline !== -1 && !markdown.slice(i + 1, closeInline).includes('\n')) {
+          flushProse();
+          output.push(markdown.slice(i, closeInline + 1));
+          i = closeInline + 1;
+          continue;
+        }
+      }
+    }
+
     // 3. 跳过既有 Markdown 链接/图片 [label](href) 或 ![alt](src)
     if ((markdown[i] === '!' && markdown[i + 1] === '[') || markdown[i] === '[') {
       const startIdx = i;

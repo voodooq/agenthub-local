@@ -2,7 +2,11 @@
 
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import {
+  CHAT_REHYPE_PLUGINS,
+  CHAT_REMARK_PLUGINS,
+  normalizeMathMarkdown,
+} from '@/utils/mathNormalizer';
 import {
   Send,
   Square,
@@ -4469,7 +4473,8 @@ function DesktopWorkbench() {
                                 <div className="text-emerald-950 dark:text-emerald-100 break-anywhere space-y-2.5">
                                   {userBody && (
                                     <ReactMarkdown
-                                      remarkPlugins={[remarkGfm]}
+                                      remarkPlugins={CHAT_REMARK_PLUGINS}
+                                      rehypePlugins={CHAT_REHYPE_PLUGINS}
                                       components={{
                                         img({ node, src, alt, ...props }: any) {
                                           if (!src) return null;
@@ -4492,7 +4497,7 @@ function DesktopWorkbench() {
                                         },
                                       }}
                                     >
-                                      {userBody}
+                                      {normalizeMathMarkdown(userBody)}
                                     </ReactMarkdown>
                                   )}
 

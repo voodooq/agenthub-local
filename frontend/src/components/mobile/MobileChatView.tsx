@@ -2,7 +2,11 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import {
+  CHAT_REHYPE_PLUGINS,
+  CHAT_REMARK_PLUGINS,
+  normalizeMathMarkdown,
+} from '@/utils/mathNormalizer';
 import {
   BookPlus,
   Check,
@@ -417,7 +421,8 @@ export function MobileChatView({
                   {cleanContent ? (
                     <div className="chat-markdown-body prose prose-sm max-w-none text-foreground dark:prose-invert [&_p]:my-2 [&_ul]:my-2 [&_ol]:my-2 break-anywhere">
                       <ReactMarkdown
-                        remarkPlugins={[remarkGfm]}
+                        remarkPlugins={CHAT_REMARK_PLUGINS}
+                        rehypePlugins={CHAT_REHYPE_PLUGINS}
                         components={{
                           pre: ({ children }) => <>{children}</>,
                           code: ({ className, children, ...props }) => {
@@ -456,7 +461,7 @@ export function MobileChatView({
                           ),
                         }}
                       >
-                        {cleanContent}
+                        {normalizeMathMarkdown(cleanContent)}
                       </ReactMarkdown>
                     </div>
                   ) : isLatestStreaming ? (

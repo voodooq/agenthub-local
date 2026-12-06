@@ -2,7 +2,12 @@
 
 import React, { createContext, useContext, useMemo } from 'react';
 import ReactMarkdown, { defaultUrlTransform, Components } from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+
+import {
+  CHAT_REHYPE_PLUGINS,
+  CHAT_REMARK_PLUGINS,
+  normalizeMathMarkdown,
+} from '@/utils/mathNormalizer';
 
 import { CodeBlock } from '@/components/CodeBlock';
 import { GeneratedFileChip } from '@/components/GeneratedFileChip';
@@ -20,8 +25,6 @@ import {
   InquirySubmitAction,
   PlanStepItem,
 } from '@/types';
-
-const REMARK_PLUGINS = [remarkGfm];
 
 interface MarkdownMessageRuntimeContextValue {
   isStreaming: boolean;
@@ -396,9 +399,10 @@ function AssistantMarkdownMessageInner({
   const renderedMarkdown = useMemo(() => {
     const normalizedEscaped = normalizeEscapedContent(content);
     const normalizedInquiry = normalizeInteractiveInquiryMarkdown(normalizedEscaped);
+    const normalizedMath = normalizeMathMarkdown(normalizedInquiry);
     return isStreaming
-      ? normalizedInquiry
-      : linkifyBareFilePathsInMarkdown(normalizedInquiry);
+      ? normalizedMath
+      : linkifyBareFilePathsInMarkdown(normalizedMath);
   }, [content, isStreaming]);
 
   const contextValue = useMemo<MarkdownMessageRuntimeContextValue>(
@@ -447,7 +451,8 @@ function AssistantMarkdownMessageInner({
       >
         {content ? (
           <ReactMarkdown
-            remarkPlugins={REMARK_PLUGINS}
+            remarkPlugins={CHAT_REMARK_PLUGINS}
+            rehypePlugins={CHAT_REHYPE_PLUGINS}
             urlTransform={markdownUrlTransform}
             components={STABLE_MARKDOWN_COMPONENTS}
           >

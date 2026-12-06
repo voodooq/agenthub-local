@@ -2,7 +2,11 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import {
+  CHAT_REHYPE_PLUGINS,
+  CHAT_REMARK_PLUGINS,
+  normalizeMathMarkdown,
+} from '@/utils/mathNormalizer';
 import {
   BookOpen,
   Check,
@@ -893,15 +897,19 @@ export function WikiWorkspaceView() {
                       placeholder="输入 Markdown 正文，支持 [[词条名]] 双向链接..."
                     />
                     <div className="p-4 rounded-md border border-border bg-surface-card overflow-y-auto prose prose-sm dark:prose-invert max-w-none text-xs leading-relaxed">
-                      <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                        {preprocessWikiLinks(draftMarkdown)}
+                      <ReactMarkdown
+                        remarkPlugins={CHAT_REMARK_PLUGINS}
+                        rehypePlugins={CHAT_REHYPE_PLUGINS}
+                      >
+                        {normalizeMathMarkdown(preprocessWikiLinks(draftMarkdown))}
                       </ReactMarkdown>
                     </div>
                   </div>
                 ) : (
                   <div className="max-w-3xl prose prose-sm dark:prose-invert prose-slate text-sm leading-relaxed">
                     <ReactMarkdown
-                      remarkPlugins={[remarkGfm]}
+                      remarkPlugins={CHAT_REMARK_PLUGINS}
+                      rehypePlugins={CHAT_REHYPE_PLUGINS}
                       components={{
                         a: ({ href, children }) => {
                           if (href && href.startsWith('wikilink://')) {
@@ -926,7 +934,9 @@ export function WikiWorkspaceView() {
                         },
                       }}
                     >
-                      {preprocessWikiLinks(selectedPage.markdown_content || '*暂无正式正文*')}
+                      {normalizeMathMarkdown(
+                        preprocessWikiLinks(selectedPage.markdown_content || '*暂无正式正文*')
+                      )}
                     </ReactMarkdown>
                   </div>
                 )}

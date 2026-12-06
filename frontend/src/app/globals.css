@@ -200,6 +200,24 @@ html[data-chat-density='large'] {
   margin: 0.9rem 0;
 }
 
+/* KaTeX 数学公式在深浅色主题与窄屏容器下的自适应排版 */
+.katex {
+  font-size: 1.04em;
+  color: inherit;
+}
+
+.katex-display {
+  margin: 0.65rem 0;
+  padding: 0.25rem 0.1rem;
+  overflow-x: auto;
+  overflow-y: hidden;
+  max-width: 100%;
+}
+
+.katex-display > .katex {
+  white-space: nowrap;
+}
+
 /* 长文本防截断与自然折行 */
 .break-anywhere {
   overflow-wrap: anywhere;
