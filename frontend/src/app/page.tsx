@@ -3257,6 +3257,7 @@ function DesktopWorkbench() {
         const oldCid = effectiveConvId || activeConvIdRef.current;
         if (oldCid) {
           activeStreamsMapRef.current.delete(oldCid);
+          markConvRunning(oldCid, false);
         }
         const newCid = pendingRollover.new_conversation_id;
         const wasViewingOld = !oldCid || activeConvIdRef.current === oldCid;
@@ -4035,27 +4036,27 @@ function DesktopWorkbench() {
         onDrop={handleMainDrop}
         className="flex-1 flex flex-col h-full overflow-hidden relative"
       >
-        {/* 拖拽放置上传视觉遮罩 */}
+        {/* 拖拽放置上传视觉遮罩（实心背景+毛玻璃双主题适配，彻底隔绝底层文字透出） */}
         {activeNavHub === 'chat' && isDraggingFiles && (
-          <div className="pointer-events-none absolute inset-0 z-40 flex items-center justify-center p-6 bg-background/90 animate-fade-in">
-            <div className="w-full max-w-xl rounded-3xl border-2 border-dashed border-emerald-500/80 bg-emerald-500/[0.06] px-8 py-10 flex flex-col items-center text-center shadow-2xl">
-              <div className="w-14 h-14 rounded-2xl bg-emerald-500/15 border border-emerald-500/35 flex items-center justify-center mb-4">
-                <UploadCloud className="w-7 h-7 text-emerald-500 animate-bounce" />
+          <div className="pointer-events-none absolute inset-0 z-40 flex items-center justify-center p-6 bg-white/85 dark:bg-[#0d1117]/85 backdrop-blur-md animate-fade-in">
+            <div className="w-full max-w-xl rounded-3xl border-2 border-dashed border-sky-500/75 dark:border-sky-400/70 bg-white dark:bg-[#161b22] px-8 py-10 flex flex-col items-center text-center shadow-2xl">
+              <div className="w-14 h-14 rounded-2xl bg-sky-500/12 dark:bg-sky-400/15 border border-sky-500/30 dark:border-sky-400/30 flex items-center justify-center mb-4">
+                <UploadCloud className="w-7 h-7 text-sky-600 dark:text-sky-400 animate-bounce" />
               </div>
-              <div className="text-base font-bold text-foreground mb-1.5">
+              <div className="text-base font-bold text-slate-900 dark:text-zinc-100 mb-1.5">
                 松手即可放置上传附件
               </div>
-              <div className="text-xs text-muted-foreground leading-relaxed mb-4">
+              <div className="text-xs text-slate-500 dark:text-zinc-400 leading-relaxed mb-4">
                 不支持的格式、压缩包、可执行程序或超限文件将自动拦截并说明原因
               </div>
               <div className="flex flex-wrap items-center justify-center gap-2 text-[11px]">
-                <span className="px-2.5 py-1 rounded-full bg-surface-100 border border-border text-foreground/90">
+                <span className="px-2.5 py-1 rounded-full bg-slate-100 dark:bg-zinc-800/80 border border-slate-200 dark:border-zinc-700 text-slate-700 dark:text-zinc-200">
                   图片 PNG/JPG/WebP/GIF ≤ 10 MB
                 </span>
-                <span className="px-2.5 py-1 rounded-full bg-surface-100 border border-border text-foreground/90">
+                <span className="px-2.5 py-1 rounded-full bg-slate-100 dark:bg-zinc-800/80 border border-slate-200 dark:border-zinc-700 text-slate-700 dark:text-zinc-200">
                   文档 PDF (≤ 10 MB) · Word/Excel/PPT (≤ 5 MB)
                 </span>
-                <span className="px-2.5 py-1 rounded-full bg-surface-100 border border-border text-foreground/90">
+                <span className="px-2.5 py-1 rounded-full bg-slate-100 dark:bg-zinc-800/80 border border-slate-200 dark:border-zinc-700 text-slate-700 dark:text-zinc-200">
                   TXT/MD/CSV/JSON/代码 ≤ 5 MB · 最多 {MAX_ATTACHMENTS_PER_MESSAGE} 个
                 </span>
               </div>
@@ -4473,9 +4474,9 @@ function DesktopWorkbench() {
                         />
                       )}
 
-                      {/* 确定性事实视图与长期记忆引用溯源微提示 */}
+                      {/* 确定性事实视图与长期记忆引用溯源微提示（低饱和度极简胶囊） */}
                       {!isUser && (aggregatedFactRefs.length > 0 || aggregatedMemoryRefs.length > 0) && (
-                        <div className="flex flex-wrap items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           {aggregatedFactRefs.length > 0 && (
                             <button
                               type="button"
@@ -4483,10 +4484,10 @@ function DesktopWorkbench() {
                                 setMemoryHubInitialTab('facts');
                                 setIsMemoryHubOpen(true);
                               }}
-                              className="flex items-center space-x-1.5 px-2.5 py-1 rounded-lg bg-teal-500/10 hover:bg-teal-500/15 border border-teal-500/25 text-[11px] text-teal-700 dark:text-teal-300 transition-colors"
+                              className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-md bg-slate-100/80 hover:bg-slate-200/70 dark:bg-zinc-800/60 dark:hover:bg-zinc-800 border border-slate-200/70 dark:border-zinc-700/50 text-[11px] text-slate-500 dark:text-zinc-400 transition-colors"
                               title={aggregatedFactRefs.map((f) => `• [${f.scope === 'global' ? '全局' : '工作区'}] ${f.fact_key} = ${f.fact_value}`).join('\n')}
                             >
-                              <span>📌 已激活 {aggregatedFactRefs.length} 项工作区确定性事实（点击查看双时间轴）</span>
+                              <span>已激活 {aggregatedFactRefs.length} 项工作区事实</span>
                             </button>
                           )}
                           {aggregatedMemoryRefs.length > 0 && (
@@ -4496,11 +4497,11 @@ function DesktopWorkbench() {
                                 setMemoryHubInitialTab('memories');
                                 setIsMemoryHubOpen(true);
                               }}
-                              className="flex items-center space-x-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/15 border border-emerald-500/20 text-[11px] text-emerald-600 dark:text-emerald-400 transition-colors"
+                              className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-md bg-slate-100/80 hover:bg-slate-200/70 dark:bg-zinc-800/60 dark:hover:bg-zinc-800 border border-slate-200/70 dark:border-zinc-700/50 text-[11px] text-slate-500 dark:text-zinc-400 transition-colors"
                               title={aggregatedMemoryRefs.map((m) => `• ${m.content}`).join('\n')}
                             >
-                              <Brain className="w-3 h-3 text-emerald-500" />
-                              <span>已引用 {aggregatedMemoryRefs.length} 条长期个人偏好（点击查看或管理）</span>
+                              <Brain className="w-3 h-3 text-slate-400 dark:text-zinc-500" />
+                              <span>已引用 {aggregatedMemoryRefs.length} 条长期偏好</span>
                             </button>
                           )}
                         </div>
@@ -4560,7 +4561,7 @@ function DesktopWorkbench() {
                             <div
                               className={`max-w-[92%] md:max-w-[85%] break-anywhere gemini-msg-enter ${
                                 isUser
-                                  ? 'rounded-2xl px-4 py-2.5 text-[14px] leading-[1.68] shadow-xs bg-emerald-100 dark:bg-emerald-950/70 text-emerald-950 dark:text-emerald-100 border border-emerald-300/60 dark:border-emerald-500/30 rounded-tr-sm'
+                                  ? 'rounded-2xl px-4 py-2.5 text-[14px] leading-[1.68] shadow-2xs bg-slate-100 dark:bg-[#1e242c] text-slate-900 dark:text-zinc-100 border border-slate-200/80 dark:border-zinc-700/50 rounded-tr-sm'
                                   : 'py-1 text-[14.5px] leading-[1.72] text-foreground'
                               }`}
                             >
@@ -4568,7 +4569,7 @@ function DesktopWorkbench() {
                             (() => {
                               const { cleanContent: userBody, parsedAttachments } = parseMessageAttachments(msg.content);
                               return (
-                                <div className="text-emerald-950 dark:text-emerald-100 break-anywhere space-y-2.5">
+                                <div className="text-slate-900 dark:text-zinc-100 break-anywhere space-y-2.5">
                                   {userBody && (
                                     <ReactMarkdown
                                       remarkPlugins={CHAT_REMARK_PLUGINS}
@@ -4839,6 +4840,7 @@ function DesktopWorkbench() {
                                   filePaths={verifiedDeliverablePaths}
                                   workspaceId={activeWorkspaceId}
                                   verifiedMap={verifiedMap}
+                                  onPreviewFile={(targetPath) => handlePreviewGeneratedFile(targetPath)}
                                   onSavedToast={(toastText) => showFloatingToast(toastText, 'success', 3800)}
                                 />
                               )}
@@ -5009,7 +5011,7 @@ function DesktopWorkbench() {
                             executedByAccount={msg.executed_by_account}
                             turnMetricsSummary={
                               msg.token_stats
-                                ? `Turn ${msg.token_stats.turn_id || index} · 上下文 ${Math.round((msg.token_stats.context_tokens || 0) / 100) / 10}k · TTFT ${Math.round(msg.token_stats.ttft_ms || 0)}ms`
+                                ? `${(Math.round((msg.token_stats.context_tokens || 0) / 100) / 10)}k 个词元 · 首字 ${Math.round(msg.token_stats.ttft_ms || 0)}ms`
                                 : undefined
                             }
                             onModifyTone={handleModifyTone}

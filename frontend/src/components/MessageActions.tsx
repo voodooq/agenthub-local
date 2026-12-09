@@ -157,6 +157,12 @@ export function MessageActions({
           </div>
         )}
       </div>
+
+      {turnMetricsSummary && (
+        <span className="ml-2 text-[11px] text-slate-400 dark:text-zinc-500 font-mono tabular-nums truncate">
+          {turnMetricsSummary}
+        </span>
+      )}
     </div>
   );
 }
