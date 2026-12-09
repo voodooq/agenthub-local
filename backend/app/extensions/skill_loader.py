@@ -1788,7 +1788,7 @@ class SkillLoader:
             return []
         collected: list[str] = []
         for raw_sid in skill_ids:
-            sid = str(raw_sid or "").strip()
+            sid = (raw_sid or "").strip()
             if not sid:
                 continue
             # 兼容前端/仓储中可能携带的 l1_ / l2_ 前缀

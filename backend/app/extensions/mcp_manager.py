@@ -97,7 +97,7 @@ def expand_env_placeholders(headers: dict[str, Any] | None) -> tuple[dict[str, s
     missing_vars: list[str] = []
 
     for raw_k, raw_v in headers.items():
-        k = str(raw_k).strip()
+        k = raw_k.strip()
         if not k:
             continue
         val_str = str(raw_v if raw_v is not None else "")
@@ -379,7 +379,7 @@ class _StdioMCPConnection(BaseMCPConnection):
         merged_env = os.environ.copy()
         merged_env["PYTHONIOENCODING"] = "utf-8"
         merged_env.update(self.custom_env)
-        cmd_list = [resolved_cmd] + [str(a) for a in self.args]
+        cmd_list = [resolved_cmd] + list(self.args)
 
         try:
             self.proc = subprocess.Popen(
@@ -1007,10 +1007,12 @@ class _RemoteHttpMCPConnection(BaseMCPConnection):
                         resolved_post_url = urljoin(self.url, raw_ep)
                         if not is_same_origin(resolved_post_url, self.url):
                             self._last_error = f"SSE endpoint 跨源拦截: {resolved_post_url} 与主地址 {self.url} 不同源"
-                            self._sse_ready_event.set()
+                            if self._sse_ready_event is not None:
+                                self._sse_ready_event.set()
                             return False
                         self._post_endpoint = resolved_post_url
-                        self._sse_ready_event.set()
+                        if self._sse_ready_event is not None:
+                            self._sse_ready_event.set()
                         return True
 
                     if payload_str and payload_str != "[DONE]":
@@ -1237,7 +1239,7 @@ class MCPManager:
             if name not in servers:
                 self._connections.pop(name, None)
         self._managed_servers = {
-            str(k): {**dict(v), "managed_by_master": True}
+            k: {**dict(v), "managed_by_master": True}
             for k, v in (servers or {}).items()
             if isinstance(v, dict)
         }
@@ -1496,8 +1498,10 @@ class MCPManager:
                 return_exceptions=True,
             )
             for res in results:
-                if isinstance(res, tuple) and res[1]:
-                    server_tools[res[0]] = res[1]
+                if not isinstance(res, BaseException):
+                    srv_name_res, srv_tools = res
+                    if srv_tools:
+                        server_tools[srv_name_res] = srv_tools
 
         return server_tools
 
@@ -1547,7 +1551,7 @@ class MCPManager:
 
     async def get_tools_by_servers(self, server_names: list[str] | set[str]) -> list[dict[str, Any]]:
         """按指定 MCP Server 名称集合返回对应完整工具 Schema 列表。"""
-        targets = {str(s).strip() for s in (server_names or []) if str(s).strip()}
+        targets = {s.strip() for s in (server_names or []) if s.strip()}
         if not targets:
             return []
         server_tools = await self._collect_enabled_tools_by_server()
