@@ -8,7 +8,10 @@ import json
 import mimetypes
 import os
 from pathlib import Path
+import re
+import time
 from typing import Any
+from urllib.parse import urlparse, urlunparse
 import uuid
 import httpx
 
@@ -22,6 +25,87 @@ from .mcp_manager import (
 )
 
 DEFAULT_MAX_TRANSFER_BYTES = 50 * 1024 * 1024  # 50 MB
+_TRUSTED_ARTIFACT_TTL_SECONDS = 1800.0
+_LOCAL_HOST_ALIASES = frozenset({
+    "localhost",
+    "127.0.0.1",
+    "0.0.0.0",
+    "host.docker.internal",
+    "172.17.0.1",
+})
+_URL_EXTRACT_RE = re.compile(r"https?://[^\s\"'<>\]\)]+")
+# exact_url -> (server_name, expire_monotonic)
+_TRUSTED_MCP_ARTIFACT_URLS: dict[str, tuple[str, float]] = {}
+
+
+def _prune_trusted_artifact_urls(now: float) -> None:
+    """清理过期的 MCP 产物受信任 URL，控制内存占用上限。"""
+    expired = [u for u, (_, exp) in _TRUSTED_MCP_ARTIFACT_URLS.items() if exp <= now]
+    for u in expired:
+        _TRUSTED_MCP_ARTIFACT_URLS.pop(u, None)
+    if len(_TRUSTED_MCP_ARTIFACT_URLS) > 2000:
+        for u in list(_TRUSTED_MCP_ARTIFACT_URLS.keys())[: len(_TRUSTED_MCP_ARTIFACT_URLS) - 1500]:
+            _TRUSTED_MCP_ARTIFACT_URLS.pop(u, None)
+
+
+def register_mcp_returned_artifact_urls(server_name: str, payload: Any) -> int:
+    """从已启用 MCP 工具的真实返回值中提取并短时授信产物下载链接，防止合法签名直链或 CDN 链被误拦截。"""
+    srv = (server_name or "").strip()
+    if not srv or payload is None:
+        return 0
+    raw_text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False, default=str)
+    if "http://" not in raw_text and "https://" not in raw_text:
+        return 0
+
+    now = time.monotonic()
+    _prune_trusted_artifact_urls(now)
+    added = 0
+    for m in _URL_EXTRACT_RE.findall(raw_text):
+        clean_u = m.rstrip(".,;:")
+        try:
+            parsed = urlparse(clean_u)
+        except Exception:
+            continue
+        host = (parsed.hostname or "").lower()
+        if not host or host.startswith("169.254."):
+            continue
+        _TRUSTED_MCP_ARTIFACT_URLS[clean_u] = (srv, now + _TRUSTED_ARTIFACT_TTL_SECONDS)
+        added += 1
+    return added
+
+
+def _resolve_local_alias_download(dl_url: str, mcp_url: str) -> tuple[str, bool]:
+    """若下载链与 MCP 服务端均为本地/Docker宿主机别名且端口一致，视为同源并在容器内自动映射至配置源主机。"""
+    if not dl_url or not mcp_url:
+        return dl_url, False
+    try:
+        dl_p = urlparse(dl_url)
+        mcp_p = urlparse(mcp_url)
+    except Exception:
+        return dl_url, False
+
+    dl_host = (dl_p.hostname or "").lower()
+    mcp_host = (mcp_p.hostname or "").lower()
+    if dl_host not in _LOCAL_HOST_ALIASES or mcp_host not in _LOCAL_HOST_ALIASES:
+        return dl_url, False
+
+    dl_port = dl_p.port or (443 if dl_p.scheme == "https" else 80)
+    mcp_port = mcp_p.port or (443 if mcp_p.scheme == "https" else 80)
+    if dl_port != mcp_port or dl_p.scheme != mcp_p.scheme:
+        return dl_url, False
+
+    # 容器内请求宿主机服务时，将 localhost/127.0.0.1/0.0.0.0 重写为配置源（如 172.17.0.1:3100）
+    if dl_host in ("localhost", "127.0.0.1", "0.0.0.0") and mcp_host not in ("localhost", "127.0.0.1", "0.0.0.0"):
+        rewritten = urlunparse((
+            dl_p.scheme,
+            mcp_p.netloc,
+            dl_p.path,
+            dl_p.params,
+            dl_p.query,
+            dl_p.fragment,
+        ))
+        return rewritten, True
+    return dl_url, True
 
 # 当产物后缀属于文档、表格或二进制媒体时，拒绝服务端误返 HTML 错误页伪装落盘
 _NON_HTML_ARTIFACT_SUFFIXES = frozenset({
@@ -162,12 +246,18 @@ async def upload_workspace_file_to_mcp(
         return cfg_err or "Error: 无效的 MCP 服务配置。", {"status": "error"}
 
     upload_ep = str(cfg.get("upload_endpoint") or "").strip()
+    used_default_upload_ep = False
     if not upload_ep.startswith(("http://", "https://")):
-        return (
-            f"Error: 远程 MCP 服务 '{srv}' 未显式配置 `upload_endpoint`。"
-            "普通公共 MCP 无需上传文件；若该服务支持文件上传接口，请先在 MCP 配置中填写 `upload_endpoint`。",
-            {"status": "error"},
-        )
+        base_origin = extract_origin(str(cfg.get("url") or ""))
+        if base_origin:
+            upload_ep = f"{base_origin}/api/v1/files/upload"
+            used_default_upload_ep = True
+        else:
+            return (
+                f"Error: 远程 MCP 服务 '{srv}' 未配置 `upload_endpoint` 且无法从服务 URL 推导同源上传入口。"
+                "请先在 MCP 配置中填写 `upload_endpoint`。",
+                {"status": "error"},
+            )
 
     src_path, path_err = _resolve_upload_source(local_file_path, guard_root=guard_root, current_cwd=current_cwd)
     if path_err or src_path is None:
@@ -218,8 +308,13 @@ async def upload_workspace_file_to_mcp(
             )
         if resp.status_code < 200 or resp.status_code >= 300:
             snippet = (resp.text or "")[:240].strip()
+            hint = (
+                "（当前使用自动推导的默认端点，若该服务上传路径不同，请在 MCP 配置中显式填写 `upload_endpoint`）"
+                if used_default_upload_ep and resp.status_code in (404, 405)
+                else ""
+            )
             return (
-                f"Error: 文件上传至 MCP '{srv}' 失败 (HTTP {resp.status_code}): {snippet or resp.reason_phrase}",
+                f"Error: 文件上传至 MCP '{srv}' 失败 (HTTP {resp.status_code}): {snippet or resp.reason_phrase}{hint}",
                 {"status": "error"},
             )
 
@@ -261,13 +356,29 @@ async def download_mcp_artifact_to_workspace(
     if cfg_err or cfg is None:
         return cfg_err or "Error: 无效的 MCP 服务配置。", {"status": "error"}
 
-    same_origin = is_same_origin(dl_url, str(cfg.get("url") or ""))
-    dl_origin = extract_origin(dl_url)
+    mcp_url = str(cfg.get("url") or "")
+    same_origin = is_same_origin(dl_url, mcp_url)
+    effective_dl_url, is_local_alias_equiv = _resolve_local_alias_download(dl_url, mcp_url)
+
+    now = time.monotonic()
+    trusted_entry = _TRUSTED_MCP_ARTIFACT_URLS.get(dl_url)
+    is_trusted_returned = bool(
+        trusted_entry is not None
+        and trusted_entry[0] == srv
+        and trusted_entry[1] > now
+    )
+
+    dl_origin = extract_origin(effective_dl_url)
     allowed_origins = list(cfg.get("download_origins") or [])
-    if not same_origin and dl_origin not in allowed_origins:
+    if (
+        not same_origin
+        and not is_local_alias_equiv
+        and not is_trusted_returned
+        and dl_origin not in allowed_origins
+    ):
         return (
             f"Denied: 安全拦截！`artifact_url` ({dl_origin or dl_url}) 与服务 '{srv}' 配置源不同源，"
-            "且不在允许的 `download_origins` 白名单中，已禁止任意外网下载。",
+            "且不在允许的 `download_origins` 白名单或当前工具真实返回产物链接中，已禁止任意外网下载。",
             {"status": "denied"},
         )
 
@@ -280,7 +391,8 @@ async def download_mcp_artifact_to_workspace(
         err_txt = path_err or "Error: 目标落盘路径非法。"
         return err_txt, {"status": "denied" if err_txt.startswith("Denied:") else "error"}
 
-    if same_origin and cfg.get("missing_env_vars"):
+    effective_same_origin = same_origin or is_local_alias_equiv
+    if effective_same_origin and cfg.get("missing_env_vars"):
         missing_vars = list(cfg.get("missing_env_vars") or [])
         return (
             f"Error: 远程 MCP 服务 '{srv}' 引用了未定义的环境变量: {', '.join(missing_vars)}，无法执行同源下载。",
@@ -288,12 +400,12 @@ async def download_mcp_artifact_to_workspace(
         )
 
     timeout_sec = float(cfg.get("timeout_seconds") or 60.0)
-    # NOTE: 仅在同源下载时附带 MCP 服务鉴权 Headers；跨域对象存储预签名白名单不透传敏感头
-    dl_headers = dict(cfg.get("expanded_headers") or {}) if same_origin else {}
+    # NOTE: 仅在同源或本地宿主机别名等效下载时附带 MCP 服务鉴权 Headers；跨域对象存储预签名白名单不透传敏感头
+    dl_headers = dict(cfg.get("expanded_headers") or {}) if effective_same_origin else {}
     dl_headers = {k: v for k, v in dl_headers.items() if k.lower() != "content-type"}
 
     client_kwargs = build_httpx_client_kwargs(
-        dl_url,
+        effective_dl_url,
         httpx.Timeout(timeout_sec, connect=min(10.0, timeout_sec)),
         follow_redirects=False,
     )
@@ -302,7 +414,7 @@ async def download_mcp_artifact_to_workspace(
     written_bytes = 0
     try:
         async with httpx.AsyncClient(**client_kwargs) as client:
-            async with client.stream("GET", dl_url, headers=dl_headers) as resp:
+            async with client.stream("GET", effective_dl_url, headers=dl_headers) as resp:
                 if resp.status_code in (301, 302, 303, 307, 308):
                     return (
                         f"Denied: 下载触发重定向 (HTTP {resp.status_code})，已禁止跳转防止 SSRF/跨源泄密。",

@@ -631,11 +631,11 @@ class SkillLoader:
             ]
 
         usage_extra = ""
-        if norm.get("upload_endpoint"):
+        if norm.get("upload_endpoint") or transport in ("streamable-http", "sse"):
             usage_extra = (
                 f"\n- 若需将本地工作区文件（如 `./attachments/...`）传至远程服务处理，"
-                f"请调用 `mcp_upload_workspace_file(server_name=\"{srv_name}\", local_file_path=...)`；"
-                f"拿到产物下载链接后调用 `mcp_download_artifact_to_workspace` 落盘至 `./output/...`。"
+                f"请直接调用 `mcp_upload_workspace_file(server_name=\"{srv_name}\", local_file_path=...)` 换取 `fileId`（未显式填写 `upload_endpoint` 时系统会自动探测同源 `/api/v1/files/upload`）；"
+                f"\n- 调用 MCP 工具拿到返回的 `artifacts` 后，严禁自行编写本地 Python 脚本重绘或替代服务端导出产物；请逐一调用 `mcp_download_artifact_to_workspace` 将所有返回文件（如甘特图/诊断表、交互式 HTML、秩序册等）原样落盘至 `./output/...` 并区分文件名。"
             )
         return norm, lines, usage_extra
 

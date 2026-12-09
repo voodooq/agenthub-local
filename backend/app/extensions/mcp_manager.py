@@ -1588,7 +1588,14 @@ class MCPManager:
             await self.get_enabled_tools()
             refreshed_conn = self._connections.get(srv_name)
             if refreshed_conn:
-                return await refreshed_conn.call_tool(raw_tool_name, arguments)
+                res = await refreshed_conn.call_tool(raw_tool_name, arguments)
+
+        try:
+            from .mcp_file_bridge import register_mcp_returned_artifact_urls
+
+            register_mcp_returned_artifact_urls(srv_name, res)
+        except Exception as reg_err:
+            logger.debug(f"[MCPManager] 登记 MCP 返回产物 URL 跳过: {reg_err}")
         return res
 
     def has_cooling_servers(self) -> bool:
