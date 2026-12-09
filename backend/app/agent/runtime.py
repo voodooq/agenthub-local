@@ -274,15 +274,29 @@ class AgentRuntime:
         collapse_anchor_turn_id: int = 0,
         extra_activate_servers: list[str] | set[str] | None = None,
         allowed_tools: list[str] | None = None,
+        allowed_mcp_servers: list[str] | set[str] | None = None,
         include_swarm: bool = False,
         skip_mcp: bool = False,
+        only_explicit_mcp: bool = False,
     ) -> tuple[list[dict[str, Any]], str]:
-        """装配 Agent 模式可用工具集（支持 MCP 两段式目录、Swarm 原语按需挂载与工具白名单过滤）。"""
+        """装配 Agent 模式可用工具集（支持 MCP 两段式目录、SKILL/专家绑定预激活与工具白名单过滤）。"""
         all_builtin = ToolProtocolAdapter.get_builtin_tools()
         active_tools: list[dict[str, Any]] = list(all_builtin)
         if include_swarm:
             active_tools.extend(ToolProtocolAdapter.get_swarm_tools())
         mcp_catalog_prompt = ""
+
+        allowed_mcp_set: set[str] = {
+            str(s).strip() for s in (allowed_mcp_servers or []) if str(s).strip()
+        }
+        for raw_t in (allowed_tools or []):
+            t_clean = str(raw_t or "").strip()
+            if t_clean.startswith("mcp_server:") and len(t_clean) > len("mcp_server:"):
+                allowed_mcp_set.add(t_clean.split(":", 1)[1].strip())
+            elif t_clean.startswith("mcp__") and t_clean.endswith("__*"):
+                parts = t_clean.split("__")
+                if len(parts) >= 3 and parts[1].strip():
+                    allowed_mcp_set.add(parts[1].strip())
 
         def _filter_allowed(tools_list: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if not allowed_tools:
@@ -290,10 +304,44 @@ class AgentRuntime:
             allow_set = {t.strip() for t in allowed_tools if t.strip()}
             if not allow_set:
                 return tools_list
-            return [t for t in tools_list if str(t.get("name", "")).strip() in allow_set]
+            filtered: list[dict[str, Any]] = []
+            for t in tools_list:
+                t_name = str(t.get("name", "")).strip()
+                if t_name in allow_set:
+                    filtered.append(t)
+                    continue
+                if allowed_mcp_set:
+                    if t_name == "discover_mcp_tools":
+                        filtered.append(t)
+                        continue
+                    if t_name.startswith("mcp__"):
+                        parts = t_name.split("__", 2)
+                        if len(parts) == 3 and parts[1] in allowed_mcp_set:
+                            filtered.append(t)
+                            continue
+            return filtered
 
-        if skip_mcp:
-            # IM 渠道不加载桌面端 MCP，彻底避免远程 MCP 超时拖慢微信/企微响应
+        explicit_servers: list[str] = list(
+            dict.fromkeys(
+                str(s).strip()
+                for s in [*(extra_activate_servers or []), *sorted(allowed_mcp_set)]
+                if str(s).strip()
+            )
+        )
+
+        if skip_mcp and not explicit_servers:
+            # IM 渠道未显式绑定任何 MCP 时不加载桌面端全局 MCP，避免远程 MCP 超时拖慢响应
+            return _filter_allowed(active_tools), ""
+
+        if only_explicit_mcp:
+            # IM 访客等强隔离场景：仅拉起当前授权专家/SKILL 显式绑定的 MCP，严禁暴露未授权桌面 MCP
+            if not explicit_servers:
+                return _filter_allowed(active_tools), ""
+            try:
+                explicit_tools = await mcp_manager.get_tools_by_servers(explicit_servers)
+                active_tools.extend(explicit_tools)
+            except Exception as exp_err:
+                logger.warning(f"加载显式授权 MCP 工具异常 ({explicit_servers}): {exp_err}")
             return _filter_allowed(active_tools), ""
 
         prev_anchor = cls._mcp_anchor_by_conv.get(conv_id, 0)
@@ -315,20 +363,18 @@ class AgentRuntime:
         total_schema_chars = int(catalog.get("total_schema_chars") or 0)
         servers_meta: dict[str, list[dict[str, str]]] = catalog.get("servers") or {}
 
-        if total_tools == 0:
+        if total_tools == 0 and not explicit_servers:
             return _filter_allowed(active_tools), ""
 
         # 工具总数 <= 5 且 Schema 体积 <= 2000 字符时直接全量挂载，免去额外 discover 往返
-        if total_tools <= 5 and total_schema_chars <= 2000:
+        if total_tools > 0 and total_tools <= 5 and total_schema_chars <= 2000:
             active_tools.extend(catalog.get("all_tools") or [])
             return _filter_allowed(active_tools), ""
 
-        # 两段式延迟挂载：按显式请求、关键词与热区历史单调递增激活 Server
-        if extra_activate_servers:
-            for srv in extra_activate_servers:
-                s_clean = srv.strip()
-                if s_clean in servers_meta:
-                    activated_set.add(s_clean)
+        # 两段式延迟挂载：按专家/SKILL 显式绑定、关键词与热区历史单调递增激活 Server
+        for srv in explicit_servers:
+            if srv in servers_meta or not servers_meta:
+                activated_set.add(srv)
 
         query_lower = (user_message or "").lower()
         for srv_name in servers_meta.keys():
@@ -355,7 +401,7 @@ class AgentRuntime:
                 logger.warning(f"按需加载已激活 MCP 工具异常: {act_err}")
 
         mcp_catalog_prompt = str(catalog.get("catalog_text") or "").strip()
-        return _filter_allowed(active_tools), ("" if allowed_tools else mcp_catalog_prompt)
+        return _filter_allowed(active_tools), ("" if (allowed_tools and not allowed_mcp_set) else mcp_catalog_prompt)
 
     _CHITCHAT_GREETING_RE = re.compile(
         r"^\s*(?:你好|您好|hi+|hello+|hey+|早安|早上好|下午好|晚上好|在吗|在不在|谢谢|多谢|感谢|再见|拜拜|晚安|你是谁|你叫什么|你能做什么|你会什么|介绍一下你自己|讲个笑话|陪我聊聊天)[！!。.?？\s]*$",
@@ -1098,18 +1144,23 @@ class AgentRuntime:
                 logger.debug(f"[AgentRuntime] 沙盒工作区反查专家 ID 跳过: {e}")
 
         effective_grounding = grounding_config
-        if not effective_grounding and agent_id:
+        agent_bound_skill_ids: list[str] = []
+        agent_bound_mcp_servers: list[str] = []
+        if agent_id:
             try:
                 from ..repository.agent_repository import AgentProfileRepository
                 ag_profile = await AgentProfileRepository.get_agent(agent_id)
                 if ag_profile:
-                    effective_grounding = ag_profile.get("grounding_config")
+                    if not effective_grounding:
+                        effective_grounding = ag_profile.get("grounding_config")
                     if not allowed_tools and ag_profile.get("allowed_tools"):
                         allowed_tools = ag_profile.get("allowed_tools")
                     if not allowed_write_dirs and ag_profile.get("allowed_write_dirs"):
                         allowed_write_dirs = ag_profile.get("allowed_write_dirs")
+                    agent_bound_skill_ids = list(ag_profile.get("skill_ids") or [])
+                    agent_bound_mcp_servers = list(ag_profile.get("mcp_servers") or [])
             except Exception as ag_err:
-                logger.debug(f"[AgentRuntime] 加载专家 {agent_id} 防幻觉配置跳过: {ag_err}")
+                logger.debug(f"[AgentRuntime] 加载专家 {agent_id} 防幻觉与能力绑定配置跳过: {ag_err}")
 
         # ── 模型温度能力嗅探与自适应压制 ──
         effective_temperature = temperature
@@ -1749,6 +1800,21 @@ class AgentRuntime:
             else None
         )
 
+        # 汇总本轮显式关联的 MCP 服务：专家直绑 MCP ∪ 专家所挂全部 SKILL 关联 MCP ∪ 本轮 /command 激活 SKILL 关联 MCP
+        all_bound_skill_ids = list(dict.fromkeys([*agent_bound_skill_ids, *pre_matched_ids]))
+        skill_linked_mcps = skill_loader.resolve_mcp_servers_for_skills(
+            all_bound_skill_ids,
+            workspace_root=target_cwd,
+        )
+        bound_mcp_servers: list[str] = list(
+            dict.fromkeys(
+                str(s).strip()
+                for s in [*agent_bound_mcp_servers, *skill_linked_mcps]
+                if str(s).strip()
+            )
+        )
+        im_only_explicit_mcp = caller_channel == "im_bot" and not owner_mode
+
         if active_scene == "agent":
             if is_planning_phase:
                 # 🛡️ 物理只读硬门控：规划态仅向模型暴露 L0 只读与记忆探测工具，写盘与终端完全隔离
@@ -1763,9 +1829,12 @@ class AgentRuntime:
                     conv_id=conv_id,
                     user_message=user_message,
                     collapse_anchor_turn_id=conv_collapse_anchor,
+                    extra_activate_servers=bound_mcp_servers,
                     allowed_tools=effective_allowed_tools,
+                    allowed_mcp_servers=bound_mcp_servers,
                     include_swarm=include_swarm_tools,
-                    skip_mcp=(caller_channel == "im_bot" and not owner_mode),
+                    skip_mcp=(im_only_explicit_mcp and not bound_mcp_servers),
+                    only_explicit_mcp=im_only_explicit_mcp,
                 )
 
             if not allow_biz_sql_for_run:
@@ -4229,6 +4298,26 @@ class AgentRuntime:
                         clean_sid = skill_name.lstrip("/")
                         if clean_sid and clean_sid not in active_skill_ids and not tool_output.startswith("Error:"):
                             active_skill_ids.append(clean_sid)
+                            # 若刚激活的 SKILL 关联了 MCP 服务，立即热挂载对应 MCP 工具 Schema
+                            newly_linked_mcps = skill_loader.resolve_mcp_servers_for_skills(
+                                [clean_sid],
+                                workspace_root=eff_ws_root,
+                            )
+                            if newly_linked_mcps:
+                                for msrv in newly_linked_mcps:
+                                    if msrv not in bound_mcp_servers:
+                                        bound_mcp_servers.append(msrv)
+                                active_tools, mcp_catalog_prompt = await self._assemble_agent_tools(
+                                    conv_id=conv_id,
+                                    user_message=user_message,
+                                    collapse_anchor_turn_id=int(ctx.get("collapse_anchor_turn_id") or conv_collapse_anchor),
+                                    extra_activate_servers=bound_mcp_servers,
+                                    allowed_tools=effective_allowed_tools,
+                                    allowed_mcp_servers=bound_mcp_servers,
+                                    include_swarm=include_swarm_tools,
+                                    skip_mcp=(im_only_explicit_mcp and not bound_mcp_servers),
+                                    only_explicit_mcp=im_only_explicit_mcp,
+                                )
                         compressed = f"[已加载专业技能 `{skill_name}` 操作规程与四元组清单]"
                         yield {
                             "type": "tool_end",

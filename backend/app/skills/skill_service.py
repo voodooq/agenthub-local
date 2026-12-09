@@ -75,24 +75,33 @@ def _resolve_project_root() -> Path:
 
 
 def _extract_frontmatter_fields(fm_text: str, default_name: str) -> dict[str, Any]:
-    """从 YAML Frontmatter 块提取核心展示字段与环境配置（兼容多行 YAML 描述）。"""
-    from ..extensions.skill_loader import evaluate_skill_environment, normalize_version_str, parse_yaml_frontmatter_kv
+    """从 YAML Frontmatter 块提取核心展示字段、关联 MCP 服务与环境配置（兼容多行 YAML 描述）。"""
+    from ..extensions.skill_loader import (
+        evaluate_skill_environment,
+        normalize_version_str,
+        parse_mcp_servers_from_frontmatter,
+        parse_yaml_frontmatter_kv,
+    )
 
     parsed: dict[str, Any] = {
         "name": default_name,
         "command": f"/{default_name}",
         "description": "",
         "version": "1.0.0",
+        "mcp_servers": [],
     }
     env_raw = None
+    loaded_yaml: dict[str, Any] | None = None
     try:
         import yaml
         loaded = yaml.safe_load(fm_text)
         if isinstance(loaded, dict):
+            loaded_yaml = loaded
             env_raw = loaded.get("environment")
     except Exception:
         pass
 
+    parsed["mcp_servers"] = parse_mcp_servers_from_frontmatter(fm_text, loaded_yaml)
     kv = parse_yaml_frontmatter_kv(fm_text)
     for k in ("name", "command", "description", "version", "updated_at", "category"):
         v = kv.get(k)
@@ -212,6 +221,7 @@ class SkillService:
             "has_sop": bool(parsed.get("has_sop", True)),
             "has_playbook": has_playbook,
             "version": parsed.get("version") or "1.0.0",
+            "mcp_servers": list(parsed.get("mcp_servers") or []),
             "category": infer_skill_category(
                 Path(folder_path).name, skill_name, parsed.get("description", ""), parsed.get("category")
             ),
@@ -516,9 +526,10 @@ class SkillService:
         sop_content: str,
         version: str = "1.0.0",
         updated_at: str | None = None,
+        mcp_servers: list[str] | None = None,
     ) -> dict[str, Any]:
         """
-        在当前工作区物理路径下持久化保存一个 L2 专属 Skill
+        在当前工作区物理路径下持久化保存一个 L2 专属 Skill（支持绑定多个 MCP 服务）
         """
         if not self.workspace_root:
             raise ValueError("未指定工作区物理路径，无法创建工作区专属技能")
@@ -542,6 +553,11 @@ class SkillService:
         from ..extensions.skill_loader import normalize_version_str
         norm_ver = normalize_version_str(version)
         upd_line = f"updated_at: {updated_at.strip()}\n" if updated_at and updated_at.strip() else ""
+        clean_mcps = list(dict.fromkeys(str(s).strip() for s in (mcp_servers or []) if str(s).strip()))
+        mcp_block = ""
+        if clean_mcps:
+            mcp_items_yaml = "\n".join(f"  - {srv}" for srv in clean_mcps)
+            mcp_block = f"mcp_servers:\n{mcp_items_yaml}\n"
 
         file_body = (
             f"---\n"
@@ -549,22 +565,78 @@ class SkillService:
             f"command: {cmd}\n"
             f"version: {norm_ver}\n"
             f"{upd_line}"
+            f"{mcp_block}"
             f"description: {description.strip()}\n"
             f"---\n\n"
             f"{sop_content.strip()}\n"
         )
         skill_file.write_text(file_body, encoding="utf-8")
         invalidate_skill_file_cache(skill_file)
-        logger.info(f"成功保存工作区专属技能: {skill_file}")
+        logger.info(f"成功保存工作区专属技能: {skill_file} (mcp_servers={clean_mcps})")
 
         return {
             "name": clean_name,
             "command": cmd,
             "version": norm_ver,
             "description": description.strip(),
+            "mcp_servers": clean_mcps,
             "scope": "workspace",
             "file_path": str(skill_file),
         }
+
+    def update_workspace_skill_mcp_servers(
+        self,
+        skill_name: str,
+        mcp_servers: list[str],
+    ) -> dict[str, Any] | None:
+        """原地更新工作区已有 SKILL.md 的关联 MCP 服务列表（保留原版本、描述与 SOP 正文）。"""
+        if not self.workspace_root:
+            raise ValueError("未指定工作区物理路径，无法更新工作区技能")
+
+        skill_dir = self.resolve_skill_dir(skill_name)
+        if not skill_dir:
+            return None
+        try:
+            skill_dir.resolve().relative_to(self.workspace_root.resolve())
+        except ValueError:
+            raise PermissionError("全局底座技能受保护，仅支持修改工作区专属技能的关联 MCP")
+
+        skill_file = skill_dir / "SKILL.md"
+        if not skill_file.is_file():
+            return None
+
+        from .skill_version_service import snapshot_skill_before_write
+        snapshot_skill_before_write(skill_dir, source="mcp_bind")
+
+        raw_text = skill_file.read_text(encoding="utf-8", errors="ignore")
+        clean_mcps = list(dict.fromkeys(str(s).strip() for s in (mcp_servers or []) if str(s).strip()))
+        mcp_block = ""
+        if clean_mcps:
+            mcp_block = "mcp_servers:\n" + "\n".join(f"  - {srv}" for srv in clean_mcps) + "\n"
+
+        match = _FRONTMATTER_RE.match(raw_text)
+        if match:
+            fm_text = match.group(1)
+            sop_body = (match.group(2) or "").strip()
+            # 清理旧的 mcp_servers 多行列表与单行 mcp_servers / mcp_server 字段
+            cleaned_fm = re.sub(
+                r"(?im)^mcp_servers\s*:\s*(?:\r?\n(?:[ \t]+-[ \t]+[^\r\n]+\r?\n?)*|[^\r\n]*\r?\n?)",
+                "",
+                fm_text,
+            )
+            cleaned_fm = re.sub(r"(?im)^mcp_server\s*:[^\r\n]*\r?\n?", "", cleaned_fm).strip()
+            new_fm = f"{cleaned_fm}\n{mcp_block}".strip() if mcp_block else cleaned_fm
+            new_body = f"---\n{new_fm}\n---\n\n{sop_body}\n"
+        else:
+            new_body = (
+                f"---\nname: {skill_dir.name}\ncommand: /{skill_dir.name}\n"
+                f"{mcp_block}---\n\n{raw_text.strip()}\n"
+            )
+
+        skill_file.write_text(new_body, encoding="utf-8")
+        invalidate_skill_file_cache(skill_file)
+        logger.info(f"已更新工作区技能 `{skill_dir.name}` 关联 MCP 服务: {clean_mcps}")
+        return self.get_skill_detail(skill_dir.name)
 
     def verify_and_stage_managed_skill(
         self,

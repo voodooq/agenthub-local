@@ -31,6 +31,7 @@ import {
   Target,
   Compass,
   Upload,
+  Puzzle,
 } from 'lucide-react';
 import { Workspace, SkillItem, AgentItem, GroundingConfig } from '@/types';
 import { SkillCategoryTabs, ALL_CATEGORY, filterSkillsByCategory } from './SkillCategoryTabs';
@@ -202,6 +203,10 @@ export function AgentsView({
   const [toolPresets, setToolPresets] = useState<
     Array<{ id: string; label: string; description: string; tools: string[] }>
   >([]);
+  const [availableMcpServers, setAvailableMcpServers] = useState<
+    Array<{ name: string; transport: string; description: string; enabled: boolean }>
+  >([]);
+  const [formMcpServers, setFormMcpServers] = useState<string[]>([]);
   const [toolAutoLinkNotice, setToolAutoLinkNotice] = useState<string | null>(null);
   const [generatedEvalCases, setGeneratedEvalCases] = useState<
     Array<{ type: string; input: string; expected_signal: string }>
@@ -243,6 +248,7 @@ export function AgentsView({
         if (!isMounted || !data) return;
         if (Array.isArray(data.tools)) setRegisteredTools(data.tools);
         if (Array.isArray(data.presets)) setToolPresets(data.presets);
+        if (Array.isArray(data.mcp_servers)) setAvailableMcpServers(data.mcp_servers);
       })
       .catch(() => {});
     const unsubscribe = subscribeSkillsUpdated(() => {
@@ -326,6 +332,7 @@ export function AgentsView({
     setFormAllowedTools('');
     setFormAllowedWriteDirs('');
     setSelectedSkillIds([]);
+    setFormMcpServers([]);
     setIsSkillPickerOpen(false);
     setSkillSearchQuery('');
     setApiError(null);
@@ -475,6 +482,7 @@ export function AgentsView({
     setFormAllowedTools((agent.allowed_tools || []).join(', '));
     setFormAllowedWriteDirs((agent.allowed_write_dirs || []).join(', '));
     setSelectedSkillIds([...(agent.skill_ids || [])]);
+    setFormMcpServers([...(agent.mcp_servers || [])]);
     setIsSkillPickerOpen(false);
     setSkillSearchQuery('');
     setApiError(null);
@@ -616,6 +624,7 @@ export function AgentsView({
               base_model: targetModel,
               context_prompt: targetPrompt || undefined,
               skill_ids: selectedSkillIds,
+              mcp_servers: formMcpServers,
               allowed_tools: allowedTools,
               allowed_write_dirs: allowedWriteDirs,
               grounding_config: targetGroundingConfig,
@@ -650,6 +659,7 @@ export function AgentsView({
             base_model: targetModel,
             context_prompt: targetPrompt || undefined,
             skill_ids: selectedSkillIds,
+            mcp_servers: formMcpServers,
             tools_count: Math.max(2, selectedSkillIds.length * 2),
             allowed_tools: allowedTools,
             allowed_write_dirs: allowedWriteDirs,
@@ -673,6 +683,7 @@ export function AgentsView({
               base_model: targetModel,
               context_prompt: targetPrompt || undefined,
               skill_ids: selectedSkillIds,
+              mcp_servers: formMcpServers,
               allowed_tools: allowedTools,
               allowed_write_dirs: allowedWriteDirs,
               grounding_config: targetGroundingConfig,
@@ -705,6 +716,7 @@ export function AgentsView({
           base_model: targetModel,
           context_prompt: targetPrompt || undefined,
           skill_ids: selectedSkillIds,
+          mcp_servers: formMcpServers,
           tools_count: Math.max(2, selectedSkillIds.length * 2),
           ownership: 'custom',
           status: 'active',
@@ -1096,36 +1108,65 @@ export function AgentsView({
                       </div>
                     </div>
 
-                    {/* 工具白名单与目录隔离徽标 */}
-                    {((agent.allowed_tools && agent.allowed_tools.length > 0) ||
-                      (agent.allowed_write_dirs && agent.allowed_write_dirs.length > 0)) && (
-                      <div className="flex flex-wrap gap-1.5 pt-1">
-                        {agent.allowed_tools && agent.allowed_tools.length > 0 && (
-                          <span
-                            className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-md bg-violet-500/10 text-violet-500 dark:text-violet-300 border border-violet-500/25 text-[10px] font-mono"
-                            title={`工具白名单: ${agent.allowed_tools.join(', ')}`}
-                          >
-                            <Wrench className="w-2.5 h-2.5 shrink-0" />
-                            <span>
-                              工具隔离 ({agent.allowed_tools.length}): {agent.allowed_tools.slice(0, 2).join(', ')}
-                              {agent.allowed_tools.length > 2 ? '…' : ''}
+                    {/* 工具白名单、关联 MCP 与目录隔离徽标 */}
+                    {(() => {
+                      const inheritedMcps = new Set<string>();
+                      for (const sid of agent.skill_ids || []) {
+                        const sk = skillMap.get(sid);
+                        for (const srv of sk?.mcp_servers || []) {
+                          inheritedMcps.add(srv);
+                        }
+                      }
+                      for (const srv of agent.mcp_servers || []) {
+                        inheritedMcps.add(srv);
+                      }
+                      const allAgentMcps = Array.from(inheritedMcps);
+                      const hasBadges =
+                        allAgentMcps.length > 0 ||
+                        (agent.allowed_tools && agent.allowed_tools.length > 0) ||
+                        (agent.allowed_write_dirs && agent.allowed_write_dirs.length > 0);
+                      if (!hasBadges) return null;
+                      return (
+                        <div className="flex flex-wrap gap-1.5 pt-1">
+                          {allAgentMcps.length > 0 && (
+                            <span
+                              className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-md bg-sky-500/10 text-sky-600 dark:text-sky-400 border border-sky-500/25 text-[10px] font-mono"
+                              title={`关联 MCP 服务（含所选 SKILL 继承）: ${allAgentMcps.join(', ')}`}
+                            >
+                              <Puzzle className="w-2.5 h-2.5 shrink-0" />
+                              <span>
+                                MCP ({allAgentMcps.length}): {allAgentMcps.slice(0, 2).join(', ')}
+                                {allAgentMcps.length > 2 ? '…' : ''}
+                              </span>
                             </span>
-                          </span>
-                        )}
-                        {agent.allowed_write_dirs && agent.allowed_write_dirs.length > 0 && (
-                          <span
-                            className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-md bg-amber-500/10 text-amber-600 dark:text-amber-300 border border-amber-500/25 text-[10px] font-mono"
-                            title={`允许写入目录: ${agent.allowed_write_dirs.join(', ')}`}
-                          >
-                            <FolderLock className="w-2.5 h-2.5 shrink-0" />
-                            <span>
-                              目录隔离: {agent.allowed_write_dirs.slice(0, 2).join(', ')}
-                              {agent.allowed_write_dirs.length > 2 ? '…' : ''}
+                          )}
+                          {agent.allowed_tools && agent.allowed_tools.length > 0 && (
+                            <span
+                              className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-md bg-violet-500/10 text-violet-500 dark:text-violet-300 border border-violet-500/25 text-[10px] font-mono"
+                              title={`工具白名单: ${agent.allowed_tools.join(', ')}`}
+                            >
+                              <Wrench className="w-2.5 h-2.5 shrink-0" />
+                              <span>
+                                工具隔离 ({agent.allowed_tools.length}): {agent.allowed_tools.slice(0, 2).join(', ')}
+                                {agent.allowed_tools.length > 2 ? '…' : ''}
+                              </span>
                             </span>
-                          </span>
-                        )}
-                      </div>
-                    )}
+                          )}
+                          {agent.allowed_write_dirs && agent.allowed_write_dirs.length > 0 && (
+                            <span
+                              className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-md bg-amber-500/10 text-amber-600 dark:text-amber-300 border border-amber-500/25 text-[10px] font-mono"
+                              title={`允许写入目录: ${agent.allowed_write_dirs.join(', ')}`}
+                            >
+                              <FolderLock className="w-2.5 h-2.5 shrink-0" />
+                              <span>
+                                目录隔离: {agent.allowed_write_dirs.slice(0, 2).join(', ')}
+                                {agent.allowed_write_dirs.length > 2 ? '…' : ''}
+                              </span>
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
                 </div>
 
@@ -1745,6 +1786,129 @@ export function AgentsView({
                   </div>
                 )}
               </div>
+
+              {/* 关联 MCP 服务板块（自动继承已选 SKILL 的 MCP + 支持专家直绑多选） */}
+              {(() => {
+                const inheritedMap = new Map<string, string[]>();
+                for (const sid of selectedSkillIds) {
+                  const sk = skillMap.get(sid);
+                  for (const srv of sk?.mcp_servers || []) {
+                    const list = inheritedMap.get(srv) || [];
+                    list.push(sk?.name || sid);
+                    inheritedMap.set(srv, list);
+                  }
+                }
+                const effectiveCount = new Set([...formMcpServers, ...Array.from(inheritedMap.keys())]).size;
+                return (
+                  <div className="p-3 rounded-xl bg-surface-100 border border-border space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-semibold text-foreground flex items-center gap-1.5">
+                          <Puzzle className="w-3.5 h-3.5 text-sky-500" />
+                          <span>关联 MCP 服务 (多选 · 自动继承所选 SKILL)</span>
+                          <span className="text-[10px] px-1.5 py-0.2 rounded bg-surface-200 border border-border text-foreground font-mono">
+                            生效 {effectiveCount} 个
+                          </span>
+                        </div>
+                        <div className="text-[10.5px] text-muted-foreground mt-0.5">
+                          运行时自动激活并放行以下 MCP 工具（不受下方内置工具白名单屏蔽，IM 多专家渠道同样精准生效）
+                        </div>
+                      </div>
+                      {formMcpServers.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setFormMcpServers([])}
+                          className="text-[10.5px] text-muted-foreground hover:text-foreground underline shrink-0"
+                        >
+                          清空直绑 ({formMcpServers.length})
+                        </button>
+                      )}
+                    </div>
+
+                    {availableMcpServers.length === 0 && inheritedMap.size === 0 ? (
+                      <div className="text-[11px] text-muted-foreground py-1">
+                        暂无已配置的 MCP 服务，可先在「技能与应用 → 关联应用 (MCP)」中绑定
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-40 overflow-y-auto pr-1">
+                        {Array.from(
+                          new Set([
+                            ...availableMcpServers.map((m) => m.name),
+                            ...Array.from(inheritedMap.keys()),
+                            ...formMcpServers,
+                          ])
+                        ).map((srvName) => {
+                          const meta = availableMcpServers.find((m) => m.name === srvName);
+                          const inheritedFrom = inheritedMap.get(srvName) || [];
+                          const isDirect = formMcpServers.includes(srvName);
+                          const isActive = isDirect || inheritedFrom.length > 0;
+                          return (
+                            <label
+                              key={srvName}
+                              className={`flex items-start justify-between gap-2 px-2.5 py-2 rounded-lg border text-xs cursor-pointer transition-colors ${
+                                isActive
+                                  ? 'bg-sky-500/10 border-sky-500/45 text-foreground'
+                                  : 'bg-background border-border text-muted-foreground hover:text-foreground'
+                              }`}
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className="font-mono font-semibold text-foreground truncate">
+                                    {srvName}
+                                  </span>
+                                  {meta?.transport && (
+                                    <span className="text-[9px] px-1 py-0.2 rounded bg-surface-200 border border-border text-muted-foreground">
+                                      {meta.transport}
+                                    </span>
+                                  )}
+                                  {inheritedFrom.length > 0 && (
+                                    <span
+                                      className="text-[9px] px-1.5 py-0.2 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-600 dark:text-emerald-400"
+                                      title={`由技能自动继承: ${inheritedFrom.join(', ')}`}
+                                    >
+                                      来自 SKILL: {inheritedFrom[0]}
+                                      {inheritedFrom.length > 1 ? ` +${inheritedFrom.length - 1}` : ''}
+                                    </span>
+                                  )}
+                                  {meta && !meta.enabled && (
+                                    <span className="text-[9px] px-1 py-0.2 rounded bg-amber-500/15 text-amber-500">
+                                      已停用
+                                    </span>
+                                  )}
+                                </div>
+                                {meta?.description && (
+                                  <div className="text-[10px] text-muted-foreground truncate mt-0.5">
+                                    {meta.description}
+                                  </div>
+                                )}
+                              </div>
+                              <input
+                                type="checkbox"
+                                checked={isDirect}
+                                onChange={(e) => {
+                                  if (e.target.checked) {
+                                    setFormMcpServers((prev) =>
+                                      prev.includes(srvName) ? prev : [...prev, srvName]
+                                    );
+                                  } else {
+                                    setFormMcpServers((prev) => prev.filter((item) => item !== srvName));
+                                  }
+                                }}
+                                title={
+                                  inheritedFrom.length > 0
+                                    ? '已由所选 SKILL 自动继承；勾选可同时直绑为专家专属 MCP'
+                                    : '勾选直接绑定该 MCP 服务到专家'
+                                }
+                                className="mt-0.5 rounded border-border accent-sky-500 shrink-0"
+                              />
+                            </label>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               <div className="space-y-3 pt-1">
                 <div>

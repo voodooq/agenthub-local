@@ -520,18 +520,22 @@ class ChannelGateway:
                         except Exception:
                             pass
 
-                # 多专家路由：严格只在当前链接授权勾选的 expert_ids 集合内按问题内容挑选最匹配的专家
+                # 多专家路由：严格只在当前链接授权勾选的 expert_ids 集合内按问题内容、SKILL 指令与关联 MCP 挑选最匹配的专家
                 from ..repository.agent_repository import AgentProfileRepository
                 from ..kb.manager import KBLifecycleManager
                 from ..service.active_model_state import get_global_active_model
+                from ..extensions.skill_loader import skill_loader as _im_skill_loader
+                from ..repository.workspace_repository import WorkspaceRepository as _ImWsRepo
                 import re as _re
 
+                im_ws_root = await _ImWsRepo.get_root_path_by_id(im_ws_id) if im_ws_id else None
                 authorized_experts: list[str] = link.get("expert_ids") or [link["expert_id"]]
                 selected_expert_id = authorized_experts[0]
                 expert_row: dict[str, Any] | None = None
                 authorized_profiles: list[dict[str, Any]] = []
 
-                q_norm = _re.sub(r"[\s，。！？、,.!?]+", "", inbound.text.lower())
+                q_lower = (inbound.text or "").lower()
+                q_norm = _re.sub(r"[\s，。！？、,.!?]+", "", q_lower)
                 q_bi = {q_norm[i : i + 2] for i in range(max(0, len(q_norm) - 1))}
                 best_score = -1
 
@@ -547,12 +551,43 @@ class ChannelGateway:
                         pass
                     kb_names_str = " ".join(kb_names_list)
 
+                    cand_skill_ids = list(cand_row.get("skill_ids") or [])
+                    cand_direct_mcps = list(cand_row.get("mcp_servers") or [])
+                    cand_skill_mcps = _im_skill_loader.resolve_mcp_servers_for_skills(
+                        cand_skill_ids,
+                        workspace_root=im_ws_root,
+                    )
+                    cand_all_mcps = list(dict.fromkeys([*cand_direct_mcps, *cand_skill_mcps]))
+                    cand_skill_cmds: list[str] = []
+                    cand_skill_descs: list[str] = []
+                    for sid in cand_skill_ids:
+                        clean_s = str(sid or "").strip()
+                        if not clean_s:
+                            continue
+                        norm_s = clean_s[3:] if clean_s.startswith(("l1_", "l2_")) and len(clean_s) > 3 else clean_s
+                        cand_skill_cmds.append(f"/{norm_s.lower()}")
+                        s_dir, _ = _im_skill_loader.resolve_skill_dir_with_scope(norm_s, workspace_root=im_ws_root)
+                        if s_dir and (s_dir / "SKILL.md").is_file():
+                            try:
+                                smeta = _im_skill_loader._parse_frontmatter(
+                                    (s_dir / "SKILL.md").read_text(encoding="utf-8", errors="replace")[:4096],
+                                    s_dir.name,
+                                )
+                                if smeta.get("command"):
+                                    cand_skill_cmds.append(str(smeta["command"]).lower())
+                                if smeta.get("description"):
+                                    cand_skill_descs.append(str(smeta["description"]))
+                            except Exception:
+                                pass
+
                     authorized_profiles.append(
                         {
                             "id": cand_id,
                             "name": str(cand_row.get("name") or cand_id).strip(),
                             "description": str(cand_row.get("description") or "").strip(),
                             "kb_names": "、".join(kb_names_list),
+                            "skill_names": "、".join(cand_skill_ids),
+                            "mcp_names": "、".join(cand_all_mcps),
                             "row": cand_row,
                         }
                     )
@@ -562,13 +597,20 @@ class ChannelGateway:
                         expert_row = cand_row
 
                     if len(authorized_experts) > 1:
+                        # 1. 优先精确命中 /command 或显式提及该专家绑定的 MCP 服务名
+                        cmd_bonus = 0
+                        if any(cmd and cmd in q_lower for cmd in cand_skill_cmds):
+                            cmd_bonus += 1000
+                        if any(m.lower() in q_lower for m in cand_all_mcps):
+                            cmd_bonus += 500
                         profile_txt = _re.sub(
                             r"[\s，。！？、,.!?]+",
                             "",
-                            f"{cand_row.get('name', '')}{cand_row.get('description', '')}{kb_names_str}".lower(),
+                            f"{cand_row.get('name', '')}{cand_row.get('description', '')}{kb_names_str}"
+                            f"{' '.join(cand_skill_ids)}{' '.join(cand_skill_descs)}{' '.join(cand_all_mcps)}".lower(),
                         )
                         p_bi = {profile_txt[i : i + 2] for i in range(max(0, len(profile_txt) - 1))}
-                        score = len(q_bi & p_bi)
+                        score = len(q_bi & p_bi) + cmd_bonus
                         if score > best_score:
                             best_score = score
                             selected_expert_id = cand_id
@@ -624,6 +666,10 @@ class ChannelGateway:
                             line += f"：{p_desc}"
                         if prof["kb_names"]:
                             line += f"（知识库：{prof['kb_names']}）"
+                        if prof.get("skill_names"):
+                            line += f"（技能：{prof['skill_names']}）"
+                        if prof.get("mcp_names"):
+                            line += f"（关联MCP：{prof['mcp_names']}）"
                         cap_lines.append(line)
                     cap_matrix_text = "\n".join(cap_lines)
 

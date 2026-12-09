@@ -318,6 +318,7 @@ def _row_to_agent_dict(row: Any) -> dict[str, Any]:
             }
 
     item["skill_ids"] = skill_ids
+    item["mcp_servers"] = _safe_json_loads_list(item.pop("mcp_servers_json", "[]"))
     item["allowed_tools"] = allowed_tools
     item["allowed_write_dirs"] = allowed_write_dirs
     item["grounding_config"] = raw_gc
@@ -369,6 +370,7 @@ class AgentProfileRepository:
                     ("api_model_slug", "TEXT NOT NULL DEFAULT ''"),
                     ("allow_biz_sql", "INTEGER NOT NULL DEFAULT 0"),
                     ("bound_wiki_spaces_json", "TEXT NOT NULL DEFAULT '[]'"),
+                    ("mcp_servers_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ]:
                     if new_col not in cols:
                         try:
@@ -476,6 +478,7 @@ class AgentProfileRepository:
 
         agent_id = str(data.get("id") or "").strip() or f"agent_{uuid.uuid4().hex[:12]}"
         skill_ids = [str(x) for x in (data.get("skill_ids") or []) if str(x).strip()]
+        mcp_servers = list(dict.fromkeys(str(x).strip() for x in (data.get("mcp_servers") or []) if str(x).strip()))
         allowed_tools = [str(x) for x in (data.get("allowed_tools") or []) if str(x).strip()]
         allowed_write_dirs = [str(x) for x in (data.get("allowed_write_dirs") or []) if str(x).strip()]
         tools_count = int(data.get("tools_count") if data.get("tools_count") is not None else len(allowed_tools))
@@ -512,12 +515,12 @@ class AgentProfileRepository:
                 """
                 INSERT INTO agent_profiles (
                     id, name, description, base_model, context_prompt,
-                    skill_ids_json, allowed_tools_json, allowed_write_dirs_json,
+                    skill_ids_json, mcp_servers_json, allowed_tools_json, allowed_write_dirs_json,
                     grounding_config_json, kb_isolation_mode, strict_grounding,
                     min_relevance_score, api_service_enabled, api_model_slug, allow_biz_sql,
                     bound_wiki_spaces_json, tools_count, ownership, status, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'custom', ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'custom', ?, ?, ?)
                 """,
                 (
                     agent_id,
@@ -526,6 +529,7 @@ class AgentProfileRepository:
                     str(data.get("base_model") or "").strip(),
                     str(data.get("context_prompt") or "").strip(),
                     json.dumps(skill_ids, ensure_ascii=False),
+                    json.dumps(mcp_servers, ensure_ascii=False),
                     json.dumps(allowed_tools, ensure_ascii=False),
                     json.dumps(allowed_write_dirs, ensure_ascii=False),
                     grounding_config_json,
@@ -582,6 +586,11 @@ class AgentProfileRepository:
             [str(x) for x in data["skill_ids"] if str(x).strip()]
             if "skill_ids" in data and data["skill_ids"] is not None
             else existing["skill_ids"]
+        )
+        mcp_servers = (
+            list(dict.fromkeys(str(x).strip() for x in data["mcp_servers"] if str(x).strip()))
+            if "mcp_servers" in data and data["mcp_servers"] is not None
+            else list(existing.get("mcp_servers") or [])
         )
         allowed_tools = (
             [str(x) for x in data["allowed_tools"] if str(x).strip()]
@@ -656,7 +665,7 @@ class AgentProfileRepository:
                 """
                 UPDATE agent_profiles
                 SET name = ?, description = ?, base_model = ?, context_prompt = ?,
-                    skill_ids_json = ?, allowed_tools_json = ?, allowed_write_dirs_json = ?,
+                    skill_ids_json = ?, mcp_servers_json = ?, allowed_tools_json = ?, allowed_write_dirs_json = ?,
                     grounding_config_json = ?, kb_isolation_mode = ?, strict_grounding = ?,
                     min_relevance_score = ?, api_service_enabled = ?, api_model_slug = ?,
                     allow_biz_sql = ?, bound_wiki_spaces_json = ?, tools_count = ?, status = ?, updated_at = ?
@@ -668,6 +677,7 @@ class AgentProfileRepository:
                     base_model,
                     context_prompt,
                     json.dumps(skill_ids, ensure_ascii=False),
+                    json.dumps(mcp_servers, ensure_ascii=False),
                     json.dumps(allowed_tools, ensure_ascii=False),
                     json.dumps(allowed_write_dirs, ensure_ascii=False),
                     grounding_config_json,

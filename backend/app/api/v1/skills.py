@@ -22,6 +22,14 @@ class WorkspaceSkillCreateRequest(BaseModel):
     command: str = Field(..., description="呼出快捷指令 (如 /test)")
     description: str = Field(..., description="技能简要说明")
     sop_content: str = Field(..., description="Markdown 格式 SOP 执行规程")
+    mcp_servers: list[str] = Field(default_factory=list, description="该技能关联绑定的 MCP 服务名称列表（支持多选）")
+
+
+class SkillMcpBindRequest(BaseModel):
+    """更新已有工作区技能关联的 MCP 服务列表"""
+
+    workspace_id: str = Field(..., description="归属工作区 ID")
+    mcp_servers: list[str] = Field(default_factory=list, description="关联绑定的 MCP 服务名称列表")
 
 
 class SkillRollbackRequest(BaseModel):
@@ -87,11 +95,35 @@ async def create_workspace_skill(req: WorkspaceSkillCreateRequest):
             command=req.command,
             description=req.description,
             sop_content=req.sop_content,
+            mcp_servers=req.mcp_servers,
         )
         return {"success": True, "skill": saved}
     except Exception as e:
         logger.error(f"创建工作区技能失败: {e}")
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.put("/{name}/mcp-servers")
+async def update_workspace_skill_mcp_servers(name: str, req: SkillMcpBindRequest):
+    """更新指定工作区专属技能关联绑定的 MCP 服务列表（支持多选）"""
+    ws_root = await WorkspaceRepository.get_root_path_by_id(req.workspace_id)
+    if not ws_root:
+        raise HTTPException(status_code=404, detail="工作区不存在")
+
+    service = SkillService(workspace_root=ws_root)
+    try:
+        updated = await asyncio.to_thread(
+            service.update_workspace_skill_mcp_servers,
+            skill_name=name,
+            mcp_servers=req.mcp_servers,
+        )
+        if not updated:
+            raise HTTPException(status_code=404, detail=f"未找到工作区专属技能: {name}")
+        return {"success": True, "skill": updated}
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @router.delete("/{name}")

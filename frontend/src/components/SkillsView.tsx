@@ -53,6 +53,28 @@ export function SkillsView({ workspace }: SkillsViewProps) {
   const [newSkillCommand, setNewSkillCommand] = useState('');
   const [newSkillDesc, setNewSkillDesc] = useState('');
   const [newSkillSop, setNewSkillSop] = useState('');
+  const [newSkillMcpServers, setNewSkillMcpServers] = useState<string[]>([]);
+  const [availableMcpServers, setAvailableMcpServers] = useState<
+    Array<{ name: string; description: string; transport: string; enabled: boolean }>
+  >([]);
+
+  const fetchAvailableMcps = async () => {
+    try {
+      const res = await apiFetch('/api/v1/memories/mcp');
+      if (!res.ok) return;
+      const data = await res.json();
+      const rawMap = data?.mcpServers || {};
+      const list = Object.entries(rawMap).map(([srvName, cfg]: [string, any]) => ({
+        name: srvName,
+        description: String(cfg?.description || ''),
+        transport: String(cfg?.transport || cfg?.type || (cfg?.url ? 'streamable-http' : 'stdio')),
+        enabled: cfg?.enabled !== false,
+      }));
+      setAvailableMcpServers(list);
+    } catch {
+      // 容错忽略
+    }
+  };
 
   const fetchSkills = async (forceRefresh = false) => {
     const wsId = workspace?.id;
@@ -84,6 +106,7 @@ export function SkillsView({ workspace }: SkillsViewProps) {
 
   useEffect(() => {
     fetchSkills(false);
+    void fetchAvailableMcps();
   }, [workspace?.id]);
 
   // 订阅技能热更新/回滚广播，同步更新技能列表与当前打开的 SOP 抽屉
@@ -123,6 +146,7 @@ export function SkillsView({ workspace }: SkillsViewProps) {
           command: newSkillCommand.trim() || `/${newSkillName.trim()}`,
           description: newSkillDesc.trim(),
           sop_content: newSkillSop.trim() || '# SOP 执行规程\n\n1. 检查输入契约\n2. 受控执行',
+          mcp_servers: newSkillMcpServers,
         }),
       });
       if (res.ok) {
@@ -131,6 +155,7 @@ export function SkillsView({ workspace }: SkillsViewProps) {
         setNewSkillCommand('');
         setNewSkillDesc('');
         setNewSkillSop('');
+        setNewSkillMcpServers([]);
         await fetchSkills(true);
       }
     } catch (e) {
@@ -312,6 +337,77 @@ export function SkillsView({ workspace }: SkillsViewProps) {
             </div>
 
             <div>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-xs text-muted-foreground">
+                  {t('关联 MCP 服务（可选，支持多选 · 激活技能时自动挂载并放行工具）')}
+                </label>
+                {newSkillMcpServers.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setNewSkillMcpServers([])}
+                    className="text-[11px] text-muted-foreground hover:text-foreground underline"
+                  >
+                    {t('清空')} ({newSkillMcpServers.length})
+                  </button>
+                )}
+              </div>
+              {availableMcpServers.length === 0 ? (
+                <div className="text-[11px] text-muted-foreground px-3 py-2 rounded-lg bg-surface-200/60 border border-border">
+                  {t('暂未配置 MCP 服务，可先在「关联应用 (MCP)」页签中绑定')}
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-36 overflow-y-auto p-2 rounded-lg bg-surface-200/50 border border-border">
+                  {availableMcpServers.map((srv) => {
+                    const checked = newSkillMcpServers.includes(srv.name);
+                    return (
+                      <label
+                        key={srv.name}
+                        className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border text-xs cursor-pointer transition-colors ${
+                          checked
+                            ? 'bg-emerald-500/12 border-emerald-500/50 text-foreground'
+                            : 'bg-surface-card border-border/70 text-muted-foreground hover:text-foreground'
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-mono font-semibold text-foreground truncate">{srv.name}</span>
+                            <span className="text-[9px] px-1 py-0.2 rounded bg-surface-200 border border-border text-muted-foreground shrink-0">
+                              {srv.transport}
+                            </span>
+                            {!srv.enabled && (
+                              <span className="text-[9px] px-1 py-0.2 rounded bg-amber-500/15 text-amber-500 shrink-0">
+                                已停用
+                              </span>
+                            )}
+                          </div>
+                          {srv.description && (
+                            <div className="text-[10px] text-muted-foreground truncate mt-0.5">
+                              {srv.description}
+                            </div>
+                          )}
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) => {
+                            if (e.target.checked) {
+                              setNewSkillMcpServers((prev) =>
+                                prev.includes(srv.name) ? prev : [...prev, srv.name]
+                              );
+                            } else {
+                              setNewSkillMcpServers((prev) => prev.filter((item) => item !== srv.name));
+                            }
+                          }}
+                          className="rounded border-border accent-emerald-600 shrink-0"
+                        />
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div>
               <label className="block text-xs text-muted-foreground mb-1">{t('SOP 明文执行规程 (Markdown)')}</label>
               <textarea
                 value={newSkillSop}
@@ -414,6 +510,20 @@ export function SkillsView({ workspace }: SkillsViewProps) {
                           <p className="text-xs text-muted-foreground mt-1 line-clamp-2">
                             {sk.description || t('暂无描述')}
                           </p>
+                          {sk.mcp_servers && sk.mcp_servers.length > 0 && (
+                            <div className="flex flex-wrap gap-1 mt-1.5">
+                              {sk.mcp_servers.map((srv) => (
+                                <span
+                                  key={srv}
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-500/10 border border-sky-500/30 text-sky-600 dark:text-sky-400 text-[10px] font-mono"
+                                  title={`已关联 MCP 服务: ${srv}`}
+                                >
+                                  <Puzzle className="w-2.5 h-2.5 shrink-0" />
+                                  <span>{srv}</span>
+                                </span>
+                              ))}
+                            </div>
+                          )}
                         </div>
                       </div>
 
@@ -466,6 +576,7 @@ export function SkillsView({ workspace }: SkillsViewProps) {
             workspaceId={workspace?.id}
             onServersUpdated={() => {
               invalidateWorkspaceSkills(workspace?.id);
+              void fetchAvailableMcps();
             }}
           />
         )}

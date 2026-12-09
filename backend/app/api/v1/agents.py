@@ -218,6 +218,7 @@ class AgentCreateRequest(BaseModel):
     base_model: str = Field("", max_length=120, description="默认底座模型（留空表示跟随当前会话模型）")
     context_prompt: str = Field("", max_length=8000, description="专家角色系统提示词")
     skill_ids: list[str] = Field(default_factory=list, description="挂载的技能 ID 列表")
+    mcp_servers: list[str] = Field(default_factory=list, description="专家直接关联绑定的 MCP 服务名称列表（支持多选）")
     allowed_tools: list[str] = Field(default_factory=list, description="允许调用的工具白名单")
     allowed_write_dirs: list[str] = Field(default_factory=list, description="允许写入的相对目录白名单")
     grounding_config: GroundingConfigSchema | None = Field(
@@ -242,6 +243,7 @@ class AgentUpdateRequest(BaseModel):
     base_model: str | None = Field(None, max_length=120, description="默认底座模型")
     context_prompt: str | None = Field(None, max_length=8000, description="专家角色系统提示词")
     skill_ids: list[str] | None = Field(None, description="挂载的技能 ID 列表")
+    mcp_servers: list[str] | None = Field(None, description="专家直接关联绑定的 MCP 服务名称列表")
     allowed_tools: list[str] | None = Field(None, description="允许调用的工具白名单")
     allowed_write_dirs: list[str] | None = Field(None, description="允许写入的相对目录白名单")
     grounding_config: GroundingConfigSchema | None = Field(None, description="防幻觉与严谨度配置")
@@ -590,11 +592,36 @@ async def list_agents(
 
 @router.get("/registered-tools")
 async def list_registered_tools() -> dict[str, Any]:
-    """返回系统已注册工具目录（含中文名称、用途说明、分类及风险等级）与快捷预设套件。"""
+    """返回系统已注册工具目录（含中文名称、用途说明、分类及风险等级）、快捷预设套件与已配置 MCP 服务清单。"""
+    mcp_items: list[dict[str, Any]] = []
+    try:
+        from ...extensions.mcp_manager import mcp_manager, parse_mcp_server_entry
+
+        raw_cfg = mcp_manager.read_config_file()
+        raw_servers = raw_cfg.get("mcpServers") if isinstance(raw_cfg, dict) else {}
+        if isinstance(raw_servers, dict):
+            for srv_name, srv_raw in raw_servers.items():
+                if not isinstance(srv_raw, dict):
+                    continue
+                parsed = parse_mcp_server_entry(srv_name, srv_raw)
+                mcp_items.append(
+                    {
+                        "name": srv_name,
+                        "transport": parsed.get("transport", "stdio"),
+                        "description": str(parsed.get("description") or ""),
+                        "enabled": bool(parsed.get("enabled", True)),
+                        "url": str(parsed.get("url") or ""),
+                        "command": str(parsed.get("command") or ""),
+                    }
+                )
+    except Exception as mcp_err:
+        logger.debug(f"[AgentsAPI] 读取 MCP 服务目录跳过: {mcp_err}")
+
     return {
         "success": True,
         "tools": REGISTERED_TOOL_CATALOG,
         "presets": TOOL_PRESETS,
+        "mcp_servers": mcp_items,
     }
 
 

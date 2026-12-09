@@ -505,6 +505,7 @@ export interface SkillItem {
   is_override?: boolean;
   description?: string;
   version?: string;
+  mcp_servers?: string[];
   has_sop?: boolean;
   has_playbook?: boolean;
   sop_content?: string;
@@ -682,6 +683,7 @@ export interface AgentItem {
   base_model: string;
   context_prompt?: string;
   skill_ids: string[];
+  mcp_servers?: string[];
   tools_count: number;
   ownership: 'official' | 'custom';
   status: 'active' | 'draft';

@@ -218,6 +218,53 @@ def evaluate_skill_environment(env_raw: Any) -> dict[str, Any]:
     }
 
 
+def parse_mcp_servers_from_frontmatter(
+    fm_text: str,
+    loaded_yaml: dict[str, Any] | None = None,
+) -> list[str]:
+    """从 SKILL.md YAML Frontmatter 提取关联的 MCP 服务名称列表（兼容 mcp_servers 与 mcp_server）。"""
+    servers: list[str] = []
+
+    def _add(raw_val: Any) -> None:
+        if raw_val is None:
+            return
+        if isinstance(raw_val, list):
+            for item in raw_val:
+                _add(item)
+            return
+        text = str(raw_val).strip().strip("[]'\"")
+        if not text:
+            return
+        for part in re.split(r"[,，\s]+", text):
+            clean = part.strip().strip("'\"")
+            if clean and clean not in servers:
+                servers.append(clean)
+
+    if isinstance(loaded_yaml, dict):
+        _add(loaded_yaml.get("mcp_servers"))
+        _add(loaded_yaml.get("mcp_server"))
+        if servers:
+            return servers
+
+    # 无 PyYAML 或手写 YAML 回退解析：支持 mcp_servers: [a, b]、多行 - a 与 mcp_server: a
+    kv = parse_yaml_frontmatter_kv(fm_text)
+    _add(kv.get("mcp_servers"))
+    _add(kv.get("mcp_server"))
+
+    # 多行 YAML 列表解析：mcp_servers:\n  - srv_a\n  - srv_b
+    list_block = re.search(
+        r"(?im)^mcp_servers\s*:\s*\r?\n((?:[ \t]+-[ \t]+[^\r\n]+\r?\n?)+)",
+        fm_text or "",
+    )
+    if list_block:
+        for line in list_block.group(1).splitlines():
+            m_item = re.match(r"^[ \t]+-[ \t]+(.+)$", line)
+            if m_item:
+                _add(m_item.group(1))
+
+    return servers
+
+
 def parse_yaml_frontmatter_kv(yaml_block: str) -> dict[str, str]:
     """解析 YAML Frontmatter 键值对，兼容单行值、引号包裹及多行缩进/折叠语法（| / >）。"""
     kv: dict[str, str] = {}
@@ -337,18 +384,22 @@ class SkillLoader:
         body = md_text.strip()
 
         match = re.match(r"^---\s*\r?\n(.*?)\r?\n---\s*\r?\n?(.*)", md_text, re.DOTALL)
+        mcp_servers: list[str] = []
         if match:
             yaml_block = match.group(1)
             body = match.group(2).strip()
+            loaded_yaml: dict[str, Any] | None = None
             # 优先使用 safe_load 解析复杂结构
             try:
                 import yaml
                 loaded = yaml.safe_load(yaml_block)
                 if isinstance(loaded, dict):
+                    loaded_yaml = loaded
                     env_raw = loaded.get("environment")
             except Exception:
                 pass
 
+            mcp_servers = parse_mcp_servers_from_frontmatter(yaml_block, loaded_yaml)
             kv = parse_yaml_frontmatter_kv(yaml_block)
             if kv.get("name"):
                 name = cls._sanitize_skill_id(kv["name"])
@@ -368,6 +419,8 @@ class SkillLoader:
             if kv.get("mcp_server"):
                 mcp_server = kv["mcp_server"].strip()
                 skill_type = "mcp"
+            elif mcp_servers:
+                mcp_server = mcp_servers[0]
             if kv.get("version"):
                 version = normalize_version_str(kv["version"])
             if kv.get("updated_at"):
@@ -388,6 +441,7 @@ class SkillLoader:
             "type": skill_type,
             "tier": tier,
             "mcp_server": mcp_server,
+            "mcp_servers": mcp_servers,
             "version": version,
             "category": infer_skill_category(safe_fallback, name, description, declared_category, skill_type),
             "updated_at": updated_at,
@@ -1711,6 +1765,9 @@ class SkillLoader:
                     extras.append("📚含知识库")
                 if s.get("has_schema"):
                     extras.append("📋含Schema契约")
+                bound_mcps = s.get("mcp_servers") or ([s["mcp_server"]] if s.get("mcp_server") else [])
+                if bound_mcps:
+                    extras.append(f"🔌MCP:{','.join(bound_mcps)}")
                 extra_str = f" ({'/'.join(extras)})" if extras else ""
                 ver_tag = f" v{s.get('version', '1.0.0')}"
                 lines.append(f"- {tag} `{s['name']}`{ver_tag} (快捷命令 `{s['command']}`){extra_str}: {s['description']}")
@@ -1720,6 +1777,44 @@ class SkillLoader:
         if include_dev_spec:
             lines.append("\n" + self.get_skill_dev_spec_prompt())
         return "\n".join(lines)
+
+    def resolve_mcp_servers_for_skills(
+        self,
+        skill_ids: list[str] | None,
+        workspace_root: str | None = None,
+    ) -> list[str]:
+        """根据一组 Skill 标识（支持 name / l1_name / l2_name / /command）解析其绑定的全部 MCP 服务名列表。"""
+        if not skill_ids:
+            return []
+        collected: list[str] = []
+        for raw_sid in skill_ids:
+            sid = str(raw_sid or "").strip()
+            if not sid:
+                continue
+            # 兼容前端/仓储中可能携带的 l1_ / l2_ 前缀
+            cand_names = [sid]
+            if sid.startswith(("l1_", "l2_")) and len(sid) > 3:
+                cand_names.append(sid[3:])
+            skill_dir = None
+            for cand in cand_names:
+                resolved_dir, _ = self.resolve_skill_dir_with_scope(cand, workspace_root=workspace_root)
+                if resolved_dir is not None:
+                    skill_dir = resolved_dir
+                    break
+            if skill_dir is None:
+                continue
+            md_file = skill_dir / "SKILL.md"
+            if not md_file.is_file():
+                continue
+            try:
+                raw_md = md_file.read_text(encoding="utf-8", errors="replace")[:4096]
+                meta = self._parse_frontmatter(raw_md, skill_dir.name)
+                for srv in meta.get("mcp_servers") or []:
+                    if srv and srv not in collected:
+                        collected.append(srv)
+            except Exception as err:
+                logger.debug(f"[SkillLoader] 解析 Skill `{sid}` 关联 MCP 跳过: {err}")
+        return collected
 
     def get_full_skill_markdown(
         self,
@@ -1751,6 +1846,17 @@ class SkillLoader:
             if scope == "workspace":
                 addon_sections.append(
                     f"> 🏷️ 当前激活为 **工作区私有 Skill (`{skill_dir.name}`)**，优先覆盖同名的全局底座技能。"
+                )
+            bound_mcps = list(meta.get("mcp_servers") or [])
+            if bound_mcps:
+                mcp_bullets = "\n".join(
+                    f"- `{srv}`（工具前缀：`mcp__{srv}__*`）" for srv in bound_mcps
+                )
+                addon_sections.append(
+                    f"### 🔌 本技能已关联绑定的 MCP 服务（系统已自动预激活）\n"
+                    f"执行本技能规程时，优先直接调用以下 MCP 服务提供的工具：\n"
+                    f"{mcp_bullets}\n"
+                    f"- 若工具列表尚未出现上述服务下的具体工具，可先调用 `discover_mcp_tools({{\"server_names\": {json.dumps(bound_mcps, ensure_ascii=False)}}})` 立即拉取完整工具 Schema。"
                 )
             if four_tuple.get("has_tools"):
                 tool_lines = []

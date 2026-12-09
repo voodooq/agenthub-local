@@ -9,6 +9,7 @@ import {
   Copy,
   History,
   Loader2,
+  Puzzle,
   RotateCcw,
   RotateCw,
   Trash2,
@@ -90,6 +91,78 @@ export function SopDrawer({
   const [actionBanner, setActionBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(
     null
   );
+  const [availableMcpServers, setAvailableMcpServers] = useState<
+    Array<{ name: string; description: string; enabled: boolean }>
+  >([]);
+  const [selectedMcpServers, setSelectedMcpServers] = useState<string[]>([]);
+  const [savingMcps, setSavingMcps] = useState(false);
+
+  useEffect(() => {
+    setSelectedMcpServers(Array.isArray(liveSkill?.mcp_servers) ? liveSkill.mcp_servers : []);
+  }, [liveSkill?.name, liveSkill?.mcp_servers]);
+
+  useEffect(() => {
+    if (!skill) return;
+    let active = true;
+    apiFetch('/api/v1/memories/mcp')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!active || !data?.mcpServers) return;
+        const list = Object.entries(data.mcpServers).map(([srvName, cfg]: [string, any]) => ({
+          name: srvName,
+          description: String(cfg?.description || ''),
+          enabled: cfg?.enabled !== false,
+        }));
+        setAvailableMcpServers(list);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [skill?.name]);
+
+  const handleSaveSkillMcps = async () => {
+    if (!workspaceId || !liveSkill || liveSkill.scope !== 'workspace') return;
+    setSavingMcps(true);
+    setActionBanner(null);
+    try {
+      const res = await apiFetch(
+        `/api/v1/skills/${encodeURIComponent(liveSkill.name)}/mcp-servers`,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            workspace_id: workspaceId,
+            mcp_servers: selectedMcpServers,
+          }),
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setActionBanner({ type: 'error', text: data?.detail || t('保存关联 MCP 失败') });
+        return;
+      }
+      const updatedSkill: SkillItem = {
+        ...liveSkill,
+        ...(data?.skill || {}),
+        mcp_servers: selectedMcpServers,
+      };
+      setLiveSkill(updatedSkill);
+      invalidateWorkspaceSkills(workspaceId);
+      onSkillUpdated?.(updatedSkill);
+      setActionBanner({
+        type: 'success',
+        text:
+          selectedMcpServers.length > 0
+            ? t(`已绑定 ${selectedMcpServers.length} 个 MCP 服务，专家装配此技能时将自动激活。`)
+            : t('已清空该技能的 MCP 关联。'),
+      });
+    } catch {
+      setActionBanner({ type: 'error', text: t('保存关联 MCP 请求异常') });
+    } finally {
+      setSavingMcps(false);
+    }
+  };
 
   // 当传入的 skill 切换时重置抽屉状态
   useEffect(() => {
@@ -385,10 +458,81 @@ export function SopDrawer({
       </div>
 
       {/* 技能描述区（随热更新与回滚实时同步） */}
-      <div className="px-5 py-3 border-b border-border bg-surface-100">
+      <div className="px-5 py-3 border-b border-border bg-surface-100 space-y-2.5">
         <div className="text-xs text-muted-foreground leading-relaxed whitespace-pre-wrap">
           {liveSkill.description || t('暂无详细描述')}
         </div>
+
+        {/* 关联 MCP 服务区（工作区专属技能支持直接多选修改，全局底座只读展示） */}
+        {liveSkill.scope === 'workspace' && workspaceId ? (
+          <div className="pt-2 border-t border-border/60 space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-semibold text-foreground flex items-center gap-1.5">
+                <Puzzle className="w-3.5 h-3.5 text-sky-500" />
+                <span>{t('关联 MCP 服务（多选）')}</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleSaveSkillMcps()}
+                disabled={savingMcps}
+                className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-medium disabled:opacity-50 transition"
+              >
+                {savingMcps ? t('保存中...') : t('保存关联')}
+              </button>
+            </div>
+            {availableMcpServers.length === 0 ? (
+              <div className="text-[11px] text-muted-foreground">
+                {t('暂无已配置的 MCP 服务，请先在「关联应用 (MCP)」中添加')}
+              </div>
+            ) : (
+              <div className="flex flex-wrap gap-1.5">
+                {availableMcpServers.map((srv) => {
+                  const checked = selectedMcpServers.includes(srv.name);
+                  return (
+                    <button
+                      key={srv.name}
+                      type="button"
+                      onClick={() => {
+                        setSelectedMcpServers((prev) =>
+                          prev.includes(srv.name)
+                            ? prev.filter((item) => item !== srv.name)
+                            : [...prev, srv.name]
+                        );
+                      }}
+                      title={srv.description || srv.name}
+                      className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-mono transition ${
+                        checked
+                          ? 'bg-sky-500/15 border-sky-500/50 text-sky-600 dark:text-sky-300 font-semibold'
+                          : 'bg-surface-card border-border text-muted-foreground hover:text-foreground'
+                      }`}
+                    >
+                      <span>{checked ? '✓' : '+'}</span>
+                      <span>{srv.name}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        ) : (
+          liveSkill.mcp_servers &&
+          liveSkill.mcp_servers.length > 0 && (
+            <div className="pt-2 border-t border-border/60 flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] text-muted-foreground flex items-center gap-1">
+                <Puzzle className="w-3 h-3 text-sky-500" />
+                <span>{t('关联 MCP')}:</span>
+              </span>
+              {liveSkill.mcp_servers.map((srv) => (
+                <span
+                  key={srv}
+                  className="px-1.5 py-0.5 rounded bg-sky-500/10 border border-sky-500/30 text-sky-600 dark:text-sky-400 text-[10px] font-mono"
+                >
+                  {srv}
+                </span>
+              ))}
+            </div>
+          )
+        )}
       </div>
 
       {/* 操作提示横幅 */}
