@@ -231,3 +231,45 @@ async def save_context_limits(payload: ContextLimitConfigPayload):
         logger.error(f"保存上下文上限配置异常: {e}")
         raise HTTPException(status_code=500, detail=f"保存上下文配置失败: {str(e)}")
 
+
+class AttachmentLimitConfigPayload(BaseModel):
+    image_mb: int = Field(default=10, ge=1, le=500, description="图片单文件大小上限 (MB)")
+    pdf_mb: int = Field(default=10, ge=1, le=500, description="PDF 单文件大小上限 (MB)")
+    office_mb: int = Field(default=5, ge=1, le=500, description="Office 文档单文件大小上限 (MB)")
+    text_mb: int = Field(default=5, ge=1, le=500, description="文本与代码单文件大小上限 (MB)")
+    max_files_per_message: int = Field(default=5, ge=1, le=20, description="单条消息最多附件数")
+
+
+@router.get("/attachment-limits")
+async def get_attachment_limits():
+    """获取当前生效的附件上传与拖拽容量限制配置"""
+    from ...service.attachment_service import _DEFAULT_ATTACHMENT_LIMITS, get_attachment_limits_config
+
+    return {
+        "config": get_attachment_limits_config(),
+        "defaults": _DEFAULT_ATTACHMENT_LIMITS,
+    }
+
+
+@router.post("/attachment-limits")
+async def save_attachment_limits(payload: AttachmentLimitConfigPayload):
+    """保存并立即生效自定义的附件上传容量限制"""
+    from ...service.attachment_service import save_attachment_limits_config
+
+    try:
+        saved = save_attachment_limits_config(
+            image_mb=payload.image_mb,
+            pdf_mb=payload.pdf_mb,
+            office_mb=payload.office_mb,
+            text_mb=payload.text_mb,
+            max_files_per_message=payload.max_files_per_message,
+        )
+        return {
+            "success": True,
+            "config": saved,
+            "message": "附件上传容量配置已保存并立即生效！",
+        }
+    except Exception as e:
+        logger.error(f"保存附件容量配置异常: {e}")
+        raise HTTPException(status_code=500, detail=f"保存附件容量配置失败: {str(e)}")
+

@@ -160,6 +160,8 @@ import {
 } from '@/utils/skillCache';
 import {
   AttachmentCategory,
+  AttachmentLimitsConfig,
+  DEFAULT_ATTACHMENT_LIMITS,
   FILE_INPUT_ACCEPT,
   MAX_ATTACHMENTS_PER_MESSAGE,
   ParsedUserAttachment,
@@ -624,7 +626,32 @@ function DesktopWorkbench() {
   const [showSupportedFormatsHelp, setShowSupportedFormatsHelp] = useState(false);
   const [isUploadingAttachment, setIsUploadingAttachment] = useState(false);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const [attachmentLimits, setAttachmentLimits] = useState<AttachmentLimitsConfig>(DEFAULT_ATTACHMENT_LIMITS);
   const dragCounterRef = useRef(0);
+
+  useEffect(() => {
+    let active = true;
+    apiFetch('/api/v1/settings/attachment-limits')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (active && data?.config) {
+          setAttachmentLimits({ ...DEFAULT_ATTACHMENT_LIMITS, ...data.config });
+        }
+      })
+      .catch(() => {});
+
+    const onUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<Partial<AttachmentLimitsConfig>>).detail;
+      if (detail) {
+        setAttachmentLimits((prev) => ({ ...prev, ...detail }));
+      }
+    };
+    window.addEventListener('attachment-limits-updated', onUpdated);
+    return () => {
+      active = false;
+      window.removeEventListener('attachment-limits-updated', onUpdated);
+    };
+  }, []);
   const [isListening, setIsListening] = useState(false);
 
   // 抽屉与模态框
@@ -3407,17 +3434,18 @@ function DesktopWorkbench() {
 
   const handleProcessAttachmentFiles = async (files: File[], extraRejections: string[] = []) => {
     const rejections: string[] = [...extraRejections];
-    let remainingSlots = Math.max(0, MAX_ATTACHMENTS_PER_MESSAGE - attachments.length);
+    const maxFilesLimit = attachmentLimits.max_files_per_message || MAX_ATTACHMENTS_PER_MESSAGE;
+    let remainingSlots = Math.max(0, maxFilesLimit - attachments.length);
     const validUploadQueue: { file: File; category: AttachmentCategory; canonicalMime: string }[] = [];
 
     for (const file of files) {
       if (remainingSlots <= 0) {
         rejections.push(
-          `已达单条消息附件上限 (${MAX_ATTACHMENTS_PER_MESSAGE} 个)，未添加「${file.name}」。`
+          `已达单条消息附件上限 (${maxFilesLimit} 个)，未添加「${file.name}」。`
         );
         continue;
       }
-      const check = validateAttachmentCandidate(file);
+      const check = validateAttachmentCandidate(file, attachmentLimits);
       if (!check.valid || !check.meta) {
         rejections.push(check.reason || `不支持文件「${file.name}」。`);
         continue;
@@ -3473,7 +3501,7 @@ function DesktopWorkbench() {
           }
         }
         if (uploadedItems.length > 0) {
-          setAttachments((prev) => [...prev, ...uploadedItems].slice(0, MAX_ATTACHMENTS_PER_MESSAGE));
+          setAttachments((prev) => [...prev, ...uploadedItems].slice(0, maxFilesLimit));
         }
       } finally {
         setIsUploadingAttachment(false);
@@ -4056,13 +4084,13 @@ function DesktopWorkbench() {
               </div>
               <div className="flex flex-wrap items-center justify-center gap-2 text-[11px]">
                 <span className="px-2.5 py-1 rounded-full bg-slate-100 dark:bg-zinc-800/80 border border-slate-200 dark:border-zinc-700 text-slate-700 dark:text-zinc-200">
-                  图片 PNG/JPG/WebP/GIF ≤ 10 MB
+                  图片 PNG/JPG/WebP/GIF ≤ {attachmentLimits.image_mb} MB
                 </span>
                 <span className="px-2.5 py-1 rounded-full bg-slate-100 dark:bg-zinc-800/80 border border-slate-200 dark:border-zinc-700 text-slate-700 dark:text-zinc-200">
-                  文档 PDF (≤ 10 MB) · Word/Excel/PPT (≤ 5 MB)
+                  文档 PDF (≤ {attachmentLimits.pdf_mb} MB) · Word/Excel/PPT (≤ {attachmentLimits.office_mb} MB)
                 </span>
                 <span className="px-2.5 py-1 rounded-full bg-slate-100 dark:bg-zinc-800/80 border border-slate-200 dark:border-zinc-700 text-slate-700 dark:text-zinc-200">
-                  TXT/MD/CSV/JSON/代码 ≤ 5 MB · 最多 {MAX_ATTACHMENTS_PER_MESSAGE} 个
+                  TXT/MD/CSV/JSON/代码 ≤ {attachmentLimits.text_mb} MB · 最多 {attachmentLimits.max_files_per_message} 个
                 </span>
               </div>
             </div>

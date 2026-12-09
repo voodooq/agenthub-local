@@ -24,6 +24,22 @@ export interface ParsedUserAttachment {
   category?: string;
 }
 
+export interface AttachmentLimitsConfig {
+  image_mb: number;
+  pdf_mb: number;
+  office_mb: number;
+  text_mb: number;
+  max_files_per_message: number;
+}
+
+export const DEFAULT_ATTACHMENT_LIMITS: AttachmentLimitsConfig = {
+  image_mb: 10,
+  pdf_mb: 10,
+  office_mb: 5,
+  text_mb: 5,
+  max_files_per_message: 5,
+};
+
 export const MAX_ATTACHMENTS_PER_MESSAGE = 5;
 export const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 export const MAX_PDF_BYTES = 10 * 1024 * 1024;
@@ -146,36 +162,43 @@ export function formatFileSize(bytes: number): string {
 /**
  * 根据文件名与大小执行前置合规检查，输出统一中文拦截说明
  */
-export function validateAttachmentCandidate(file: File): AttachmentValidationResult {
+export function validateAttachmentCandidate(
+  file: File,
+  customLimits?: Partial<AttachmentLimitsConfig>
+): AttachmentValidationResult {
+  const limits: AttachmentLimitsConfig = {
+    ...DEFAULT_ATTACHMENT_LIMITS,
+    ...(customLimits || {}),
+  };
   const name = (file.name || '').trim() || '未命名文件';
   const ext = extractExtension(name);
   const lowerName = name.toLowerCase();
 
   let category: AttachmentCategory | null = null;
   let canonicalMime = '';
-  let maxBytes = MAX_TEXT_BYTES;
-  let limitLabel = '文本/代码文件 (5 MB)';
+  let maxBytes = limits.text_mb * 1024 * 1024;
+  let limitLabel = `文本/代码文件 (${limits.text_mb} MB)`;
 
   if (ext in IMAGE_EXTENSIONS) {
     category = 'image';
     canonicalMime = IMAGE_EXTENSIONS[ext];
-    maxBytes = MAX_IMAGE_BYTES;
-    limitLabel = '图片 (10 MB)';
+    maxBytes = limits.image_mb * 1024 * 1024;
+    limitLabel = `图片 (${limits.image_mb} MB)`;
   } else if (ext in PDF_EXTENSIONS) {
     category = 'pdf';
     canonicalMime = PDF_EXTENSIONS[ext];
-    maxBytes = MAX_PDF_BYTES;
-    limitLabel = 'PDF 文档 (10 MB)';
+    maxBytes = limits.pdf_mb * 1024 * 1024;
+    limitLabel = `PDF 文档 (${limits.pdf_mb} MB)`;
   } else if (ext in OFFICE_EXTENSIONS) {
     category = 'office';
     canonicalMime = OFFICE_EXTENSIONS[ext];
-    maxBytes = MAX_OFFICE_BYTES;
-    limitLabel = 'Office 文档 (5 MB)';
+    maxBytes = limits.office_mb * 1024 * 1024;
+    limitLabel = `Office 文档 (${limits.office_mb} MB)`;
   } else if (ext in TEXT_EXTENSIONS || (!ext && SPECIAL_TEXT_FILENAMES.has(lowerName))) {
     category = 'text';
     canonicalMime = TEXT_EXTENSIONS[ext] || 'text/plain';
-    maxBytes = MAX_TEXT_BYTES;
-    limitLabel = '文本/代码文件 (5 MB)';
+    maxBytes = limits.text_mb * 1024 * 1024;
+    limitLabel = `文本/代码文件 (${limits.text_mb} MB)`;
   }
 
   if (!category) {

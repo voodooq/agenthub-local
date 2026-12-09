@@ -323,9 +323,8 @@ class ProviderAdapter:
         elif valid_type == "llama_server" and not effective_base_url:
             effective_base_url = "http://127.0.0.1:8080/v1"
 
+        # NOTE: 保留 0 作为“自动/由大模型与 API 探测”语义，严禁在入库时硬编码覆盖为 8192
         resolved_max_ctx = max(0, max_context_tokens or 0)
-        if resolved_max_ctx == 0 and valid_type in ("llama_server", "ollama"):
-            resolved_max_ctx = 8192
 
         models_str = json.dumps(models or [], ensure_ascii=False)
 

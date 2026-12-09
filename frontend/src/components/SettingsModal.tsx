@@ -6,6 +6,7 @@ import {
   Check,
   Brain,
   Sliders,
+  Settings,
   Shield,
   RefreshCw,
   Save,
@@ -120,6 +121,14 @@ export function SettingsModal({
   const [newModelLimit, setNewModelLimit] = useState<number>(65536);
   const [savingCtxLimits, setSavingCtxLimits] = useState<boolean>(false);
   const [ctxLimitFeedback, setCtxLimitFeedback] = useState<{ success: boolean; msg: string } | null>(null);
+  // 附件上传与拖拽容量限制配置
+  const [attImageMb, setAttImageMb] = useState<number>(10);
+  const [attPdfMb, setAttPdfMb] = useState<number>(10);
+  const [attOfficeMb, setAttOfficeMb] = useState<number>(5);
+  const [attTextMb, setAttTextMb] = useState<number>(5);
+  const [attMaxFiles, setAttMaxFiles] = useState<number>(5);
+  const [savingAttLimits, setSavingAttLimits] = useState<boolean>(false);
+  const [attLimitFeedback, setAttLimitFeedback] = useState<{ success: boolean; msg: string } | null>(null);
   const [cleanupMessage, setCleanupMessage] = useState<string | null>(null);
   const [isCleaning, setIsCleaning] = useState(false);
   const [copiedRepoUrl, setCopiedRepoUrl] = useState(false);
@@ -189,6 +198,17 @@ export function SettingsModal({
         setCtxModelOverrides(rows);
       })
       .catch(() => {});
+    apiFetch('/api/v1/settings/attachment-limits')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!active || !data?.config) return;
+        setAttImageMb(Number(data.config.image_mb || 10));
+        setAttPdfMb(Number(data.config.pdf_mb || 10));
+        setAttOfficeMb(Number(data.config.office_mb || 5));
+        setAttTextMb(Number(data.config.text_mb || 5));
+        setAttMaxFiles(Number(data.config.max_files_per_message || 5));
+      })
+      .catch(() => {});
     return () => {
       active = false;
     };
@@ -228,6 +248,37 @@ export function SettingsModal({
       setCtxLimitFeedback({ success: false, msg: e?.message || '网络异常' });
     } finally {
       setSavingCtxLimits(false);
+    }
+  };
+
+  const handleSaveAttachmentLimits = async () => {
+    try {
+      setSavingAttLimits(true);
+      setAttLimitFeedback(null);
+      const res = await apiFetch('/api/v1/settings/attachment-limits', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          image_mb: Math.min(500, Math.max(1, Math.round(attImageMb || 10))),
+          pdf_mb: Math.min(500, Math.max(1, Math.round(attPdfMb || 10))),
+          office_mb: Math.min(500, Math.max(1, Math.round(attOfficeMb || 5))),
+          text_mb: Math.min(500, Math.max(1, Math.round(attTextMb || 5))),
+          max_files_per_message: Math.min(20, Math.max(1, Math.round(attMaxFiles || 5))),
+        }),
+      });
+      const resData = await res.json().catch(() => ({}));
+      if (res.ok) {
+        setAttLimitFeedback({ success: true, msg: resData.message || '附件容量限制已保存并立即生效！' });
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('attachment-limits-updated', { detail: resData.config }));
+        }
+      } else {
+        setAttLimitFeedback({ success: false, msg: resData.detail || '保存失败' });
+      }
+    } catch (e: any) {
+      setAttLimitFeedback({ success: false, msg: e?.message || '网络异常' });
+    } finally {
+      setSavingAttLimits(false);
     }
   };
 
@@ -1131,6 +1182,130 @@ export function SettingsModal({
                       <XCircle className="w-3.5 h-3.5 shrink-0" />
                     )}
                     <span>{ctxLimitFeedback.msg}</span>
+                  </div>
+                )}
+              </div>
+
+              {/* 附件上传与拖拽容量限制设置 */}
+              <div className="p-4 rounded-2xl bg-surface-100 border border-border space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="space-y-1">
+                    <span className="text-xs font-bold text-foreground flex items-center space-x-2">
+                      <Settings className="w-4 h-4 text-sky-500" />
+                      <span>附件上传与拖拽容量限制</span>
+                    </span>
+                    <p className="text-[11px] text-muted-foreground">
+                      自定义对话上传与拖拽文件单文件大小上限（1–500 MB），保存后立即对前后端同步生效。
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={savingAttLimits}
+                    onClick={() => void handleSaveAttachmentLimits()}
+                    className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold shrink-0 transition-colors disabled:opacity-50"
+                  >
+                    {savingAttLimits ? '保存中...' : '保存容量配置'}
+                  </button>
+                </div>
+
+                {/* 一键快捷预设 */}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] text-muted-foreground mr-1">快捷预设：</span>
+                  {[
+                    { label: '默认 (10/10/5/5 MB)', img: 10, pdf: 10, off: 5, txt: 5, cnt: 5 },
+                    { label: '宽裕 (25 MB)', img: 25, pdf: 25, off: 25, txt: 25, cnt: 8 },
+                    { label: '大文件 (50 MB)', img: 50, pdf: 50, off: 50, txt: 50, cnt: 10 },
+                    { label: '超大 (100 MB)', img: 100, pdf: 100, off: 100, txt: 100, cnt: 10 },
+                  ].map((p) => (
+                    <button
+                      key={p.label}
+                      type="button"
+                      onClick={() => {
+                        setAttImageMb(p.img);
+                        setAttPdfMb(p.pdf);
+                        setAttOfficeMb(p.off);
+                        setAttTextMb(p.txt);
+                        setAttMaxFiles(p.cnt);
+                      }}
+                      className="px-2 py-0.5 rounded-md border border-border bg-surface-card hover:bg-surface-200 text-[11px] text-foreground transition-colors"
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+                  <div className="p-2.5 rounded-xl bg-surface-200/50 border border-border/70 space-y-1">
+                    <label className="text-[11px] font-medium text-muted-foreground block">图片上限 (MB)</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={500}
+                      value={attImageMb}
+                      onChange={(e) => setAttImageMb(Math.min(500, Math.max(1, Number(e.target.value) || 1)))}
+                      className="w-full px-2 py-1 rounded bg-surface-card border border-border text-xs font-mono text-foreground outline-none focus:border-emerald-500"
+                    />
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-surface-200/50 border border-border/70 space-y-1">
+                    <label className="text-[11px] font-medium text-muted-foreground block">PDF 上限 (MB)</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={500}
+                      value={attPdfMb}
+                      onChange={(e) => setAttPdfMb(Math.min(500, Math.max(1, Number(e.target.value) || 1)))}
+                      className="w-full px-2 py-1 rounded bg-surface-card border border-border text-xs font-mono text-foreground outline-none focus:border-emerald-500"
+                    />
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-surface-200/50 border border-border/70 space-y-1">
+                    <label className="text-[11px] font-medium text-muted-foreground block">Office 上限 (MB)</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={500}
+                      value={attOfficeMb}
+                      onChange={(e) => setAttOfficeMb(Math.min(500, Math.max(1, Number(e.target.value) || 1)))}
+                      className="w-full px-2 py-1 rounded bg-surface-card border border-border text-xs font-mono text-foreground outline-none focus:border-emerald-500"
+                    />
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-surface-200/50 border border-border/70 space-y-1">
+                    <label className="text-[11px] font-medium text-muted-foreground block">文本/代码 (MB)</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={500}
+                      value={attTextMb}
+                      onChange={(e) => setAttTextMb(Math.min(500, Math.max(1, Number(e.target.value) || 1)))}
+                      className="w-full px-2 py-1 rounded bg-surface-card border border-border text-xs font-mono text-foreground outline-none focus:border-emerald-500"
+                    />
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-surface-200/50 border border-border/70 space-y-1">
+                    <label className="text-[11px] font-medium text-muted-foreground block">单次最多文件数</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={20}
+                      value={attMaxFiles}
+                      onChange={(e) => setAttMaxFiles(Math.min(20, Math.max(1, Number(e.target.value) || 1)))}
+                      className="w-full px-2 py-1 rounded bg-surface-card border border-border text-xs font-mono text-foreground outline-none focus:border-emerald-500"
+                    />
+                  </div>
+                </div>
+
+                {attLimitFeedback && (
+                  <div
+                    className={`p-2.5 rounded-lg text-xs flex items-center space-x-2 ${
+                      attLimitFeedback.success
+                        ? 'bg-emerald-500/10 border border-emerald-500/20 text-emerald-600 dark:text-emerald-300'
+                        : 'bg-rose-500/10 border border-rose-500/20 text-rose-500'
+                    }`}
+                  >
+                    {attLimitFeedback.success ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                    ) : (
+                      <XCircle className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    <span>{attLimitFeedback.msg}</span>
                   </div>
                 )}
               </div>

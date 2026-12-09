@@ -23,6 +23,70 @@ from ..core.config import settings
 from ..core.logging_config import logger
 
 
+_ATTACHMENT_LIMITS_CACHE: dict[str, int] | None = None
+_DEFAULT_ATTACHMENT_LIMITS: dict[str, int] = {
+    "image_mb": 10,
+    "pdf_mb": 10,
+    "office_mb": 5,
+    "text_mb": 5,
+    "max_files_per_message": 5,
+}
+
+
+def _get_attachment_limits_path() -> Path:
+    """获取附件容量配置持久化路径（位于 data/attachment_limits.json）"""
+    data_dir = Path(__file__).resolve().parent.parent.parent / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    return data_dir / "attachment_limits.json"
+
+
+def get_attachment_limits_config() -> dict[str, int]:
+    """读取用户自定义附件容量限制配置（带进程内存缓存）"""
+    global _ATTACHMENT_LIMITS_CACHE
+    if _ATTACHMENT_LIMITS_CACHE is not None:
+        return _ATTACHMENT_LIMITS_CACHE
+
+    cfg = dict(_DEFAULT_ATTACHMENT_LIMITS)
+    cfg_path = _get_attachment_limits_path()
+    if cfg_path.exists():
+        try:
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for key in ("image_mb", "pdf_mb", "office_mb", "text_mb"):
+                    val = int(raw.get(key) or _DEFAULT_ATTACHMENT_LIMITS[key])
+                    cfg[key] = min(500, max(1, val))
+                max_files = int(raw.get("max_files_per_message") or _DEFAULT_ATTACHMENT_LIMITS["max_files_per_message"])
+                cfg["max_files_per_message"] = min(20, max(1, max_files))
+        except Exception as e:
+            logger.warning(f"[AttachmentService] 读取附件容量配置失败，使用默认值: {e}")
+
+    _ATTACHMENT_LIMITS_CACHE = cfg
+    return cfg
+
+
+def save_attachment_limits_config(
+    *,
+    image_mb: int = 10,
+    pdf_mb: int = 10,
+    office_mb: int = 5,
+    text_mb: int = 5,
+    max_files_per_message: int = 5,
+) -> dict[str, int]:
+    """持久化保存用户自定义的附件容量限制配置"""
+    global _ATTACHMENT_LIMITS_CACHE
+    sanitized = {
+        "image_mb": min(500, max(1, int(image_mb or 10))),
+        "pdf_mb": min(500, max(1, int(pdf_mb or 10))),
+        "office_mb": min(500, max(1, int(office_mb or 5))),
+        "text_mb": min(500, max(1, int(text_mb or 5))),
+        "max_files_per_message": min(20, max(1, int(max_files_per_message or 5))),
+    }
+    cfg_path = _get_attachment_limits_path()
+    cfg_path.write_text(json.dumps(sanitized, indent=2, ensure_ascii=False), encoding="utf-8")
+    _ATTACHMENT_LIMITS_CACHE = sanitized
+    return sanitized
+
+
 class AttachmentValidationError(Exception):
     """附件上传校验异常（携带明确的 HTTP 状态码与面向用户的中文说明）"""
 
@@ -198,14 +262,19 @@ class AttachmentService:
 
     @classmethod
     def get_max_bytes_for_category(cls, category: str) -> tuple[int, str]:
-        """返回指定分类的字节上限及标签"""
+        """返回指定分类的字节上限及标签（动态读取用户设置）"""
+        cfg = get_attachment_limits_config()
         if category == "image":
-            return cls.MAX_IMAGE_BYTES, "图片 (10 MB)"
+            mb = cfg["image_mb"]
+            return mb * 1024 * 1024, f"图片 ({mb} MB)"
         if category == "pdf":
-            return cls.MAX_PDF_BYTES, "PDF 文档 (10 MB)"
+            mb = cfg["pdf_mb"]
+            return mb * 1024 * 1024, f"PDF 文档 ({mb} MB)"
         if category == "office":
-            return cls.MAX_OFFICE_BYTES, "Office 文档 (5 MB)"
-        return cls.MAX_TEXT_BYTES, "文本/代码文件 (5 MB)"
+            mb = cfg["office_mb"]
+            return mb * 1024 * 1024, f"Office 文档 ({mb} MB)"
+        mb = cfg["text_mb"]
+        return mb * 1024 * 1024, f"文本/代码文件 ({mb} MB)"
 
     @classmethod
     def _validate_magic_and_content(cls, safe_name: str, ext: str, category: str, raw_bytes: bytes) -> None:
@@ -1160,14 +1229,15 @@ class AttachmentService:
 
     @classmethod
     def build_rules_summary(cls) -> dict[str, Any]:
-        """导出统一的前后端校验规则清单"""
+        """导出统一的前后端校验规则清单（动态反映当前设置）"""
+        cfg = get_attachment_limits_config()
         return {
-            "max_files_per_message": cls.MAX_ATTACHMENTS_PER_MESSAGE,
+            "max_files_per_message": cfg["max_files_per_message"],
             "limits_mb": {
-                "image": cls.MAX_IMAGE_BYTES // (1024 * 1024),
-                "pdf": cls.MAX_PDF_BYTES // (1024 * 1024),
-                "office": cls.MAX_OFFICE_BYTES // (1024 * 1024),
-                "text": cls.MAX_TEXT_BYTES // (1024 * 1024),
+                "image": cfg["image_mb"],
+                "pdf": cfg["pdf_mb"],
+                "office": cfg["office_mb"],
+                "text": cfg["text_mb"],
             },
             "allowed_extensions": {
                 "image": sorted(cls.IMAGE_EXTENSIONS.keys()),

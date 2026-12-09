@@ -385,7 +385,7 @@ export function AccountModal({ isOpen, onClose, onRefresh }: AccountModalProps) 
       setProvModels('qwen2.5-coder-7b-instruct');
       setProvRole('both');
       setProvPriority(1);
-      setProvMaxContextTokens(8192);
+      setProvMaxContextTokens(0);
     } else if (preset === 'deepseek') {
       setProvName('DeepSeek 官方');
       setProvType('openai_compat');
@@ -409,7 +409,7 @@ export function AccountModal({ isOpen, onClose, onRefresh }: AccountModalProps) 
       setProvModels('qwen2.5-coder:14b, deepseek-r1:14b');
       setProvRole('light');
       setProvPriority(3);
-      setProvMaxContextTokens(8192);
+      setProvMaxContextTokens(0);
     } else if (preset === 'openrouter') {
       setProvName('OpenRouter');
       setProvType('openai_compat');
@@ -1767,7 +1767,6 @@ export function AccountModal({ isOpen, onClose, onRefresh }: AccountModalProps) 
                           if (v === 'llama_server') {
                             setProvBaseUrl('http://127.0.0.1:8080/v1');
                             setProvModels('qwen2.5-coder-7b-instruct');
-                            if (provMaxContextTokens === 0) setProvMaxContextTokens(8192);
                           }
                           if (v === 'openai_compat') {
                             setProvBaseUrl('https://api.deepseek.com/v1');
@@ -1776,7 +1775,6 @@ export function AccountModal({ isOpen, onClose, onRefresh }: AccountModalProps) 
                           if (v === 'ollama') {
                             setProvBaseUrl('http://127.0.0.1:11434/v1');
                             setProvModels('qwen2.5-coder:14b, deepseek-r1:14b');
-                            if (provMaxContextTokens === 0) setProvMaxContextTokens(8192);
                           }
                           if (v === 'anthropic') {
                             setProvBaseUrl('https://api.anthropic.com/v1');
@@ -1923,71 +1921,48 @@ export function AccountModal({ isOpen, onClose, onRefresh }: AccountModalProps) 
                       />
                     </div>
                     <div className="md:col-span-2 space-y-2">
-                      {(() => {
-                        const lowM = (provModels || '').toLowerCase();
-                        const lowUrl = (provBaseUrl || '').toLowerCase();
-                        const isLocal =
-                          provType === 'llama_server' ||
-                          provType === 'ollama' ||
-                          ['127.0.0.1', 'localhost', '0.0.0.0', 'host.docker.internal'].some((h) => lowUrl.includes(h));
-                        const inferredDefault = isLocal
-                          ? 8192
-                          : lowM.includes('claude') || provType === 'anthropic'
-                            ? 200000
-                            : lowM.includes('gemini')
-                              ? 1000000
-                              : lowM.includes('deepseek')
-                                ? 65536
-                                : ['gpt-4o', 'gpt-4.1', 'o1', 'o3', 'o4', 'gpt-4-turbo'].some((t) => lowM.includes(t))
-                                  ? 128000
-                                  : 32768;
-                        return (
-                          <>
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <label className="text-foreground/90 font-medium">
-                                单槽位上下文窗口上限 (0 = 使用默认初始值 {inferredDefault.toLocaleString()})
-                              </label>
-                              <span className="text-[10px] text-emerald-700 dark:text-emerald-400">
-                                达上限 90% 时自动蒸馏并接力新对话
-                              </span>
-                            </div>
-                            <input
-                              type="number"
-                              min={0}
-                              max={4000000}
-                              step={512}
-                              value={provMaxContextTokens}
-                              onChange={(e) => setProvMaxContextTokens(Math.max(0, Number(e.target.value) || 0))}
-                              placeholder={`0（默认按 ${inferredDefault} 计算）`}
-                              className="w-full px-3 py-2 rounded-xl bg-surface-100 border border-border text-foreground placeholder:text-muted-foreground font-mono outline-none focus:border-emerald-500"
-                            />
-                            <div className="flex flex-wrap gap-1.5">
-                              {[
-                                { label: '自动(0)', val: 0 },
-                                { label: '8K', val: 8192 },
-                                { label: '32K', val: 32768 },
-                                { label: '64K', val: 65536 },
-                                { label: '128K', val: 131072 },
-                                { label: '200K', val: 200000 },
-                                { label: '1M', val: 1000000 },
-                              ].map((preset) => (
-                                <button
-                                  key={preset.val}
-                                  type="button"
-                                  onClick={() => setProvMaxContextTokens(preset.val)}
-                                  className={`px-2 py-0.5 rounded-md text-[10px] font-mono border transition-colors ${
-                                    provMaxContextTokens === preset.val
-                                      ? 'bg-emerald-500/20 border-emerald-500/60 text-emerald-700 dark:text-emerald-300'
-                                      : 'bg-surface-100 border-border text-muted-foreground hover:text-foreground'
-                                  }`}
-                                >
-                                  {preset.label}
-                                </button>
-                              ))}
-                            </div>
-                          </>
-                        );
-                      })()}
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <label className="text-foreground/90 font-medium">
+                          单槽位上下文窗口上限 (0 = 自动由模型与 API 探测)
+                        </label>
+                        <span className="text-[10px] text-emerald-700 dark:text-emerald-400">
+                          达上限 90% 时自动蒸馏并接力新对话
+                        </span>
+                      </div>
+                      <input
+                        type="number"
+                        min={0}
+                        max={4000000}
+                        step={512}
+                        value={provMaxContextTokens}
+                        onChange={(e) => setProvMaxContextTokens(Math.max(0, Number(e.target.value) || 0))}
+                        placeholder="0（自动由模型与 API 探测）"
+                        className="w-full px-3 py-2 rounded-xl bg-surface-100 border border-border text-foreground placeholder:text-muted-foreground font-mono outline-none focus:border-emerald-500"
+                      />
+                      <div className="flex flex-wrap gap-1.5">
+                        {[
+                          { label: '自动(0)', val: 0 },
+                          { label: '8K', val: 8192 },
+                          { label: '32K', val: 32768 },
+                          { label: '64K', val: 65536 },
+                          { label: '128K', val: 131072 },
+                          { label: '200K', val: 200000 },
+                          { label: '1M', val: 1000000 },
+                        ].map((preset) => (
+                          <button
+                            key={preset.val}
+                            type="button"
+                            onClick={() => setProvMaxContextTokens(preset.val)}
+                            className={`px-2 py-0.5 rounded-md text-[10px] font-mono border transition-colors ${
+                              provMaxContextTokens === preset.val
+                                ? 'bg-emerald-500/20 border-emerald-500/60 text-emerald-700 dark:text-emerald-300'
+                                : 'bg-surface-100 border-border text-muted-foreground hover:text-foreground'
+                            }`}
+                          >
+                            {preset.label}
+                          </button>
+                        ))}
+                      </div>
                     </div>
                     <div>
                       <label className="block text-foreground/90 mb-1.5 font-medium">优先级</label>
