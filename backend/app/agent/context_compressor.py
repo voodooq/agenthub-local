@@ -71,14 +71,16 @@ def resolve_scrub_char_threshold(
     if tname in _EXEMPT_SCRUB_TOOLS:
         return 24_000
 
-    max_ctx = infer_context_limit(primary_provider_info, model_name=model_name) if primary_provider_info else 8192
+    max_ctx = infer_context_limit(primary_provider_info, model_name=model_name) if primary_provider_info else 0
     local_mode = is_local_provider(primary_provider_info) if primary_provider_info else True
 
     if tname in _ACTIVE_READ_TOOLS:
         if primary_provider_info is None:
             # 未传入通道元信息时沿用 4,000 字符兼容阈（超大日志仍会正常落盘 Ref）
             return 4_000
-        if local_mode or max_ctx <= 16_384:
+        if max_ctx <= 0:
+            return 20_000
+        if max_ctx <= 16_384:
             return 4_500
         if max_ctx <= 32_768:
             return 10_000
@@ -152,10 +154,11 @@ def is_local_provider(provider_info: dict[str, Any] | None) -> bool:
 
 
 DEFAULT_CONTEXT_LIMIT_PRESETS: dict[str, int] = {
-    "local": 8_192,
-    "openai_compat": 32_768,
+    "local": 65_536,
+    "openai_compat": 65_536,
     "deepseek": 65_536,
     "openai_modern": 128_000,
+    "local_long": 131_072,
     "anthropic": 200_000,
     "gemini": 1_000_000,
 }
@@ -244,17 +247,20 @@ def get_effective_rollover_ratio() -> float:
 
 
 def infer_context_limit(provider_info: dict[str, Any] | None, model_name: str = "") -> int:
-    """推算当前推理通道的单槽位最大上下文 Token 上限。
+    """获取当前推理通道的真实上下文 Token 上限（严格由模型/API配置驱动，无硬编码预设限制）。
 
-    优先级：通道显式 max_context_tokens > 用户模型级覆盖 > 用户全局覆盖 > 系统默认初始值。
+    优先级：通道显式 max_context_tokens > 大模型API探测值 > 用户模型级覆盖 > 用户全局覆盖；
+    若均未配置则返回 0（不强行触发水位截断或自动接力）。
     """
     if provider_info:
         explicit_limit = int(provider_info.get("max_context_tokens") or 0)
         if explicit_limit > 0:
             return explicit_limit
+        detected_limit = int(provider_info.get("detected_context_limit") or 0)
+        if detected_limit > 0:
+            return detected_limit
 
     low_model = (model_name or (provider_info or {}).get("model_name") or "").strip().lower()
-    ptype = str((provider_info or {}).get("provider_type") or "").strip().lower()
 
     user_cfg = get_user_context_limit_config()
     model_overrides: dict[str, int] = user_cfg.get("model_overrides") or {}
@@ -270,19 +276,7 @@ def infer_context_limit(provider_info: dict[str, Any] | None, model_name: str = 
     if global_override > 0:
         return global_override
 
-    if provider_info and is_local_provider(provider_info):
-        return DEFAULT_CONTEXT_LIMIT_PRESETS["local"]
-    if "claude" in low_model or ptype == "anthropic":
-        return DEFAULT_CONTEXT_LIMIT_PRESETS["anthropic"]
-    if "gemini" in low_model or ptype in {"google_oauth", "gemini_api", "gemini_cli"}:
-        return DEFAULT_CONTEXT_LIMIT_PRESETS["gemini"]
-    if "deepseek" in low_model:
-        return DEFAULT_CONTEXT_LIMIT_PRESETS["deepseek"]
-    if any(tag in low_model for tag in ("gpt-4o", "gpt-4.1", "o1", "o3", "o4", "gpt-4-turbo")):
-        return DEFAULT_CONTEXT_LIMIT_PRESETS["openai_modern"]
-    if ptype in {"llama_server", "ollama"}:
-        return DEFAULT_CONTEXT_LIMIT_PRESETS["local"]
-    return DEFAULT_CONTEXT_LIMIT_PRESETS["openai_compat"]
+    return 0
 
 
 def resolve_compression_policy(
@@ -295,20 +289,18 @@ def resolve_compression_policy(
     max_ctx = infer_context_limit(provider_info, model_name=model_name)
 
     if local_mode:
-        # 本地模式：8,192 默认窗口下 70% = 5,734 tokens，或锚点后满 10 轮打包前 6 轮，保底留最近 3 轮原文
         trigger_ratio = 0.70
         max_window_turns = 10
         hot_retain_turns = 3
         default_batch_turns = 6
-        trigger_tokens = int(max_ctx * trigger_ratio)
+        trigger_tokens = int(max_ctx * trigger_ratio) if max_ctx > 0 else 0
     else:
-        # 云端大窗口模式：引入 36,000 经济软上限与 8 轮热区判定，解决云端 1M 窗口下分块坍缩恒为 0 的问题
         trigger_ratio = 0.65
         base_retain = max(3, context_rounds_override) if context_rounds_override else 3
         hot_retain_turns = base_retain
         max_window_turns = max(8, hot_retain_turns + 5)
         default_batch_turns = 5
-        trigger_tokens = min(int(max_ctx * trigger_ratio), 36_000)
+        trigger_tokens = min(int(max_ctx * trigger_ratio), 36_000) if max_ctx > 0 else 0
 
     return {
         "is_local": local_mode,

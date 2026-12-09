@@ -13,6 +13,8 @@ export interface SanitizedAssistantContent {
   thinkingParts: string[];
   strippedToolNames: string[];
   hadToolMarkup: boolean;
+  pendingToolName?: string;
+  pendingToolChars?: number;
 }
 
 const DIRECT_TOOL_TAG_NAMES = [
@@ -123,7 +125,31 @@ export function sanitizeAssistantContent(
 
   const prevBeforeTools = text;
 
-  // 3. 剥离 DeepSeek DSML 全角/半角竖线调用块及流式未闭合半截标签
+  let pendingToolName: string | undefined;
+  let pendingToolChars = 0;
+
+  // 3. 剥离 DeepSeek DSML 全角/半角竖线调用块及流式未闭合半截标签，并统计未闭合工具流的实时进度
+  if (isStreaming) {
+    const dsmlTail = text.match(DSML_UNCLOSED_TAIL_RE)?.[0] || '';
+    const tcTail = text.match(TOOL_CALL_UNCLOSED_TAIL_RE)?.[0] || '';
+    const directTail = text.match(DIRECT_TOOL_UNCLOSED_TAIL_PATTERN)?.[0] || '';
+    const longestTail = [dsmlTail, tcTail, directTail].sort((a, b) => b.length - a.length)[0] || '';
+    if (longestTail.length > 0) {
+      pendingToolChars = longestTail.length;
+      const nameMatch =
+        longestTail.match(/name=["']?([a-zA-Z0-9_\-:.]+)/i) ||
+        longestTail.match(/^<\s*([a-zA-Z0-9_]+)/i);
+      if (nameMatch?.[1] && nameMatch[1].toLowerCase() !== 'tool_call') {
+        pendingToolName = nameMatch[1].trim();
+      } else {
+        const invokeMatch = longestTail.match(/<invoke\b[^>]*name=["']?([^"'\s>]+)/i);
+        if (invokeMatch?.[1]) {
+          pendingToolName = invokeMatch[1].trim();
+        }
+      }
+    }
+  }
+
   text = text
     .replace(DSML_CALLS_BLOCK_RE, '')
     .replace(DSML_INVOKE_BLOCK_RE, '')
@@ -176,6 +202,8 @@ export function sanitizeAssistantContent(
     thinkingParts,
     strippedToolNames: Array.from(toolNameSet),
     hadToolMarkup,
+    pendingToolName,
+    pendingToolChars: pendingToolChars > 0 ? pendingToolChars : undefined,
   };
 }
 

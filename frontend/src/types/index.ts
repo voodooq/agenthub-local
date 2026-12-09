@@ -240,6 +240,10 @@ export interface Message {
   thinking?: string;
   is_placeholder_thinking?: boolean;
   is_process_step?: boolean;
+  pending_tool_stream?: {
+    name?: string;
+    chars: number;
+  };
   model_name?: string;
   executed_by_account?: string | null;
   token_count?: number;

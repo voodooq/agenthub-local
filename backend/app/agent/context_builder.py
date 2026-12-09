@@ -753,10 +753,9 @@ class ContextBuilder:
             zone1_final_parts.append(f"### 📜 L3 Session Summary (已固化历史摘要 Anchored Summary)：\n{safe_summary}")
         final_system_instruction = "\n\n".join(p for p in zone1_final_parts if p)
 
-        # 极端保底防爆阀（仅作用于当前渲染列表，绝不改动数据库原始消息）：
-        # 1) 本地/云端按上限 88% 控制 Token；2) gemini_cli 通道额外守护 48K 渲染字符软上限，防止下游 64K 粗暴腰斩
-        max_ctx_limit = int(policy.get("max_context_tokens") or 8192)
-        hard_ceiling = int(max_ctx_limit * 0.88)
+        # 极端保底防爆阀（仅当模型/API配置了真实上下文上限时启用；gemini_cli 通道额外守护 48K 渲染字符软上限）
+        max_ctx_limit = int(policy.get("max_context_tokens") or 0)
+        hard_ceiling = int(max_ctx_limit * 0.88) if max_ctx_limit > 0 else 0
         is_cli_provider = str((provider_info or {}).get("provider_type") or "").strip().lower() == "gemini_cli"
         cli_char_ceiling = 48_000
 
@@ -774,7 +773,9 @@ class ContextBuilder:
         )
 
         def _over_guard_limit() -> bool:
-            return est_now > hard_ceiling or (is_cli_provider and est_chars_now > cli_char_ceiling)
+            return (hard_ceiling > 0 and est_now > hard_ceiling) or (
+                is_cli_provider and est_chars_now > cli_char_ceiling
+            )
 
         if _over_guard_limit() and len(final_zone2) > 2:
             # 逼近窗口硬上限时，先批量折叠历史文件写入以释放空间，尽量避免破坏热区正文

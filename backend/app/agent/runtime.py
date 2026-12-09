@@ -2452,8 +2452,15 @@ class AgentRuntime:
                         last_m = in_memory_step_metrics[-1]
                         ctx_tokens = int(last_m.get("prompt_tokens") or 0)
                         ctx_limit = int(last_m.get("context_limit") or 0)
+                    is_zero_progress_handoff_turn = bool(
+                        (conv_obj and getattr(conv_obj, "parent_conversation_id", None))
+                        and current_turn_id <= 2
+                        and total_tool_steps == 0
+                        and not produced_artifacts
+                    )
                     if (
-                        ctx_limit > 0
+                        not is_zero_progress_handoff_turn
+                        and ctx_limit > 0
                         and ctx_tokens > 0
                         and (ctx_tokens / ctx_limit) >= get_effective_rollover_ratio()
                     ):

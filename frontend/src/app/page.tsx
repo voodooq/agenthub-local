@@ -2476,6 +2476,10 @@ function DesktopWorkbench() {
                 thinking: resolvedThinking,
                 is_placeholder_thinking: Boolean(!partialThinking && !inlineThinking && last.is_placeholder_thinking),
                 is_process_step: Boolean(last.is_process_step || sanitized.hadToolMarkup),
+                pending_tool_stream:
+                  sanitized.pendingToolChars && sanitized.pendingToolChars > 0
+                    ? { name: sanitized.pendingToolName, chars: sanitized.pendingToolChars }
+                    : undefined,
                 executed_by_account: executorAccount,
                 is_relayed: isRelayed,
                 retry_info: updatedRetry,
@@ -3108,6 +3112,7 @@ function DesktopWorkbench() {
                   content: finalDoneText,
                   thinking: finalThinking,
                   is_placeholder_thinking: false,
+                  pending_tool_stream: undefined,
                   model_name: parsed.model || last.model_name,
                   is_process_step: Boolean(
                     last.is_process_step || (last.tool_events && last.tool_events.length > 0)
@@ -5010,8 +5015,28 @@ function DesktopWorkbench() {
                         </div>
                       )}
 
-                      {/* AI 消息交互底栏：过程步骤不展示操作栏，保持步骤流紧凑极简；仅在最终答复展示 */}
-                      {!isUser && !isProcessStep && msg.content && (
+                      {/* 流式生成超长工具参数/代码期间的实时动态提示，防止屏幕静止让用户误以为卡死 */}
+                      {!isUser &&
+                        isCurrentStreamingMsg &&
+                        (msg.pending_tool_stream ||
+                          (Boolean((msg.content || '').trim()) &&
+                            (!msg.tool_events || msg.tool_events.every((ev) => ev.status !== 'running')))) && (
+                          <div className="max-w-[92%] md:max-w-[85%] my-1 inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-100/80 dark:bg-zinc-800/60 border border-slate-200/70 dark:border-zinc-700/50 text-[12px] text-slate-600 dark:text-zinc-300 animate-fade-in">
+                            <Loader2 className="w-3.5 h-3.5 text-emerald-500 animate-spin shrink-0" />
+                            <span>
+                              {msg.pending_tool_stream
+                                ? `正在流式生成「${msg.pending_tool_stream.name || '工具调用'}」内容…（已接收 ${
+                                    msg.pending_tool_stream.chars >= 1024
+                                      ? `${(msg.pending_tool_stream.chars / 1024).toFixed(1)} KB`
+                                      : `${msg.pending_tool_stream.chars} 字符`
+                                  }）`
+                                : '正在调度执行下一步工具或等待模型响应…'}
+                            </span>
+                          </div>
+                        )}
+
+                      {/* AI 消息交互底栏：过程步骤与流式生成中均不展示操作栏，仅在最终答复完成后展示 */}
+                      {!isUser && !isProcessStep && !isCurrentStreamingMsg && msg.content && (
                         <div>
                           <MessageActions
                             content={msg.content}
