@@ -14,9 +14,10 @@ import { ExperienceProposalCard } from '@/components/ExperienceProposalCard';
 interface LoopHUDProps {
   loop: TaskLoopResponse | null;
   onRefresh?: () => void;
+  onResumeRun?: (loop: TaskLoopResponse) => void;
 }
 
-export function LoopHUD({ loop, onRefresh }: LoopHUDProps) {
+export function LoopHUD({ loop, onRefresh, onResumeRun }: LoopHUDProps) {
   const { t } = useLanguage();
   const [isExpanded, setIsExpanded] = useState(false);
   const [loadingAction, setLoadingAction] = useState<string | null>(null);
@@ -56,6 +57,9 @@ export function LoopHUD({ loop, onRefresh }: LoopHUDProps) {
         setDistillFeedback(null);
       }
       if (onRefresh) onRefresh();
+      if (action === 'resume' && onResumeRun) {
+        onResumeRun(loop);
+      }
     } catch (e) {
       console.error('控制任务循环失败:', e);
     } finally {

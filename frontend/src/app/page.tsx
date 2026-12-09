@@ -4244,6 +4244,13 @@ function DesktopWorkbench() {
                   <LoopHUD
                     loop={activeLoop}
                     onRefresh={fetchActiveLoop}
+                    onResumeRun={() => {
+                      if (!isStreamingRef.current) {
+                        void handleSendMessage(
+                          '请从上方已暂停的断点继续完成尚未完成的任务，避免重复已完成步骤。'
+                        );
+                      }
+                    }}
                   />
                 </div>
               )}

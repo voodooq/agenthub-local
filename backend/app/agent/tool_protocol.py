@@ -818,7 +818,8 @@ class ToolProtocolAdapter:
                 "name": "mcp_upload_workspace_file",
                 "description": (
                     "将当前工作区沙盒内的本地文件（如 ./attachments/ 或 ./.agenthub/attachments/ 中的附件及产出文件）"
-                    "安全流式上传至已启用并配置 upload_endpoint 的远程 MCP 服务，返回远端 fileId 等轻量引用而不泄露密钥。"
+                    "安全流式上传至已启用的远程 MCP 服务（未显式配置 upload_endpoint 时系统会自动推导同源 /api/v1/files/upload 端点），"
+                    "直接返回远端 fileId 等轻量引用而不泄露密钥。严禁使用 execute_local_command 执行 base64 编码大文件。"
                 ),
                 "parameters": {
                     "type": "object",
