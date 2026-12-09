@@ -104,7 +104,7 @@ export function SopDrawer({
   useEffect(() => {
     if (!skill) return;
     let active = true;
-    apiFetch('/api/v1/memories/mcp')
+    apiFetch('/api/v1/extensions/mcp')
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (!active || !data?.mcpServers) return;

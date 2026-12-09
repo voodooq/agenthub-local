@@ -597,7 +597,7 @@ async def list_registered_tools() -> dict[str, Any]:
     try:
         from ...extensions.mcp_manager import mcp_manager, parse_mcp_server_entry
 
-        raw_cfg = mcp_manager.read_config_file()
+        raw_cfg = mcp_manager.load_config()
         raw_servers = raw_cfg.get("mcpServers") if isinstance(raw_cfg, dict) else {}
         if isinstance(raw_servers, dict):
             for srv_name, srv_raw in raw_servers.items():

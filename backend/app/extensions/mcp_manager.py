@@ -1422,7 +1422,7 @@ class MCPManager:
             await conn.close()
 
     async def _collect_enabled_tools_by_server(self) -> dict[str, list[dict[str, Any]]]:
-        """收集所有已启用且健康连接的 MCP Server 工具 Schema，按 server_name 分组。"""
+        """并发收集所有已启用且健康连接的 MCP Server 工具 Schema，单节点超时隔离防止拖死整条请求。"""
         self._sync_config_mtime()
         cfg = extract_mcp_servers_map(self.get_merged_servers_config())
         server_tools: dict[str, list[dict[str, Any]]] = {}
@@ -1434,17 +1434,17 @@ class MCPManager:
                 await self._connections[existing_name].close()
                 del self._connections[existing_name]
 
-        for srv_name, srv_cfg in cfg.items():
+        async def _probe_single_server(srv_name: str, srv_cfg: Any) -> tuple[str, list[dict[str, Any]] | None]:
             if not is_valid_mcp_server_name(srv_name):
                 logger.warning(f"跳过非法 MCP 服务名称 '{srv_name}'（名称不能包含双下划线 `__`）")
-                continue
+                return srv_name, None
             if not isinstance(srv_cfg, dict) or not srv_cfg.get("enabled", False):
                 self._failed_servers.pop(srv_name, None)
-                continue
+                return srv_name, None
             failed_at = self._failed_servers.get(srv_name)
             if failed_at is not None:
                 if (time.monotonic() - failed_at) < self.FAILURE_COOLDOWN_SECONDS:
-                    continue
+                    return srv_name, None
                 self._failed_servers.pop(srv_name, None)
 
             norm_cfg = parse_mcp_server_entry(srv_name, srv_cfg)
@@ -1457,7 +1457,16 @@ class MCPManager:
                 conn = self._build_connection(srv_name, norm_cfg)
                 self._connections[srv_name] = conn
 
-            if await conn.ensure_started():
+            try:
+                started = await asyncio.wait_for(conn.ensure_started(), timeout=15.0)
+            except asyncio.TimeoutError:
+                logger.warning(f"[MCPManager] MCP 服务 '{srv_name}' 启动探测超过 15s 超时，已自动进入冷却保护")
+                started = False
+            except Exception as err:
+                logger.warning(f"[MCPManager] MCP 服务 '{srv_name}' 探测异常: {err}")
+                started = False
+
+            if started:
                 self._failed_servers.pop(srv_name, None)
                 srv_list: list[dict[str, Any]] = []
                 for t in conn.tools_cache:
@@ -1473,13 +1482,22 @@ class MCPManager:
                         "description": str(t.get("description") or f"MCP Tool from {srv_name}"),
                         "parameters": safe_schema,
                     })
-                if srv_list:
-                    server_tools[srv_name] = srv_list
-            else:
-                self._failed_servers[srv_name] = time.monotonic()
-                stale_conn = self._connections.pop(srv_name, None)
-                if stale_conn:
-                    await stale_conn.close()
+                return srv_name, (srv_list or None)
+
+            self._failed_servers[srv_name] = time.monotonic()
+            stale_conn = self._connections.pop(srv_name, None)
+            if stale_conn:
+                await stale_conn.close()
+            return srv_name, None
+
+        if cfg:
+            results = await asyncio.gather(
+                *(_probe_single_server(srv_name, srv_cfg) for srv_name, srv_cfg in cfg.items()),
+                return_exceptions=True,
+            )
+            for res in results:
+                if isinstance(res, tuple) and res[1]:
+                    server_tools[res[0]] = res[1]
 
         return server_tools
 

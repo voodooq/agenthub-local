@@ -68,6 +68,7 @@ import { SkillsView } from '@/components/SkillsView';
 import { StatusPill } from '@/components/StatusPill';
 import { ModelSelector, ThinkingLevel, ModelOption } from '@/components/ModelSelector';
 import { ThinkingBlock } from '@/components/ThinkingBlock';
+import { ChatErrorBoundary } from '@/components/ChatErrorBoundary';
 import { MessageActions } from '@/components/MessageActions';
 import { PromptStarterCards } from '@/components/PromptStarterCards';
 import { CanvasDrawer } from '@/components/CanvasDrawer';
@@ -281,6 +282,8 @@ function DesktopWorkbench() {
   const pendingRolloverContinueRef = useRef<{ convId: string; prompt: string } | null>(null);
   const lastStatusPillSigRef = useRef<string>('');
   const lastActiveLoopSigRef = useRef<string>('');
+  const activeLoopInFlightRef = useRef(false);
+  const statusPillInFlightRef = useRef(false);
   const [statusPill, setStatusPill] = useState<StatusPillData | null>(null);
 
   // 模型未反馈中断：自动等待 9 轮阶梯加长重试状态
@@ -1085,6 +1088,8 @@ function DesktopWorkbench() {
       }
       return;
     }
+    if (activeLoopInFlightRef.current) return;
+    activeLoopInFlightRef.current = true;
     const reqConvId = activeConvId;
     try {
       const res = await apiFetch(
@@ -1104,7 +1109,10 @@ function DesktopWorkbench() {
         lastActiveLoopSigRef.current = 'null';
         setActiveLoop(null);
       }
-    } catch (e) { }
+    } catch (e) {
+    } finally {
+      activeLoopInFlightRef.current = false;
+    }
   }, [activeWorkspaceId, activeConvId]);
 
   useEffect(() => {
@@ -1270,6 +1278,8 @@ function DesktopWorkbench() {
   };
 
   const fetchStatusPill = async () => {
+    if (statusPillInFlightRef.current) return;
+    statusPillInFlightRef.current = true;
     try {
       const res = await apiFetch('/api/v1/accounts/status-pill');
       if (res.ok) {
@@ -1282,6 +1292,8 @@ function DesktopWorkbench() {
       }
     } catch (e) {
       console.warn('获取算力状态失败:', e);
+    } finally {
+      statusPillInFlightRef.current = false;
     }
   };
 
@@ -1623,11 +1635,13 @@ function DesktopWorkbench() {
             const extractedThinking = sanitized.thinkingParts.join('\n\n').trim();
             const resolvedThinking = m.thinking || extractedThinking || undefined;
 
-            if (!strippedContent && sanitized.hadToolMarkup) {
+            const hasToolCallMeta = Boolean(m.tool_calls_json && m.tool_calls_json !== '[]');
+
+            if (!strippedContent && sanitized.hadToolMarkup && !hasToolCallMeta) {
               strippedContent =
                 sanitized.strippedToolNames.length > 0
-                  ? `（已自动折叠历史工具调用协议：${sanitized.strippedToolNames.join('、')}）`
-                  : '（已自动折叠历史内部工具调用协议片段）';
+                  ? `（已折叠内部工具调用：${sanitized.strippedToolNames.join('、')}）`
+                  : '（已折叠内部工具调用片段）';
             }
 
             const cleanContent =
@@ -1635,7 +1649,6 @@ function DesktopWorkbench() {
               strippedContent.includes('"inquiry_id"')
                 ? normalizeInteractiveInquiryMarkdown(strippedContent)
                 : strippedContent;
-            const hasToolCallMeta = Boolean(m.tool_calls_json && m.tool_calls_json !== '[]');
             merged.push({
               ...m,
               content: cleanContent,
@@ -2195,6 +2208,7 @@ function DesktopWorkbench() {
     let connectTimerId: ReturnType<typeof setTimeout> | null = null;
     let idleTimerId: ReturnType<typeof setTimeout> | null = null;
     let hasReceivedFirstChunk = false;
+    let hasReceivedTerminalEvent = false;
 
     const clearWatchdogs = () => {
       if (connectTimerId) {
@@ -2425,6 +2439,78 @@ function DesktopWorkbench() {
 
       const stripXmlToolTags = (txt: string) =>
         sanitizeAssistantContent(txt, { isStreaming: true }).cleanContent;
+
+      // SSE 流式合批节流器（~60ms 批量刷新 React 状态，避免高频分片导致 Markdown/KaTeX 重复重绘卡死主线程）
+      let streamFlushTimer: ReturnType<typeof setTimeout> | null = null;
+      let pendingTextDirty = false;
+      let pendingThinkingDirty = false;
+
+      const clearStreamFlushTimer = () => {
+        if (streamFlushTimer !== null) {
+          clearTimeout(streamFlushTimer);
+          streamFlushTimer = null;
+        }
+      };
+
+      const flushBufferedStreamState = () => {
+        clearStreamFlushTimer();
+        if (!pendingTextDirty && !pendingThinkingDirty) return;
+        const flushText = pendingTextDirty;
+        const flushThinking = pendingThinkingDirty;
+        pendingTextDirty = false;
+        pendingThinkingDirty = false;
+
+        if (flushText) {
+          const sanitized = sanitizeAssistantContent(partialText, { isStreaming: true });
+          const inlineThinking = sanitized.thinkingParts.join('\n\n').trim();
+          updateStreamMessages((prev) => {
+            const updated = [...prev];
+            const last = updated[updated.length - 1];
+            if (last && last.role === 'model') {
+              const resolvedThinking = partialThinking || inlineThinking || last.thinking;
+              const prevRetry = last.retry_info;
+              const updatedRetry = prevRetry?.is_retrying ? { ...prevRetry, is_retrying: false } : prevRetry;
+              updated[updated.length - 1] = {
+                ...last,
+                content: sanitized.cleanContent,
+                thinking: resolvedThinking,
+                is_placeholder_thinking: Boolean(!partialThinking && !inlineThinking && last.is_placeholder_thinking),
+                is_process_step: Boolean(last.is_process_step || sanitized.hadToolMarkup),
+                executed_by_account: executorAccount,
+                is_relayed: isRelayed,
+                retry_info: updatedRetry,
+              };
+            }
+            return updated;
+          });
+          return;
+        }
+
+        if (flushThinking) {
+          updateStreamMessages((prev) => {
+            const updated = [...prev];
+            const last = updated[updated.length - 1];
+            if (last && last.role === 'model') {
+              updated[updated.length - 1] = {
+                ...last,
+                thinking: partialThinking,
+                is_placeholder_thinking: false,
+                executed_by_account: executorAccount,
+                is_relayed: isRelayed,
+              };
+            }
+            return updated;
+          });
+        }
+      };
+
+      const scheduleBufferedStreamFlush = () => {
+        if (streamFlushTimer !== null) return;
+        streamFlushTimer = setTimeout(() => {
+          streamFlushTimer = null;
+          flushBufferedStreamState();
+        }, 60);
+      };
 
       let sseBuffer = '';
 
@@ -2832,20 +2918,8 @@ function DesktopWorkbench() {
           } else if (parsed.type === 'thinking_chunk') {
             partialThinking += parsed.content || '';
             executorAccount = parsed.account || executorAccount;
-            updateStreamMessages((prev) => {
-              const updated = [...prev];
-              const last = updated[updated.length - 1];
-              if (last && last.role === 'model') {
-                updated[updated.length - 1] = {
-                  ...last,
-                  thinking: partialThinking,
-                  is_placeholder_thinking: false,
-                  executed_by_account: executorAccount,
-                  is_relayed: isRelayed,
-                };
-              }
-              return updated;
-            });
+            pendingThinkingDirty = true;
+            scheduleBufferedStreamFlush();
           } else if (parsed.type === 'chunk') {
             if (parsed.content && parsed.content.trim()) {
               receivedUsefulChunk = true;
@@ -2855,28 +2929,8 @@ function DesktopWorkbench() {
             }
             partialText += parsed.content;
             executorAccount = parsed.account || executorAccount;
-            const sanitized = sanitizeAssistantContent(partialText, { isStreaming: true });
-            const inlineThinking = sanitized.thinkingParts.join('\n\n').trim();
-            updateStreamMessages((prev) => {
-              const updated = [...prev];
-              const last = updated[updated.length - 1];
-              if (last && last.role === 'model') {
-                const resolvedThinking = partialThinking || inlineThinking || last.thinking;
-                const prevRetry = last.retry_info;
-                const updatedRetry = prevRetry?.is_retrying ? { ...prevRetry, is_retrying: false } : prevRetry;
-                updated[updated.length - 1] = {
-                  ...last,
-                  content: sanitized.cleanContent,
-                  thinking: resolvedThinking,
-                  is_placeholder_thinking: Boolean(!partialThinking && !inlineThinking && last.is_placeholder_thinking),
-                  is_process_step: Boolean(last.is_process_step || sanitized.hadToolMarkup),
-                  executed_by_account: executorAccount,
-                  is_relayed: isRelayed,
-                  retry_info: updatedRetry,
-                };
-              }
-              return updated;
-            });
+            pendingTextDirty = true;
+            scheduleBufferedStreamFlush();
           } else if (parsed.type === 'model_downgrade') {
             const origModel = parsed.original_model;
             const targetModel = parsed.current_model;
@@ -2923,6 +2977,9 @@ function DesktopWorkbench() {
               return updated;
             });
           } else if (parsed.type === 'stream_reset') {
+            clearStreamFlushTimer();
+            pendingTextDirty = false;
+            pendingThinkingDirty = false;
             partialText = '';
             partialThinking = '';
             updateStreamMessages((prev) => {
@@ -2978,6 +3035,7 @@ function DesktopWorkbench() {
               return updated;
             });
           } else if (parsed.type === 'conversation_rollover' && parsed.new_conversation_id) {
+            hasReceivedTerminalEvent = true;
             rolloverPayload = {
               new_conversation_id: String(parsed.new_conversation_id),
               new_title: parsed.new_title ? String(parsed.new_title) : undefined,
@@ -3018,6 +3076,8 @@ function DesktopWorkbench() {
               return updated;
             });
           } else if (parsed.type === 'done') {
+            hasReceivedTerminalEvent = true;
+            flushBufferedStreamState();
             receivedUsefulChunk = true;
             if (autoRetryStateRef.current) {
               cancelAutoRetry(false);
@@ -3064,6 +3124,7 @@ function DesktopWorkbench() {
             isRelayed = true;
             executorAccount = parsed.account;
           } else if (parsed.type === 'error') {
+            hasReceivedTerminalEvent = true;
             const errTxt = String(parsed.content || '模型或算力通道返回错误，请检查配置');
             const scheduled = tryScheduleRetry(errTxt);
             if (scheduled) {
@@ -3090,6 +3151,7 @@ function DesktopWorkbench() {
             showFloatingToast(errTxt, 'error', 4800);
             invalidateVerification();
           } else if (parsed.type === 'cancelled') {
+            hasReceivedTerminalEvent = true;
             const cancelTxt = String(parsed.content || '已手动停止生成');
             const cancelNotice = `（${cancelTxt}）`;
             if (effectiveConvId) {
@@ -3156,6 +3218,26 @@ function DesktopWorkbench() {
       // 处理流结束时 buffer 中残留的最后一行数据
       if (sseBuffer.trim()) {
         handleSseLine(sseBuffer);
+      }
+      flushBufferedStreamState();
+
+      if (!hasReceivedTerminalEvent && getAbortReason() === 'none') {
+        const earlyCloseNotice =
+          '⚠️ 服务端流式连接提前结束，当前执行进度已暂存。请点击顶部「继续」从断点续跑，或刷新查看最新记录。';
+        updateStreamMessages((prev) => {
+          const updated = [...prev];
+          const last = updated[updated.length - 1];
+          if (last && last.role === 'model' && !(last.content || '').trim()) {
+            updated[updated.length - 1] = {
+              ...last,
+              content: earlyCloseNotice,
+              thinking: last.is_placeholder_thinking ? undefined : last.thinking,
+              is_placeholder_thinking: false,
+            };
+          }
+          return updated;
+        });
+        void fetchActiveLoop();
       }
 
       clearWatchdogs();
@@ -3836,7 +3918,8 @@ function DesktopWorkbench() {
   }, []);
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground transition-colors duration-200">
+    <ChatErrorBoundary mode="global">
+      <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground transition-colors duration-200">
       {/* 侧边栏 */}
       <Sidebar
         conversations={conversations}
@@ -4423,6 +4506,19 @@ function DesktopWorkbench() {
                         </div>
                       )}
 
+                      {/* 若最后一条助手消息无正文且 Loop 已暂停（例如中断或达到断点），展示清晰的可恢复状态提示 */}
+                      {!isUser &&
+                        !isCurrentStreamingMsg &&
+                        index === messages.length - 1 &&
+                        !(msg.content || '').trim() &&
+                        activeLoop?.loop_status === 'paused' && (
+                          <div className="max-w-[92%] md:max-w-[85%] my-1.5 px-3.5 py-2.5 rounded-xl border border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-200 text-xs flex items-center justify-between gap-3">
+                            <span>
+                              ⏸️ 任务已暂停在轮次 {activeLoop.current_iteration} / {activeLoop.max_iterations}，当前已完成上方检索与工具步骤。可点击顶部「继续」从断点续跑，或直接发送新指令。
+                            </span>
+                          </div>
+                        )}
+
                       {/* 消息正文主体：
                           1. 过程步骤（isProcessStep）：去除沉重黑边框与多余二级折叠，作为极简流水旁白点阵呈现
                           2. 正式交付回复与用户消息：保留标准卡片气泡与完整排版
@@ -4436,23 +4532,25 @@ function DesktopWorkbench() {
                             if (!rawTrimmed) return null;
                             return (
                               <div className="max-w-[94%] md:max-w-[88%] text-[12.5px] text-foreground/85 py-0.5 px-1">
-                                <AssistantMarkdownMessage
-                                  content={rawTrimmed}
-                                  isStreaming={isCurrentStreamingMsg}
-                                  muted={true}
-                                  inquiryKey={'proc_' + String(msg.id ?? index)}
-                                  isInquirySubmitted={false}
-                                  isExecutionContext={sceneMode === 'agent'}
-                                  onMarkInquirySubmitted={stableMarkInquirySubmitted}
-                                  onSendInquiryFeedback={stableSendInquiryFeedback}
-                                  onFillTemplate={stableFillTemplate}
-                                  onApprovePlan={stableApprovePlan}
-                                  onOpenCanvas={stableOpenCanvas}
-                                  onSaveToWorkspace={stableSaveToWorkspace}
-                                  onOpenGeneratedFile={stableOpenGeneratedFile}
-                                  onPreviewGeneratedFile={stablePreviewGeneratedFile}
-                                  getVerifiedFile={getVerifiedFile}
-                                />
+                                <ChatErrorBoundary mode="inline" fallbackText={rawTrimmed}>
+                                  <AssistantMarkdownMessage
+                                    content={rawTrimmed}
+                                    isStreaming={isCurrentStreamingMsg}
+                                    muted={true}
+                                    inquiryKey={'proc_' + String(msg.id ?? index)}
+                                    isInquirySubmitted={false}
+                                    isExecutionContext={sceneMode === 'agent'}
+                                    onMarkInquirySubmitted={stableMarkInquirySubmitted}
+                                    onSendInquiryFeedback={stableSendInquiryFeedback}
+                                    onFillTemplate={stableFillTemplate}
+                                    onApprovePlan={stableApprovePlan}
+                                    onOpenCanvas={stableOpenCanvas}
+                                    onSaveToWorkspace={stableSaveToWorkspace}
+                                    onOpenGeneratedFile={stableOpenGeneratedFile}
+                                    onPreviewGeneratedFile={stablePreviewGeneratedFile}
+                                    getVerifiedFile={getVerifiedFile}
+                                  />
+                                </ChatErrorBoundary>
                               </div>
                             );
                           }
@@ -4584,23 +4682,25 @@ function DesktopWorkbench() {
                                 submittedInquiryKeys
                               );
                               return (
-                                <AssistantMarkdownMessage
-                                  content={msg.content || ''}
-                                  isStreaming={isCurrentStreamingMsg}
-                                  muted={false}
-                                  inquiryKey={msgInquiryKey}
-                                  isInquirySubmitted={isMsgInquiryLocked}
-                                  isExecutionContext={sceneMode === 'agent'}
-                                  onMarkInquirySubmitted={stableMarkInquirySubmitted}
-                                  onSendInquiryFeedback={stableSendInquiryFeedback}
-                                  onFillTemplate={stableFillTemplate}
-                                  onApprovePlan={stableApprovePlan}
-                                  onOpenCanvas={stableOpenCanvas}
-                                  onSaveToWorkspace={stableSaveToWorkspace}
-                                  onOpenGeneratedFile={stableOpenGeneratedFile}
-                                  onPreviewGeneratedFile={stablePreviewGeneratedFile}
-                                  getVerifiedFile={getVerifiedFile}
-                                />
+                                <ChatErrorBoundary mode="inline" fallbackText={msg.content || ''}>
+                                  <AssistantMarkdownMessage
+                                    content={msg.content || ''}
+                                    isStreaming={isCurrentStreamingMsg}
+                                    muted={false}
+                                    inquiryKey={msgInquiryKey}
+                                    isInquirySubmitted={isMsgInquiryLocked}
+                                    isExecutionContext={sceneMode === 'agent'}
+                                    onMarkInquirySubmitted={stableMarkInquirySubmitted}
+                                    onSendInquiryFeedback={stableSendInquiryFeedback}
+                                    onFillTemplate={stableFillTemplate}
+                                    onApprovePlan={stableApprovePlan}
+                                    onOpenCanvas={stableOpenCanvas}
+                                    onSaveToWorkspace={stableSaveToWorkspace}
+                                    onOpenGeneratedFile={stableOpenGeneratedFile}
+                                    onPreviewGeneratedFile={stablePreviewGeneratedFile}
+                                    getVerifiedFile={getVerifiedFile}
+                                  />
+                                </ChatErrorBoundary>
                               );
                             })()
                           )}
@@ -5865,6 +5965,7 @@ function DesktopWorkbench() {
         initialContent={saveWikiTarget?.content || ''}
         defaultSourceType={saveWikiTarget?.sourceType || 'chat_decision'}
       />
-    </div>
+      </div>
+    </ChatErrorBoundary>
   );
 }

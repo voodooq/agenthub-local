@@ -60,7 +60,7 @@ export function SkillsView({ workspace }: SkillsViewProps) {
 
   const fetchAvailableMcps = async () => {
     try {
-      const res = await apiFetch('/api/v1/memories/mcp');
+      const res = await apiFetch('/api/v1/extensions/mcp');
       if (!res.ok) return;
       const data = await res.json();
       const rawMap = data?.mcpServers || {};
@@ -103,6 +103,12 @@ export function SkillsView({ workspace }: SkillsViewProps) {
       setLoading(false);
     }
   };
+
+  useEffect(() => {
+    if (isCreating) {
+      void fetchAvailableMcps();
+    }
+  }, [isCreating]);
 
   useEffect(() => {
     fetchSkills(false);

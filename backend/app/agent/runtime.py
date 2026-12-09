@@ -2501,8 +2501,10 @@ class AgentRuntime:
                     pass
             return False
 
+        step_idx = 0
+
         async def _cleanup_and_pause_loop_on_abort(abort_reason: str) -> None:
-            """流断开或协程被取消时，统一终止子进程并确保活跃 Loop 可靠收敛为 paused。"""
+            """流断开或协程被取消时，统一终止子进程并确保活跃 Loop 可靠收敛为 paused，同时落库断点提示。"""
             nonlocal active_loop_obj
             cancel_event.set()
             cancel_cli_processes(conv_id)
@@ -2519,23 +2521,38 @@ class AgentRuntime:
                         and not is_chitchat_turn
                     ):
                         await _ensure_active_loop(initial_status="paused")
-                        return
+                    else:
+                        target_loop = active_loop_obj
+                        if target_loop is None and tracked_loop_id:
+                            target_loop = await TaskLoopRepository.get_loop(tracked_loop_id)
+                        if target_loop is not None:
+                            latest_loop = await TaskLoopRepository.get_loop(target_loop.id) or target_loop
+                            if latest_loop.loop_status in (
+                                "planning",
+                                "executing",
+                                "verifying",
+                                "reflecting",
+                            ):
+                                await TaskLoopRepository.update_loop_status(
+                                    loop_id=latest_loop.id,
+                                    status="paused",
+                                )
 
-                    target_loop = active_loop_obj
-                    if target_loop is None and tracked_loop_id:
-                        target_loop = await TaskLoopRepository.get_loop(tracked_loop_id)
-                    if target_loop is not None:
-                        latest_loop = await TaskLoopRepository.get_loop(target_loop.id) or target_loop
-                        if latest_loop.loop_status in (
-                            "planning",
-                            "executing",
-                            "verifying",
-                            "reflecting",
-                        ):
-                            await TaskLoopRepository.update_loop_status(
-                                loop_id=latest_loop.id,
-                                status="paused",
-                            )
+                    if not active_incognito and conv_id and not stream_completed_normally and not was_cancelled:
+                        pause_notice = (
+                            f"⏸️ 任务执行因「{abort_reason}」已自动暂停"
+                            f"（当前已完成 {step_idx} 步工具执行）。"
+                            "您可点击顶部「继续」从当前断点续跑，或直接发送新指令。"
+                        )
+                        await MessageRepository.save_message(
+                            conversation_id=conv_id,
+                            role="model",
+                            content=pause_notice,
+                            executed_by_account=final_account,
+                            token_count=max(1, len(pause_notice) // 3),
+                            turn_id=current_turn_id,
+                        )
+                        await ConversationRepository.touch(conv_id)
                 except Exception as pause_err:
                     logger.warning(f"[AgentRuntime] {abort_reason} 收敛 Loop 为 paused 失败: {pause_err}")
 
