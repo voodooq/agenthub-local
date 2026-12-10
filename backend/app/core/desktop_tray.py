@@ -89,17 +89,25 @@ class DesktopTrayController:
 
     def _handle_open_clicked(self, conversation_id: str | None = None) -> None:
         target_cid = conversation_id or self._consume_pending_conversation_id()
-        try:
-            self._on_show_window(target_cid)
-        except Exception as exc:
-            logger.warning("托盘唤起主窗口回调异常: {}", exc)
+
+        def _dispatch() -> None:
+            try:
+                self._on_show_window(target_cid)
+            except Exception as exc:
+                logger.warning("托盘唤起主窗口回调异常: {}", exc)
+
+        # 异步派发，防止在 pystray Win32 消息线程中同步 Invoke UI 导致托盘菜单卡死
+        threading.Thread(target=_dispatch, name="agenthub-tray-open", daemon=True).start()
 
     def _handle_quit_clicked(self) -> None:
-        self.stop()
-        try:
-            self._on_quit()
-        except Exception as exc:
-            logger.warning("托盘退出回调异常: {}", exc)
+        def _dispatch() -> None:
+            self.stop()
+            try:
+                self._on_quit()
+            except Exception as exc:
+                logger.warning("托盘退出回调异常: {}", exc)
+
+        threading.Thread(target=_dispatch, name="agenthub-tray-quit", daemon=True).start()
 
     # ------------------------------------------------------------------
     # Windows (pystray + Win32 NIN_BALLOONUSERCLICK)

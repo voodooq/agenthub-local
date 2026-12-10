@@ -145,10 +145,50 @@ def wait_for_server_ready(port: int, max_retries: int = 50) -> bool:
     return False
 
 
+_SINGLETON_WAKE_PORT = 18686
+
+
+def _try_activate_existing_desktop_instance() -> bool:
+    """单实例保护：若本地已有 AgentHub 桌面端运行，通过本地唤醒端口唤起其窗口并退出。"""
+    try:
+        with socket.create_connection(("127.0.0.1", _SINGLETON_WAKE_PORT), timeout=0.4) as conn:
+            conn.sendall(b"SHOW\n")
+            return True
+    except OSError:
+        return False
+
+
+def _start_singleton_wake_listener(on_wake) -> None:
+    """在后台监听单实例唤醒信号，防止多开产生多个重叠托盘图标。"""
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        srv.bind(("127.0.0.1", _SINGLETON_WAKE_PORT))
+        srv.listen(4)
+    except OSError:
+        srv.close()
+        return
+
+    def _serve() -> None:
+        while True:
+            try:
+                conn, _ = srv.accept()
+                with conn:
+                    data = conn.recv(64)
+                    if data.strip().upper().startswith(b"SHOW"):
+                        on_wake()
+            except OSError:
+                break
+
+    threading.Thread(target=_serve, name="agenthub-wake-listener", daemon=True).start()
+
+
 def main():
     import shutil
 
     _set_windows_app_user_model_id()
+
+    if _try_activate_existing_desktop_instance():
+        return
 
     # 1. 检测命令行参数
     is_debug = "--debug" in sys.argv or os.environ.get("AGENT_HUB_DEBUG") == "1" or os.environ.get("GEMINI_HUB_DEBUG") == "1"
@@ -216,29 +256,20 @@ def main():
             window.show()
         except Exception:
             pass
-        try:
-            window.restore()
-        except Exception:
-            pass
 
         if sys.platform == "win32":
+            # 仅针对当前主窗体自身句柄置前，严禁 EnumWindows 误把 pystray/WebView2 隐藏辅助窗体显示到任务栏
             try:
                 import ctypes
-                from ctypes import wintypes
 
-                user32 = ctypes.windll.user32
-                current_pid = os.getpid()
-                EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-
-                def _bring_front_cb(hwnd: int, _lparam: int) -> bool:
-                    proc_id = wintypes.DWORD(0)
-                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(proc_id))
-                    if proc_id.value == current_pid:
+                native_form = getattr(window, "native", None)
+                handle_obj = getattr(native_form, "Handle", None)
+                hwnd = int(handle_obj.ToInt64()) if handle_obj is not None else 0
+                if hwnd:
+                    user32 = ctypes.windll.user32
+                    if user32.IsIconic(hwnd):
                         user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-                        user32.SetForegroundWindow(hwnd)
-                    return True
-
-                user32.EnumWindows(EnumWindowsProc(_bring_front_cb), 0)
+                    user32.SetForegroundWindow(hwnd)
             except Exception:
                 pass
         elif sys.platform == "darwin":
@@ -313,6 +344,7 @@ def main():
         _apply_windows_window_icon(_resolve_icon_path("app_icon.ico"))
 
     def on_gui_ready():
+        _start_singleton_wake_listener(lambda: show_main_window())
         if tray_controller is not None:
             tray_controller.start()
             desktop_bridge.register(
