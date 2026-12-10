@@ -1,7 +1,7 @@
 'use client';
 
-import React, { useState } from 'react';
-import { ChevronDown, ChevronRight, ChevronUp, Sparkles, BrainCircuit } from 'lucide-react';
+import React, { useState, useRef, useEffect } from 'react';
+import { ChevronDown, ChevronRight, ChevronUp, Sparkles } from 'lucide-react';
 
 interface ThinkingBlockProps {
   content: string;
@@ -12,6 +12,29 @@ interface ThinkingBlockProps {
 export function ThinkingBlock({ content, isStreaming, thinkingLevel = 'high' }: ThinkingBlockProps) {
   // 默认收起，避免大量推演草稿挤占主要对话视线；支持用户一键展开查看
   const [isExpanded, setIsExpanded] = useState(false);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  // 仅当用户未主动上滑查看历史思考时，才自动贴底显示最新一行
+  const shouldAutoScrollRef = useRef(true);
+
+  useEffect(() => {
+    if (!isExpanded) {
+      shouldAutoScrollRef.current = true;
+      return;
+    }
+    const el = scrollContainerRef.current;
+    if (!el || !shouldAutoScrollRef.current) return;
+    const rafId = requestAnimationFrame(() => {
+      el.scrollTop = el.scrollHeight;
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [isExpanded, content]);
+
+  const handleScroll = () => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    shouldAutoScrollRef.current = distanceFromBottom <= 32;
+  };
 
   if (!content) return null;
 
@@ -50,7 +73,11 @@ export function ThinkingBlock({ content, isStreaming, thinkingLevel = 'high' }: 
       <div className="gemini-accordion-content" data-open={isExpanded ? 'true' : 'false'}>
         <div className="gemini-accordion-inner">
           <div className="mt-1.5 ml-1 pl-3.5 border-l border-slate-200 dark:border-zinc-800 py-1">
-            <div className="text-[12px] leading-relaxed font-sans text-slate-600 dark:text-zinc-400 max-h-64 overflow-y-auto whitespace-pre-wrap break-anywhere selection:bg-sky-500/20">
+            <div
+              ref={scrollContainerRef}
+              onScroll={handleScroll}
+              className="text-[12px] leading-relaxed font-sans text-slate-600 dark:text-zinc-400 max-h-64 overflow-y-auto whitespace-pre-wrap break-anywhere selection:bg-sky-500/20"
+            >
               {content}
             </div>
             <div className="mt-1.5 flex justify-end">

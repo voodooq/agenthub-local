@@ -45,6 +45,8 @@ import {
   ArrowDown,
   Mic,
   Check,
+  Copy,
+  Pencil,
 } from 'lucide-react';
 import { startVoiceRecorder, VoiceRecorderController } from '@/utils/audioRecorder';
 
@@ -243,6 +245,7 @@ function DesktopWorkbench() {
   const [sidebarAutoCollapseSignal, setSidebarAutoCollapseSignal] = useState(0);
   const prevCanvasOpenRef = useRef(false);
   const [showScrollToBottomBtn, setShowScrollToBottomBtn] = useState(false);
+  const [copiedUserMsgKey, setCopiedUserMsgKey] = useState<string | null>(null);
   const [isPlusMenuOpen, setIsPlusMenuOpen] = useState(false);
   const plusMenuRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -715,6 +718,38 @@ function DesktopWorkbench() {
         } else {
           textareaRef.current.setSelectionRange(templateText.length, templateText.length);
         }
+      }
+    }, 50);
+  };
+
+  // 复制用户历史消息纯文本到剪贴板
+  const handleCopyUserMessage = async (msgKey: string, rawContent: string) => {
+    const { cleanContent } = parseMessageAttachments(rawContent || '');
+    const textToCopy = (cleanContent || rawContent || '').trim();
+    if (!textToCopy) return;
+    try {
+      await navigator.clipboard.writeText(textToCopy);
+      setCopiedUserMsgKey(msgKey);
+      showFloatingToast('已复制消息内容', 'success', 1800);
+      setTimeout(() => {
+        setCopiedUserMsgKey((prev) => (prev === msgKey ? null : prev));
+      }, 2000);
+    } catch {
+      showFloatingToast('复制失败，请手动选中文本复制', 'error', 2400);
+    }
+  };
+
+  // 将用户历史消息填入底部输入框，方便修改后重新发送
+  const handleEditUserMessage = (rawContent: string) => {
+    const { cleanContent } = parseMessageAttachments(rawContent || '');
+    const textToEdit = (cleanContent || rawContent || '').trim();
+    if (!textToEdit) return;
+    setInputPrompt(textToEdit);
+    showFloatingToast('已填入输入框，可修改后重新发送', 'info', 2000);
+    setTimeout(() => {
+      if (textareaRef.current) {
+        textareaRef.current.focus();
+        textareaRef.current.setSelectionRange(textToEdit.length, textToEdit.length);
       }
     }, 50);
   };
@@ -4749,6 +4784,39 @@ function DesktopWorkbench() {
                       );
                     })()
                   )}
+
+                      {/* 用户消息气泡下方快捷操作栏：复制、编辑重新填入输入框 */}
+                      {isUser && (msg.content || '').trim() && (
+                        <div className="flex items-center justify-end gap-1.5 px-1 opacity-75 group-hover:opacity-100 transition-opacity">
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyUserMessage(msgKey, msg.content || '')}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] text-slate-500 hover:text-slate-800 hover:bg-slate-200/70 dark:text-zinc-400 dark:hover:text-zinc-200 dark:hover:bg-zinc-800/80 transition-colors"
+                            title="复制消息文字"
+                          >
+                            {copiedUserMsgKey === msgKey ? (
+                              <>
+                                <Check className="w-3 h-3 text-emerald-500" />
+                                <span className="text-emerald-600 dark:text-emerald-400">已复制</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3 h-3" />
+                                <span>复制</span>
+                              </>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleEditUserMessage(msg.content || '')}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] text-slate-500 hover:text-slate-800 hover:bg-slate-200/70 dark:text-zinc-400 dark:hover:text-zinc-200 dark:hover:bg-zinc-800/80 transition-colors"
+                            title="填入输入框重新编辑发送"
+                          >
+                            <Pencil className="w-3 h-3" />
+                            <span>编辑</span>
+                          </button>
+                        </div>
+                      )}
 
                       {/* 文件变更台账卡（• 已编辑 N 个文件 + ↶ 撤销修改）与 本次成果交付卡（打开 / 保存到桌面 / 资源管理器打开） */}
                       {!isUser &&
