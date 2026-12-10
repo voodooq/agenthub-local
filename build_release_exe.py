@@ -286,7 +286,7 @@ def build_executable(mode: str, release_version: str) -> Path:
         "multipart",
     ]
     if sys.platform == "win32":
-        collect_pkgs.extend(["clr_loader", "pythonnet"])
+        collect_pkgs.extend(["clr_loader", "pythonnet", "pystray", "PIL"])
 
     for pkg in collect_pkgs:
         pyinstaller_cmd.extend(["--collect-all", pkg])

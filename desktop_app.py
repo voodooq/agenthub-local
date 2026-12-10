@@ -5,6 +5,7 @@ AgentHub Local 桌面原生客户端启动入口 (Desktop Native App Entry)
 """
 import sys
 import os
+import json
 import time
 import socket
 import threading
@@ -57,6 +58,8 @@ except Exception as _override_exc:
 
 from backend.app.core.config import settings  # noqa: E402
 from backend.app.core.logging_config import logger  # noqa: E402
+from backend.app.core.desktop_bridge import desktop_bridge  # noqa: E402
+from backend.app.core.desktop_tray import DesktopTrayController  # noqa: E402
 
 
 def start_backend_server(port: int):
@@ -137,7 +140,7 @@ def wait_for_server_ready(port: int, max_retries: int = 50) -> bool:
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=0.5):
                 return True
-        except (OSError, ConnectionRefusedError):
+        except OSError:
             time.sleep(0.1)
     return False
 
@@ -184,7 +187,7 @@ def main():
     # 追加随机时间戳 query 参数，彻底粉碎任何 HTTP 级别强缓存
     app_url = f"http://127.0.0.1:{target_port}/?_t={int(time.time())}"
 
-    # 6. 调用 Windows 原生 WebView2 渲染独立原生窗口 (支持启动即自动最大化全屏、F12 开发者工具与调试模式)
+    # 6. 调用原生 WebView 渲染独立窗口 (支持托盘常驻、关闭隐藏、F12 开发者工具与调试模式)
     window = webview.create_window(
         title=f"AgentHub Local v{settings.app_version} - 本地全场景多源算力与智能体工作台",
         url=app_url,
@@ -196,23 +199,135 @@ def main():
         maximized=True,
     )
 
-    def on_closed():
-        # 窗口彻底销毁时退出整个进程树
+    is_quitting = threading.Event()
+    is_window_hidden = threading.Event()
+    first_hide_notified = threading.Event()
+
+    def _resolve_icon_path(filename: str) -> Path:
+        candidate = EFFECTIVE_BASE_DIR / "assets" / filename
+        if candidate.is_file():
+            return candidate
+        return BASE_DIR / "assets" / filename
+
+    def _activate_native_window() -> None:
+        if window is None:
+            return
+        try:
+            window.show()
+        except Exception:
+            pass
+        try:
+            window.restore()
+        except Exception:
+            pass
+
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                user32 = ctypes.windll.user32
+                current_pid = os.getpid()
+                EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+                def _bring_front_cb(hwnd: int, _lparam: int) -> bool:
+                    proc_id = wintypes.DWORD(0)
+                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(proc_id))
+                    if proc_id.value == current_pid:
+                        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                        user32.SetForegroundWindow(hwnd)
+                    return True
+
+                user32.EnumWindows(EnumWindowsProc(_bring_front_cb), 0)
+            except Exception:
+                pass
+        elif sys.platform == "darwin":
+            try:
+                import AppKit  # type: ignore
+
+                AppKit.NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+            except Exception:
+                pass
+
+    def show_main_window(conversation_id: str | None = None) -> None:
+        is_window_hidden.clear()
+        _activate_native_window()
+        if conversation_id and window is not None:
+            try:
+                payload_js = json.dumps({"conversationId": conversation_id})
+                window.evaluate_js(
+                    f"window.dispatchEvent(new CustomEvent('agenthub-open-conversation', {{ detail: {payload_js} }}));"
+                )
+            except Exception:
+                pass
+
+    tray_icon_file = _resolve_icon_path("app_icon.ico" if sys.platform == "win32" else "app_icon.png")
+    tray_controller: DesktopTrayController | None = None
+
+    def quit_app() -> None:
+        is_quitting.set()
+        desktop_bridge.unregister()
+        if tray_controller is not None:
+            tray_controller.stop()
+        if window is not None:
+            try:
+                window.destroy()
+            except Exception:
+                pass
         os._exit(0)
+
+    tray_controller = DesktopTrayController(
+        icon_path=tray_icon_file,
+        on_show_window=show_main_window,
+        on_quit=quit_app,
+    )
+
+    def on_closing():
+        # 点击右上角关闭按钮时隐藏窗口到托盘，保持后台 FastAPI 与会话执行不中断；仅托盘「退出」才真正退出
+        if not is_quitting.is_set():
+            is_window_hidden.set()
+            if window is not None:
+                try:
+                    window.hide()
+                except Exception:
+                    pass
+            if not first_hide_notified.is_set():
+                first_hide_notified.set()
+                desktop_bridge.notify(
+                    "AgentHub 已转入后台运行",
+                    "服务仍在后台继续运行，点击托盘图标可随时重新打开对话窗口。",
+                    event_type="tray_minimized",
+                )
+            return False
+        return True
+
+    def on_closed():
+        if is_quitting.is_set():
+            desktop_bridge.unregister()
+            if tray_controller is not None:
+                tray_controller.stop()
+            os._exit(0)
 
     def on_shown():
         # 窗体就绪后绑定原生透明 Logo 图标到 Windows 标题栏与任务栏
-        icon_file = EFFECTIVE_BASE_DIR / "assets" / "app_icon.ico"
-        if not icon_file.is_file():
-            icon_file = BASE_DIR / "assets" / "app_icon.ico"
-        _apply_windows_window_icon(icon_file)
+        _apply_windows_window_icon(_resolve_icon_path("app_icon.ico"))
+
+    def on_gui_ready():
+        if tray_controller is not None:
+            tray_controller.start()
+            desktop_bridge.register(
+                is_hidden_fn=is_window_hidden.is_set,
+                show_window_fn=show_main_window,
+                notify_fn=tray_controller.notify,
+            )
 
     if window:
+        window.events.closing += on_closing
         window.events.closed += on_closed
         window.events.shown += on_shown
 
     # 启动 GUI 事件循环（private_mode=True 彻底禁用 WebView2 磁盘与 HTTP 强缓存，保证修改代码立即生效）
-    webview.start(debug=is_debug, private_mode=True)
+    webview.start(on_gui_ready, debug=is_debug, private_mode=True)
 
 
 if __name__ == "__main__":

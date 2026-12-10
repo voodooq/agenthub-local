@@ -754,6 +754,27 @@ function DesktopWorkbench() {
     }, 50);
   };
 
+  // 桌面客户端窗口隐藏/后台失焦时发送系统原生通知（点击通知可唤起窗口并跳转对应会话）
+  const notifyDesktopIfBackground = useCallback(
+    (title: string, body: string, conversationId?: string | null, eventType: string = 'info') => {
+      const isPageBackground =
+        typeof document !== 'undefined' && (document.hidden || !document.hasFocus());
+      const cleanBody = body.replace(/\s+/g, ' ').trim().slice(0, 180) || '点击查看执行结果。';
+      void apiFetch('/api/v1/desktop/notify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title,
+          body: cleanBody,
+          conversation_id: conversationId || undefined,
+          event_type: eventType,
+          only_when_hidden: !isPageBackground,
+        }),
+      }).catch(() => {});
+    },
+    []
+  );
+
   // 用户在方案卡片中确认批准步骤清单并启动自主执行
   const handleApproveAndExecutePlan = async (
     steps: PlanStepItem[],
@@ -1049,7 +1070,20 @@ function DesktopWorkbench() {
   }, [activeConvId]);
 
   useEffect(() => {
+    const handleOpenConvFromDesktop = (event: Event) => {
+      const detail = (event as CustomEvent<{ conversationId?: string }>).detail;
+      const targetCid = detail?.conversationId;
+      if (!targetCid) return;
+      setActiveNavHub('chat');
+      markConvUnread(targetCid, false);
+      if (activeConvIdRef.current !== targetCid) {
+        void switchConversation(targetCid);
+      }
+      requestAnimationFrame(() => scrollToBottom(true));
+    };
+    window.addEventListener('agenthub-open-conversation', handleOpenConvFromDesktop);
     return () => {
+      window.removeEventListener('agenthub-open-conversation', handleOpenConvFromDesktop);
       if (highlightTimerRef.current) {
         clearTimeout(highlightTimerRef.current);
       }
@@ -1058,7 +1092,7 @@ function DesktopWorkbench() {
         scrollRafRef.current = null;
       }
     };
-  }, []);
+  }, [switchConversation, markConvUnread, scrollToBottom]);
 
   useEffect(() => {
     const pendingJump = pendingJumpTargetRef.current;
@@ -2774,6 +2808,18 @@ function DesktopWorkbench() {
           } else if (parsed.type === 'loop_step') {
             const evtConvId = parsed.conversation_id || effectiveConvId || activeConvId;
             const nextStatus = parsed.status ?? 'executing';
+            if (nextStatus === 'waiting_approval') {
+              const cmdHint =
+                parsed.pending_approval_call?.command ||
+                parsed.pending_approval_call?.name ||
+                '高危操作等待您的确认';
+              notifyDesktopIfBackground(
+                'AgentHub 需要您确认操作',
+                String(cmdHint),
+                evtConvId,
+                'approval_required'
+              );
+            }
             if (nextStatus === 'idle') {
               lastActiveLoopSigRef.current = 'null';
               if (evtConvId) convLoopCacheRef.current.delete(evtConvId);
@@ -2915,6 +2961,15 @@ function DesktopWorkbench() {
             parsed.type === 'tool_start' ||
             parsed.type === 'tool_end'
           ) {
+            if (parsed.type === 'require_approval') {
+              const approvalTarget = parsed.command || parsed.name || '高危操作等待您的确认';
+              notifyDesktopIfBackground(
+                'AgentHub 需要您确认操作',
+                String(approvalTarget),
+                effectiveConvId || activeConvIdRef.current,
+                'approval_required'
+              );
+            }
             updateStreamMessages((prev) => {
               const updated = [...prev];
               const last = updated[updated.length - 1];
@@ -3187,6 +3242,22 @@ function DesktopWorkbench() {
               return updated;
             });
             invalidateVerification();
+            const doneConvId = effectiveConvId || activeConvIdRef.current;
+            if (hasInteractiveInquiryBlock(finalDoneText)) {
+              notifyDesktopIfBackground(
+                'AgentHub 等待您的交互确认',
+                '智能体发起了交互式提问或选项确认，点击打开窗口查看并回复。',
+                doneConvId,
+                'interactive_inquiry'
+              );
+            } else {
+              notifyDesktopIfBackground(
+                'AgentHub 任务已完成',
+                finalDoneText || '执行已完成，点击打开窗口查看结果。',
+                doneConvId,
+                'task_done'
+              );
+            }
           } else if (parsed.type === 'relay') {
             isRelayed = true;
             executorAccount = parsed.account;
@@ -3197,6 +3268,12 @@ function DesktopWorkbench() {
             if (scheduled) {
               return;
             }
+            notifyDesktopIfBackground(
+              'AgentHub 执行异常中断',
+              errTxt,
+              effectiveConvId || activeConvIdRef.current,
+              'task_error'
+            );
             const errNotice = `⚠️ ${errTxt}`;
             if (effectiveConvId) {
               lastStreamErrorNoticeRef.current = { convId: effectiveConvId, message: errNotice };
