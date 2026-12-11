@@ -23,8 +23,9 @@ from .base import InboundMessage, OutboundMessage
 from .formatter import format_for_im_channel
 from .registry import channel_registry
 
-# 保护后台异步任务并发上限，防止长耗时 Ontology 查询堆积拖垮进程
-_MAX_CONCURRENT_IM_TASKS = 8
+# 严格 FIFO 队列串行执行多 Bot / 多会话 IM 任务，避免并发大模型推理或同时回推微信触发 429 限流
+_MAX_CONCURRENT_IM_TASKS = 1
+_IM_QUEUE_COOLDOWN_SECONDS = 0.4
 # 连发消息动态防抖窗口（纯文本 1.5s，含图片/附件 4.5s）
 _DEBOUNCE_TEXT_SECONDS = 1.5
 _DEBOUNCE_MEDIA_SECONDS = 4.5
@@ -80,6 +81,8 @@ class ChannelGateway:
 
     def __init__(self) -> None:
         self._sem = asyncio.Semaphore(_MAX_CONCURRENT_IM_TASKS)
+        self._turn_queue: asyncio.Queue[tuple[Any, asyncio.Future[Any]]] | None = None
+        self._turn_worker_task: asyncio.Task[Any] | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._session_locks: dict[str, asyncio.Lock] = {}
         self._debounce_buffers: dict[str, _DebounceBuffer] = {}
@@ -386,6 +389,40 @@ class ChannelGateway:
             await conn.commit()
         return record_id
 
+    def _ensure_turn_worker(self) -> asyncio.Queue[tuple[Any, asyncio.Future[Any]]]:
+        """按需启动全局 FIFO 串行调度队列，确保多 Bot 消息严格排队依次执行、各自单独等待结果。"""
+        loop = asyncio.get_running_loop()
+        if self._turn_queue is None:
+            self._turn_queue = asyncio.Queue()
+        if self._turn_worker_task is None or self._turn_worker_task.done():
+            queue_ref = self._turn_queue
+
+            async def _worker() -> None:
+                while True:
+                    coro_fn, fut = await queue_ref.get()
+                    try:
+                        if not fut.cancelled():
+                            res = await coro_fn()
+                            if not fut.done():
+                                fut.set_result(res)
+                    except BaseException as exc:
+                        if not fut.done():
+                            fut.set_exception(exc)
+                    finally:
+                        queue_ref.task_done()
+                        await asyncio.sleep(_IM_QUEUE_COOLDOWN_SECONDS)
+
+            self._turn_worker_task = loop.create_task(_worker())
+        return self._turn_queue
+
+    async def _enqueue_and_wait_turn(self, coro_fn: Any) -> Any:
+        """将单轮对话推入全局 FIFO 排队队列并单独等待完成（防多 Bot 并发撞 429 限流）。"""
+        loop = asyncio.get_running_loop()
+        queue_ref = self._ensure_turn_worker()
+        fut: asyncio.Future[Any] = loop.create_future()
+        await queue_ref.put((coro_fn, fut))
+        return await fut
+
     async def _execute_turn(
         self,
         *,
@@ -394,7 +431,24 @@ class ChannelGateway:
         caller: CallerIdentity,
         adapter: Any,
     ) -> dict[str, Any]:
-        """在限流信号量保护下驱动 AgentRuntime 完成单轮推理、出站排版、回推与落库。"""
+        """在 FIFO 队列保护下驱动 AgentRuntime 完成单轮推理、出站排版、回推与落库。"""
+        return await self._enqueue_and_wait_turn(
+            lambda: self._execute_turn_queued(
+                inbound=inbound,
+                link=link,
+                caller=caller,
+                adapter=adapter,
+            )
+        )
+
+    async def _execute_turn_queued(
+        self,
+        *,
+        inbound: InboundMessage,
+        link: dict[str, Any],
+        caller: CallerIdentity,
+        adapter: Any,
+    ) -> dict[str, Any]:
         from ..agent.runtime import agent_runtime
 
         async with self._sem:

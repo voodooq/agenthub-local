@@ -22,21 +22,128 @@ const BRIDGE_SECRET = (process.env.CLAWBOT_BRIDGE_SECRET || '').trim();
 const LEGACY_SESSION_FILE = path.join(os.homedir(), '.agenthub', 'weixin_clawbot_session.json');
 const SESSION_FILE = (process.env.CLAWBOT_SESSION_FILE || '').trim() || LEGACY_SESSION_FILE;
 
+const bots = new Map(); // endpoint_token -> BotSession
+let defaultBotTokenKey = '';
+
+// 全局出站串行队列：多 Bot 同时回推时严格按 FIFO 排队依次发送并保留 350ms 最小节流间隔，防触发 429 频控
+const OUTBOUND_MIN_GAP_MS = 350;
+let _outboundQueueTail = Promise.resolve();
+let _lastOutboundSentAt = 0;
+
+function enqueueOutboundSend(taskFn) {
+  const run = async () => {
+    const elapsed = Date.now() - _lastOutboundSentAt;
+    if (_lastOutboundSentAt > 0 && elapsed < OUTBOUND_MIN_GAP_MS) {
+      await new Promise((r) => setTimeout(r, OUTBOUND_MIN_GAP_MS - elapsed));
+    }
+    try {
+      return await taskFn();
+    } finally {
+      _lastOutboundSentAt = Date.now();
+    }
+  };
+  const taskPromise = _outboundQueueTail.then(run, run);
+  _outboundQueueTail = taskPromise.catch(() => { });
+  return taskPromise;
+}
+
+function extractTokenFromIngressUrl(ingressUrl) {
+  const m = String(ingressUrl || '').match(/\/ingress\/weixin_clawbot\/([^/?#]+)/i);
+  return m ? decodeURIComponent(m[1]).trim() : '';
+}
+
+function createBotSession(endpointToken) {
+  const key = String(endpointToken || 'default').trim() || 'default';
+  return {
+    endpoint_token: key,
+    logged_in: false,
+    qr_status: 'idle', // idle | wait | scaned | confirmed | expired
+    account_label: '',
+    wxid: '',
+    bot_token: '',
+    ilink_base_url: DEFAULT_ILINK_BASE,
+    qr_code_id: '',
+    qr_url: '',
+    get_updates_buf: '',
+    active_session: null,
+    ingress_url: '',
+    access_token: '',
+    rx_count: 0,
+    last_rx_text: '',
+    last_forward_status: 0,
+    last_poll_ok_at: 0,
+    poll_errors: 0,
+    last_poll_error: '',
+    context_tokens: new Map(), // user_id -> context_token
+    typing_tickets: new Map(), // user_id -> { ticket, expiresAt }
+    polling_qr: false,
+    polling_updates: false,
+  };
+}
+
+function getOrCreateBot(endpointToken) {
+  const key = String(endpointToken || '').trim() || defaultBotTokenKey || 'default';
+  if (!bots.has(key)) {
+    bots.set(key, createBotSession(key));
+  }
+  if (!defaultBotTokenKey) {
+    defaultBotTokenKey = key;
+  }
+  return bots.get(key);
+}
+
+function resolveBotForSend(endpointToken, toWxid = '') {
+  const cleanKey = String(endpointToken || '').trim();
+  if (cleanKey && bots.has(cleanKey)) {
+    return bots.get(cleanKey);
+  }
+  const cleanWxid = String(toWxid || '').trim();
+  if (cleanWxid) {
+    for (const bot of bots.values()) {
+      if (bot.logged_in && bot.bot_token && (bot.context_tokens.has(cleanWxid) || bot.wxid === cleanWxid)) {
+        return bot;
+      }
+    }
+  }
+  if (defaultBotTokenKey && bots.has(defaultBotTokenKey)) {
+    return bots.get(defaultBotTokenKey);
+  }
+  for (const bot of bots.values()) {
+    if (bot.logged_in && bot.bot_token) return bot;
+  }
+  return getOrCreateBot('default');
+}
+
+function serializeBotSession(bot) {
+  return {
+    endpoint_token: bot.endpoint_token,
+    bot_token: bot.bot_token,
+    ilink_base_url: bot.ilink_base_url,
+    wxid: bot.wxid,
+    account_label: bot.account_label,
+    ingress_url: bot.ingress_url,
+    access_token: bot.access_token,
+    get_updates_buf: bot.get_updates_buf,
+    context_tokens: Object.fromEntries(bot.context_tokens.entries()),
+  };
+}
+
 function savePersistedSession() {
   try {
     fs.mkdirSync(path.dirname(SESSION_FILE), { recursive: true });
+    const serializedBots = {};
+    for (const [k, bot] of bots.entries()) {
+      if (bot.bot_token || bot.ingress_url) {
+        serializedBots[k] = serializeBotSession(bot);
+      }
+    }
     fs.writeFileSync(
       SESSION_FILE,
       JSON.stringify(
         {
-          bot_token: state.bot_token,
-          ilink_base_url: state.ilink_base_url,
-          wxid: state.wxid,
-          account_label: state.account_label,
-          ingress_url: state.ingress_url,
-          access_token: state.access_token,
-          get_updates_buf: state.get_updates_buf,
-          context_tokens: Object.fromEntries(state.context_tokens.entries()),
+          version: 2,
+          default_token: defaultBotTokenKey,
+          bots: serializedBots,
         },
         null,
         2
@@ -48,6 +155,26 @@ function savePersistedSession() {
   }
 }
 
+function hydrateBotFromSaved(bot, saved) {
+  if (!saved || typeof saved !== 'object') return;
+  if (saved.bot_token) {
+    bot.bot_token = String(saved.bot_token);
+    bot.ilink_base_url = String(saved.ilink_base_url || DEFAULT_ILINK_BASE);
+    bot.wxid = String(saved.wxid || '');
+    bot.account_label = String(saved.account_label || bot.wxid);
+    bot.logged_in = true;
+    bot.qr_status = 'confirmed';
+  }
+  if (saved.ingress_url) bot.ingress_url = String(saved.ingress_url);
+  if (saved.access_token) bot.access_token = String(saved.access_token);
+  if (saved.get_updates_buf) bot.get_updates_buf = String(saved.get_updates_buf);
+  if (saved.context_tokens && typeof saved.context_tokens === 'object') {
+    for (const [k, v] of Object.entries(saved.context_tokens)) {
+      if (k && v) bot.context_tokens.set(String(k), String(v));
+    }
+  }
+}
+
 function loadPersistedSession() {
   try {
     let targetFile = SESSION_FILE;
@@ -56,35 +183,44 @@ function loadPersistedSession() {
     }
     if (!fs.existsSync(targetFile)) return;
     const saved = JSON.parse(fs.readFileSync(targetFile, 'utf8'));
-    if (saved && saved.bot_token) {
-      state.bot_token = String(saved.bot_token);
-      state.ilink_base_url = String(saved.ilink_base_url || DEFAULT_ILINK_BASE);
-      state.wxid = String(saved.wxid || '');
-      state.account_label = String(saved.account_label || state.wxid);
-      if (saved.ingress_url) state.ingress_url = String(saved.ingress_url);
-      if (saved.access_token) state.access_token = String(saved.access_token);
-      if (saved.get_updates_buf) state.get_updates_buf = String(saved.get_updates_buf);
-      if (saved.context_tokens && typeof saved.context_tokens === 'object') {
-        for (const [k, v] of Object.entries(saved.context_tokens)) {
-          if (k && v) state.context_tokens.set(String(k), String(v));
-        }
+    if (!saved || typeof saved !== 'object') return;
+
+    let changed = targetFile !== SESSION_FILE;
+    if (saved.bots && typeof saved.bots === 'object') {
+      defaultBotTokenKey = String(saved.default_token || '');
+      for (const [tokenKey, botData] of Object.entries(saved.bots)) {
+        const cleanKey = String(tokenKey || '').trim();
+        if (!cleanKey) continue;
+        const bot = getOrCreateBot(cleanKey);
+        hydrateBotFromSaved(bot, botData);
       }
-      state.logged_in = true;
-      state.qr_status = 'confirmed';
+    } else if (saved.bot_token) {
+      // 自动迁移旧版单账号持久化结构
+      const inferredKey =
+        extractTokenFromIngressUrl(saved.ingress_url) ||
+        extractTokenFromIngressUrl(process.env.AGENTHUB_INGRESS_URL || '') ||
+        'default';
+      const bot = getOrCreateBot(inferredKey);
+      hydrateBotFromSaved(bot, saved);
+      defaultBotTokenKey = inferredKey;
+      changed = true;
     }
-    // 环境变量中携带最新的服务端回环地址与临时 Access Token 时，覆盖旧持久化值
+
     const envIngress = (process.env.AGENTHUB_INGRESS_URL || '').trim();
     const envToken = (process.env.AGENTHUB_ACCESS_TOKEN || '').trim();
-    let changed = targetFile !== SESSION_FILE;
-    if (envIngress && envIngress !== state.ingress_url) {
-      state.ingress_url = envIngress;
-      changed = true;
+    if (envIngress) {
+      const envKey = extractTokenFromIngressUrl(envIngress) || defaultBotTokenKey || 'default';
+      const bot = getOrCreateBot(envKey);
+      if (bot.ingress_url !== envIngress) {
+        bot.ingress_url = envIngress;
+        changed = true;
+      }
+      if (envToken && bot.access_token !== envToken) {
+        bot.access_token = envToken;
+        changed = true;
+      }
     }
-    if (envToken && envToken !== state.access_token) {
-      state.access_token = envToken;
-      changed = true;
-    }
-    if (changed && state.bot_token) {
+    if (changed && bots.size > 0) {
       savePersistedSession();
     }
   } catch {
@@ -92,44 +228,19 @@ function loadPersistedSession() {
   }
 }
 
-const state = {
-  logged_in: false,
-  qr_status: 'idle', // idle | wait | scaned | confirmed | expired
-  account_label: '',
-  wxid: '',
-  bot_token: '',
-  ilink_base_url: DEFAULT_ILINK_BASE,
-  qr_code_id: '',
-  qr_url: '',
-  get_updates_buf: '',
-  active_session: null,
-  ingress_url: (process.env.AGENTHUB_INGRESS_URL || '').trim(),
-  access_token: '',
-  rx_count: 0,
-  last_rx_text: '',
-  last_forward_status: 0,
-  last_poll_ok_at: 0,
-  poll_errors: 0,
-  last_poll_error: '',
-  context_tokens: new Map(), // user_id -> context_token
-  typing_tickets: new Map(), // user_id -> { ticket, expiresAt }
-  polling_qr: false,
-  polling_updates: false,
-};
-
 function randomWechatUin() {
   const num = crypto.randomBytes(4).readUInt32BE(0);
   return Buffer.from(String(num), 'utf8').toString('base64');
 }
 
-function buildIlinkHeaders() {
+function buildIlinkHeaders(bot) {
   const headers = {
     'Content-Type': 'application/json',
     'X-WECHAT-UIN': randomWechatUin(),
   };
-  if (state.bot_token) {
+  if (bot && bot.bot_token) {
     headers['AuthorizationType'] = 'ilink_bot_token';
-    headers['Authorization'] = `Bearer ${state.bot_token}`;
+    headers['Authorization'] = `Bearer ${bot.bot_token}`;
   }
   return headers;
 }
@@ -426,18 +537,18 @@ function extractTextFromIlinkMsg(msg) {
   return extractMessagePayloadFromIlinkMsg(msg).text;
 }
 
-async function getTypingTicket(userId) {
-  if (!state.bot_token || !userId) return '';
-  const cached = state.typing_tickets.get(userId);
+async function getTypingTicket(bot, userId) {
+  if (!bot?.bot_token || !userId) return '';
+  const cached = bot.typing_tickets.get(userId);
   if (cached && cached.expiresAt > Date.now() + 60_000) {
     return cached.ticket;
   }
   try {
-    const baseUrl = (state.ilink_base_url || DEFAULT_ILINK_BASE).replace(/\/+$/, '');
-    const ctxToken = state.context_tokens.get(userId) || '';
+    const baseUrl = (bot.ilink_base_url || DEFAULT_ILINK_BASE).replace(/\/+$/, '');
+    const ctxToken = bot.context_tokens.get(userId) || '';
     const resp = await fetch(`${baseUrl}/ilink/bot/getconfig`, {
       method: 'POST',
-      headers: buildIlinkHeaders(),
+      headers: buildIlinkHeaders(bot),
       body: JSON.stringify({
         ilink_user_id: userId,
         context_token: ctxToken,
@@ -448,7 +559,7 @@ async function getTypingTicket(userId) {
     const data = await resp.json();
     const ticket = String(data.typing_ticket || '').trim();
     if (ticket) {
-      state.typing_tickets.set(userId, { ticket, expiresAt: Date.now() + 12 * 3600 * 1000 });
+      bot.typing_tickets.set(userId, { ticket, expiresAt: Date.now() + 12 * 3600 * 1000 });
     }
     return ticket;
   } catch {
@@ -456,15 +567,15 @@ async function getTypingTicket(userId) {
   }
 }
 
-async function sendIlinkTyping(toUserId, status = 1) {
-  if (!state.bot_token || !toUserId) return { ok: false };
+async function sendIlinkTyping(bot, toUserId, status = 1) {
+  if (!bot?.bot_token || !toUserId) return { ok: false };
   try {
-    const ticket = await getTypingTicket(toUserId);
+    const ticket = await getTypingTicket(bot, toUserId);
     if (!ticket) return { ok: false, error: 'no_typing_ticket' };
-    const baseUrl = (state.ilink_base_url || DEFAULT_ILINK_BASE).replace(/\/+$/, '');
+    const baseUrl = (bot.ilink_base_url || DEFAULT_ILINK_BASE).replace(/\/+$/, '');
     const resp = await fetch(`${baseUrl}/ilink/bot/sendtyping`, {
       method: 'POST',
-      headers: buildIlinkHeaders(),
+      headers: buildIlinkHeaders(bot),
       body: JSON.stringify({
         ilink_user_id: toUserId,
         to_user_id: toUserId,
@@ -487,12 +598,12 @@ function isIlinkBizError(parsed) {
   );
 }
 
-async function sendIlinkTextMessage(toUserId, text) {
-  if (!state.bot_token || !toUserId || !text) {
+async function sendIlinkTextMessage(bot, toUserId, text) {
+  if (!bot?.bot_token || !toUserId || !text) {
     return { ok: false, error: '未登录微信 ClawBot 或缺少收件人' };
   }
-  const baseUrl = (state.ilink_base_url || DEFAULT_ILINK_BASE).replace(/\/+$/, '');
-  const ctxToken = state.context_tokens.get(toUserId) || '';
+  const baseUrl = (bot.ilink_base_url || DEFAULT_ILINK_BASE).replace(/\/+$/, '');
+  const ctxToken = bot.context_tokens.get(toUserId) || '';
   const body = {
     msg: {
       from_user_id: '',
@@ -507,7 +618,7 @@ async function sendIlinkTextMessage(toUserId, text) {
   };
   const resp = await fetch(`${baseUrl}/ilink/bot/sendmessage`, {
     method: 'POST',
-    headers: buildIlinkHeaders(),
+    headers: buildIlinkHeaders(bot),
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(15_000),
   });
@@ -526,8 +637,8 @@ async function sendIlinkTextMessage(toUserId, text) {
   return { ok: true, status: resp.status, body: raw.slice(0, 200) };
 }
 
-async function uploadEncryptedBufferToIlinkCdn(toUserId, plainBuf, mediaType) {
-  const baseUrl = (state.ilink_base_url || DEFAULT_ILINK_BASE).replace(/\/+$/, '');
+async function uploadEncryptedBufferToIlinkCdn(bot, toUserId, plainBuf, mediaType) {
+  const baseUrl = (bot?.ilink_base_url || DEFAULT_ILINK_BASE).replace(/\/+$/, '');
   const rawSize = plainBuf.length;
   const rawMd5 = crypto.createHash('md5').update(plainBuf).digest('hex');
   const maxAttempts = 3;
@@ -543,7 +654,7 @@ async function uploadEncryptedBufferToIlinkCdn(toUserId, plainBuf, mediaType) {
     try {
       const upResp = await fetch(`${baseUrl}/ilink/bot/getuploadurl`, {
         method: 'POST',
-        headers: buildIlinkHeaders(),
+        headers: buildIlinkHeaders(bot),
         signal: AbortSignal.timeout(20_000),
         body: JSON.stringify({
           filekey: fileKey,
@@ -621,9 +732,9 @@ async function uploadEncryptedBufferToIlinkCdn(toUserId, plainBuf, mediaType) {
   throw lastErr || new Error('CDN 上传重试耗尽');
 }
 
-async function sendIlinkItemList(toUserId, itemList, logLabel) {
-  const baseUrl = (state.ilink_base_url || DEFAULT_ILINK_BASE).replace(/\/+$/, '');
-  const ctxToken = state.context_tokens.get(toUserId) || '';
+async function sendIlinkItemList(bot, toUserId, itemList, logLabel) {
+  const baseUrl = (bot?.ilink_base_url || DEFAULT_ILINK_BASE).replace(/\/+$/, '');
+  const ctxToken = bot?.context_tokens?.get(toUserId) || '';
   const msgBody = {
     msg: {
       from_user_id: '',
@@ -638,7 +749,7 @@ async function sendIlinkItemList(toUserId, itemList, logLabel) {
   };
   const sendResp = await fetch(`${baseUrl}/ilink/bot/sendmessage`, {
     method: 'POST',
-    headers: buildIlinkHeaders(),
+    headers: buildIlinkHeaders(bot),
     body: JSON.stringify(msgBody),
     signal: AbortSignal.timeout(15_000),
   });
@@ -658,8 +769,8 @@ async function sendIlinkItemList(toUserId, itemList, logLabel) {
   return { ok: true, status: sendResp.status, body: rawText.slice(0, 120) };
 }
 
-async function uploadAndSendIlinkFile(toUserId, filePath, customFileName = '') {
-  if (!state.bot_token || !toUserId || !filePath) {
+async function uploadAndSendIlinkFile(bot, toUserId, filePath, customFileName = '') {
+  if (!bot?.bot_token || !toUserId || !filePath) {
     return { ok: false, error: '未登录微信 ClawBot 或缺少文件路径/收件人' };
   }
   if (!fs.existsSync(filePath)) {
@@ -669,8 +780,9 @@ async function uploadAndSendIlinkFile(toUserId, filePath, customFileName = '') {
   const fileName = customFileName || path.basename(filePath);
 
   try {
-    const { rawSize, media } = await uploadEncryptedBufferToIlinkCdn(toUserId, plainBuf, 3);
+    const { rawSize, media } = await uploadEncryptedBufferToIlinkCdn(bot, toUserId, plainBuf, 3);
     const res = await sendIlinkItemList(
+      bot,
       toUserId,
       [{ type: 4, file_item: { media, file_name: fileName, len: String(rawSize) } }],
       `推送微信文件(${fileName}, ${rawSize}B)`
@@ -682,8 +794,8 @@ async function uploadAndSendIlinkFile(toUserId, filePath, customFileName = '') {
   }
 }
 
-async function uploadAndSendIlinkImage(toUserId, filePath) {
-  if (!state.bot_token || !toUserId || !filePath) {
+async function uploadAndSendIlinkImage(bot, toUserId, filePath) {
+  if (!bot?.bot_token || !toUserId || !filePath) {
     return { ok: false, error: '未登录微信 ClawBot 或缺少图片路径/收件人' };
   }
   if (!fs.existsSync(filePath)) {
@@ -693,8 +805,9 @@ async function uploadAndSendIlinkImage(toUserId, filePath) {
   const fileName = path.basename(filePath);
 
   try {
-    const { rawSize, media } = await uploadEncryptedBufferToIlinkCdn(toUserId, plainBuf, 1);
+    const { rawSize, media } = await uploadEncryptedBufferToIlinkCdn(bot, toUserId, plainBuf, 1);
     const res = await sendIlinkItemList(
+      bot,
       toUserId,
       [{ type: 2, image_item: { media, mid_size: rawSize } }],
       `推送微信图片(${fileName}, ${rawSize}B)`
@@ -706,8 +819,8 @@ async function uploadAndSendIlinkImage(toUserId, filePath) {
   }
 }
 
-async function uploadAndSendIlinkVideo(toUserId, filePath, playLengthMs = 0) {
-  if (!state.bot_token || !toUserId || !filePath) {
+async function uploadAndSendIlinkVideo(bot, toUserId, filePath, playLengthMs = 0) {
+  if (!bot?.bot_token || !toUserId || !filePath) {
     return { ok: false, error: '未登录微信 ClawBot 或缺少视频路径/收件人' };
   }
   if (!fs.existsSync(filePath)) {
@@ -717,12 +830,13 @@ async function uploadAndSendIlinkVideo(toUserId, filePath, playLengthMs = 0) {
   const fileName = path.basename(filePath);
 
   try {
-    const { rawSize, media } = await uploadEncryptedBufferToIlinkCdn(toUserId, plainBuf, 2);
+    const { rawSize, media } = await uploadEncryptedBufferToIlinkCdn(bot, toUserId, plainBuf, 2);
     const videoItem = { media, video_size: rawSize };
     if (Number(playLengthMs) > 0) {
       videoItem.play_length = Number(playLengthMs);
     }
     const res = await sendIlinkItemList(
+      bot,
       toUserId,
       [{ type: 5, video_item: videoItem }],
       `推送微信视频(${fileName}, ${rawSize}B)`
@@ -735,6 +849,7 @@ async function uploadAndSendIlinkVideo(toUserId, filePath, playLengthMs = 0) {
 }
 
 async function uploadAndSendIlinkVoice(
+  bot,
   toUserId,
   filePath,
   playtimeMs = 2000,
@@ -742,7 +857,7 @@ async function uploadAndSendIlinkVoice(
   bitsPerSample = 16,
   transcriptText = ''
 ) {
-  if (!state.bot_token || !toUserId || !filePath) {
+  if (!bot?.bot_token || !toUserId || !filePath) {
     return { ok: false, error: '未登录微信 ClawBot 或缺少语音路径/收件人' };
   }
   if (!fs.existsSync(filePath)) {
@@ -751,7 +866,7 @@ async function uploadAndSendIlinkVoice(
   const plainBuf = fs.readFileSync(filePath);
 
   try {
-    const { rawSize, media } = await uploadEncryptedBufferToIlinkCdn(toUserId, plainBuf, 4);
+    const { rawSize, media } = await uploadEncryptedBufferToIlinkCdn(bot, toUserId, plainBuf, 4);
     const voiceItem = {
       media,
       encode_type: 6, // SILK v3
@@ -763,6 +878,7 @@ async function uploadAndSendIlinkVoice(
       voiceItem.text = String(transcriptText).slice(0, 300);
     }
     const res = await sendIlinkItemList(
+      bot,
       toUserId,
       [{ type: 3, voice_item: voiceItem }],
       `推送原生微信语音气泡(${rawSize}B, ${voiceItem.playtime}ms)`
@@ -774,48 +890,48 @@ async function uploadAndSendIlinkVoice(
   }
 }
 
-async function startGetUpdatesLoop() {
-  if (state.polling_updates || !state.bot_token) return;
-  state.polling_updates = true;
-  console.log('[WeixinBridge] 已开启微信 iLink 长轮询收消息循环...');
+async function startGetUpdatesLoop(bot) {
+  if (!bot || bot.polling_updates || !bot.bot_token) return;
+  bot.polling_updates = true;
+  console.log(`[WeixinBridge] 已开启微信 iLink 长轮询收消息循环 [token=${bot.endpoint_token}]...`);
 
-  while (state.logged_in && state.bot_token) {
+  while (bot.logged_in && bot.bot_token) {
     try {
-      const baseUrl = (state.ilink_base_url || DEFAULT_ILINK_BASE).replace(/\/+$/, '');
+      const baseUrl = (bot.ilink_base_url || DEFAULT_ILINK_BASE).replace(/\/+$/, '');
       const resp = await fetch(`${baseUrl}/ilink/bot/getupdates`, {
         method: 'POST',
-        headers: buildIlinkHeaders(),
+        headers: buildIlinkHeaders(bot),
         signal: AbortSignal.timeout(45_000),
         body: JSON.stringify({
-          get_updates_buf: state.get_updates_buf || '',
+          get_updates_buf: bot.get_updates_buf || '',
           base_info: { channel_version: '1.0.0' },
         }),
       });
       if (!resp.ok) {
-        state.poll_errors += 1;
-        state.last_poll_error = `HTTP ${resp.status}`;
+        bot.poll_errors += 1;
+        bot.last_poll_error = `HTTP ${resp.status}`;
         await new Promise((r) => setTimeout(r, 3000));
         continue;
       }
       const data = await resp.json();
       if (isIlinkBizError(data)) {
-        state.poll_errors += 1;
-        state.last_poll_error = `ret=${data.ret ?? ''} errcode=${data.errcode ?? ''} ${String(data.errmsg || '').slice(0, 80)}`.trim();
-        console.warn(`[WeixinBridge] getupdates 返回业务异常: ${state.last_poll_error}`);
-        if (Number(data.errcode) === -14 || Number(data.ret) === -14 || state.poll_errors >= 3) {
+        bot.poll_errors += 1;
+        bot.last_poll_error = `ret=${data.ret ?? ''} errcode=${data.errcode ?? ''} ${String(data.errmsg || '').slice(0, 80)}`.trim();
+        console.warn(`[WeixinBridge] [${bot.endpoint_token}] getupdates 返回业务异常: ${bot.last_poll_error}`);
+        if (Number(data.errcode) === -14 || Number(data.ret) === -14 || bot.poll_errors >= 3) {
           // 隔夜休眠或会话超时后重置游标，避免持过期 get_updates_buf 无限空转
-          state.get_updates_buf = '';
+          bot.get_updates_buf = '';
           savePersistedSession();
         }
-        await new Promise((r) => setTimeout(r, Math.min(15_000, 2000 * state.poll_errors)));
+        await new Promise((r) => setTimeout(r, Math.min(15_000, 2000 * bot.poll_errors)));
         continue;
       }
-      state.last_poll_ok_at = Date.now();
-      state.poll_errors = 0;
-      state.last_poll_error = '';
+      bot.last_poll_ok_at = Date.now();
+      bot.poll_errors = 0;
+      bot.last_poll_error = '';
       let needSave = false;
-      if (typeof data.get_updates_buf === 'string' && data.get_updates_buf && data.get_updates_buf !== state.get_updates_buf) {
-        state.get_updates_buf = data.get_updates_buf;
+      if (typeof data.get_updates_buf === 'string' && data.get_updates_buf && data.get_updates_buf !== bot.get_updates_buf) {
+        bot.get_updates_buf = data.get_updates_buf;
         needSave = true;
       }
       const msgs = Array.isArray(data.msgs) ? data.msgs : [];
@@ -823,22 +939,24 @@ async function startGetUpdatesLoop() {
         const fromUser = String(m.from_user_id || '').trim();
         const extracted = await extractAndHydrateIlinkMsg(m);
         if (!fromUser || (!extracted.text && extracted.attachments.length === 0)) continue;
-        if (m.context_token && state.context_tokens.get(fromUser) !== String(m.context_token)) {
-          state.context_tokens.set(fromUser, String(m.context_token));
+        if (m.context_token && bot.context_tokens.get(fromUser) !== String(m.context_token)) {
+          bot.context_tokens.set(fromUser, String(m.context_token));
           needSave = true;
         }
         // 收到消息瞬间立即点亮手机微信顶部的“对方正在输入中...”
-        sendIlinkTyping(fromUser, 1).catch(() => {});
-        const ingress = state.active_session?.ingress_url || state.ingress_url;
+        sendIlinkTyping(bot, fromUser, 1).catch(() => { });
+        const ingress = bot.active_session?.ingress_url || bot.ingress_url;
         if (ingress) {
-          state.rx_count += 1;
-          state.last_rx_text = (extracted.text || `[${extracted.msg_type}]`).slice(0, 60);
+          bot.rx_count += 1;
+          bot.last_rx_text = (extracted.text || `[${extracted.msg_type}]`).slice(0, 60);
           const fwdHeaders = { 'Content-Type': 'application/json' };
-          if (state.access_token) fwdHeaders['X-Access-Token'] = state.access_token;
+          if (bot.access_token) fwdHeaders['X-Access-Token'] = bot.access_token;
           fetch(ingress, {
             method: 'POST',
             headers: fwdHeaders,
             body: JSON.stringify({
+              endpoint_token: bot.endpoint_token,
+              bot_wxid: bot.wxid,
               text: extracted.text,
               msg_type: extracted.msg_type,
               attachments: extracted.attachments,
@@ -852,32 +970,33 @@ async function startGetUpdatesLoop() {
             }),
           })
             .then((r) => {
-              state.last_forward_status = r.status;
+              bot.last_forward_status = r.status;
               if (!r.ok) {
-                console.error(`[WeixinBridge] 转发至 AgentHub 返回 HTTP ${r.status}`);
+                console.error(`[WeixinBridge] [${bot.endpoint_token}] 转发至 AgentHub 返回 HTTP ${r.status}`);
               }
             })
-            .catch((e) => console.error('[WeixinBridge] 转发至 AgentHub 失败:', e));
+            .catch((e) => console.error(`[WeixinBridge] [${bot.endpoint_token}] 转发至 AgentHub 失败:`, e));
         }
       }
       if (needSave) {
         savePersistedSession();
       }
     } catch (err) {
-      state.poll_errors += 1;
-      state.last_poll_error = String(err?.message || err);
+      bot.poll_errors += 1;
+      bot.last_poll_error = String(err?.message || err);
       await new Promise((r) => setTimeout(r, 2000));
     }
   }
-  state.polling_updates = false;
+  bot.polling_updates = false;
 }
 
-async function pollQrStatusLoop(qrcodeId) {
-  state.polling_qr = true;
+async function pollQrStatusLoop(bot, qrcodeId) {
+  if (!bot) return;
+  bot.polling_qr = true;
   const startAt = Date.now();
   const maxWaitMs = 5 * 60 * 1000;
 
-  while (state.qr_code_id === qrcodeId && Date.now() - startAt < maxWaitMs) {
+  while (bot.qr_code_id === qrcodeId && Date.now() - startAt < maxWaitMs) {
     try {
       const resp = await fetch(
         `${DEFAULT_ILINK_BASE}/ilink/bot/get_qrcode_status?qrcode=${encodeURIComponent(qrcodeId)}`,
@@ -887,38 +1006,39 @@ async function pollQrStatusLoop(qrcodeId) {
         const data = await resp.json();
         const st = String(data.status || '').toLowerCase();
         if (st === 'wait' || st === 'scaned' || st === 'scanned') {
-          state.qr_status = st === 'wait' ? 'wait' : 'scaned';
+          bot.qr_status = st === 'wait' ? 'wait' : 'scaned';
         } else if (st === 'expired') {
-          state.qr_status = 'expired';
+          bot.qr_status = 'expired';
           break;
         } else if (st === 'confirmed' && data.bot_token) {
-          state.qr_status = 'confirmed';
-          state.logged_in = true;
-          state.bot_token = String(data.bot_token);
-          state.ilink_base_url = String(data.baseurl || DEFAULT_ILINK_BASE);
-          state.wxid = String(data.ilink_user_id || data.ilink_bot_id || `wx_${Date.now()}`);
-          state.account_label = state.wxid;
+          bot.qr_status = 'confirmed';
+          bot.logged_in = true;
+          bot.bot_token = String(data.bot_token);
+          bot.ilink_base_url = String(data.baseurl || DEFAULT_ILINK_BASE);
+          bot.wxid = String(data.ilink_user_id || data.ilink_bot_id || `wx_${Date.now()}`);
+          bot.account_label = bot.wxid;
+          bot.get_updates_buf = '';
           savePersistedSession();
-          console.log(`[WeixinBridge] 微信 ClawBot 扫码登录成功！user=${state.wxid}`);
+          console.log(`[WeixinBridge] 微信 ClawBot 扫码登录成功！token=${bot.endpoint_token} user=${bot.wxid}`);
 
           // 自动回调 AgentHub 完成用户绑定
-          if (state.active_session?.claim_url) {
+          if (bot.active_session?.claim_url) {
             try {
               const cHeaders = { 'Content-Type': 'application/json' };
-              if (state.access_token) cHeaders['X-Access-Token'] = state.access_token;
-              await fetch(state.active_session.claim_url, {
+              if (bot.access_token) cHeaders['X-Access-Token'] = bot.access_token;
+              await fetch(bot.active_session.claim_url, {
                 method: 'POST',
                 headers: cHeaders,
                 body: JSON.stringify({
-                  external_user_id: state.wxid,
-                  external_user_name: `微信用户 (${state.wxid.slice(0, 12)})`,
+                  external_user_id: bot.wxid,
+                  external_user_name: `微信用户 (${bot.wxid.slice(0, 12)})`,
                 }),
               });
             } catch (e) {
-              console.error('[WeixinBridge] 自动回调 AgentHub 绑定失败:', e);
+              console.error(`[WeixinBridge] [${bot.endpoint_token}] 自动回调 AgentHub 绑定失败:`, e);
             }
           }
-          startGetUpdatesLoop();
+          startGetUpdatesLoop(bot);
           break;
         }
       }
@@ -927,49 +1047,91 @@ async function pollQrStatusLoop(qrcodeId) {
     }
     await new Promise((r) => setTimeout(r, 2000));
   }
-  state.polling_qr = false;
+  bot.polling_qr = false;
+}
+
+function buildBotStatusPayload(bot) {
+  if (!bot) {
+    return {
+      logged_in: false,
+      qr_status: 'idle',
+      account_label: '',
+      wxid: '',
+      qr_url: '',
+      ingress_configured: false,
+      polling_updates: false,
+      last_poll_ok_at: 0,
+      poll_age_sec: null,
+      poll_errors: 0,
+      last_poll_error: '',
+      rx_count: 0,
+      last_rx_text: '',
+      last_forward_status: 0,
+    };
+  }
+  const pollAgeSec = bot.last_poll_ok_at ? Math.round((Date.now() - bot.last_poll_ok_at) / 1000) : null;
+  return {
+    endpoint_token: bot.endpoint_token,
+    logged_in: bot.logged_in,
+    qr_status: bot.qr_status,
+    account_label: bot.account_label,
+    wxid: bot.wxid,
+    qr_url: bot.qr_url,
+    ingress_configured: Boolean(bot.ingress_url),
+    polling_updates: bot.polling_updates,
+    last_poll_ok_at: bot.last_poll_ok_at,
+    poll_age_sec: pollAgeSec,
+    poll_errors: bot.poll_errors,
+    last_poll_error: bot.last_poll_error,
+    rx_count: bot.rx_count,
+    last_rx_text: bot.last_rx_text,
+    last_forward_status: bot.last_forward_status,
+  };
 }
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || '/', `http://127.0.0.1:${PORT}`);
 
   if (req.method === 'GET' && url.pathname === '/status') {
-    const pollAgeSec = state.last_poll_ok_at ? Math.round((Date.now() - state.last_poll_ok_at) / 1000) : null;
+    const queryToken = String(url.searchParams.get('endpoint_token') || '').trim();
+    const targetBot = queryToken
+      ? bots.get(queryToken) || null
+      : (defaultBotTokenKey ? bots.get(defaultBotTokenKey) : null) || bots.values().next().value || null;
+    const summaryBots = Array.from(bots.values()).map((b) => ({
+      endpoint_token: b.endpoint_token,
+      logged_in: b.logged_in,
+      wxid: b.wxid,
+      account_label: b.account_label,
+      polling_updates: b.polling_updates,
+      poll_errors: b.poll_errors,
+      rx_count: b.rx_count,
+    }));
     return sendJson(res, 200, {
       ok: true,
       bridge_online: true,
-      logged_in: state.logged_in,
-      qr_status: state.qr_status,
-      account_label: state.account_label,
-      wxid: state.wxid,
-      qr_url: state.qr_url,
-      ingress_configured: Boolean(state.ingress_url),
-      polling_updates: state.polling_updates,
-      last_poll_ok_at: state.last_poll_ok_at,
-      poll_age_sec: pollAgeSec,
-      poll_errors: state.poll_errors,
-      last_poll_error: state.last_poll_error,
-      rx_count: state.rx_count,
-      last_rx_text: state.last_rx_text,
-      last_forward_status: state.last_forward_status,
+      bot_count: bots.size,
+      bots: summaryBots,
+      ...buildBotStatusPayload(targetBot),
     });
   }
 
   if (req.method === 'POST' && url.pathname === '/qr/start') {
     const body = await readJsonBody(req);
+    const reqToken = String(body.endpoint_token || extractTokenFromIngressUrl(body.ingress_url) || '').trim();
+    const bot = getOrCreateBot(reqToken || 'default');
     if (body.access_token) {
-      state.access_token = String(body.access_token).trim();
+      bot.access_token = String(body.access_token).trim();
     }
-    state.active_session = {
+    bot.active_session = {
       link_id: body.link_id || '',
       ticket: body.ticket || '',
-      endpoint_token: body.endpoint_token || '',
+      endpoint_token: bot.endpoint_token,
       claim_url: String(body.claim_url || '').trim(),
-      ingress_url: String(body.ingress_url || state.ingress_url || '').trim(),
+      ingress_url: String(body.ingress_url || bot.ingress_url || '').trim(),
       created_at: Date.now(),
     };
     if (body.ingress_url) {
-      state.ingress_url = String(body.ingress_url);
+      bot.ingress_url = String(body.ingress_url).trim();
     }
 
     try {
@@ -978,24 +1140,24 @@ const server = http.createServer(async (req, res) => {
       if (!qrData?.qrcode || !qrData?.qrcode_img_content) {
         return sendJson(res, 502, { ok: false, error: '腾讯微信 iLink 未返回有效二维码', raw: qrData });
       }
-      state.qr_code_id = String(qrData.qrcode);
-      state.qr_url = String(qrData.qrcode_img_content);
-      state.qr_status = 'wait';
-      // 若当前已有有效 bot_token，保留在线收消息长轮询，直到新二维码真正扫码确认后再覆盖
-      if (!state.bot_token) {
-        state.logged_in = false;
+      bot.qr_code_id = String(qrData.qrcode);
+      bot.qr_url = String(qrData.qrcode_img_content);
+      bot.qr_status = 'wait';
+      if (!bot.bot_token) {
+        bot.logged_in = false;
       }
 
-      // 异步后台持续轮询手机扫码结果
-      pollQrStatusLoop(state.qr_code_id);
+      // 异步后台持续轮询手机扫码结果（每个 Bot 独立跟踪各自 qrcodeId）
+      pollQrStatusLoop(bot, bot.qr_code_id);
 
       return sendJson(res, 200, {
         ok: true,
         bridge_online: true,
-        qrcode_id: state.qr_code_id,
-        qr_url: state.qr_url,
-        qr_status: state.qr_status,
-        logged_in: state.logged_in,
+        endpoint_token: bot.endpoint_token,
+        qrcode_id: bot.qr_code_id,
+        qr_url: bot.qr_url,
+        qr_status: bot.qr_status,
+        logged_in: bot.logged_in,
       });
     } catch (err) {
       return sendJson(res, 502, { ok: false, error: `请求微信官方二维码失败: ${err}` });
@@ -1007,9 +1169,11 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 401, { ok: false, error: 'Unauthorized bridge secret' });
     }
     const body = await readJsonBody(req);
-    const toWxid = String(body.to_wxid || state.wxid || '').trim();
+    const rawToWxid = String(body.to_wxid || '').trim();
+    const bot = resolveBotForSend(body.endpoint_token, rawToWxid);
+    const toWxid = rawToWxid || String(bot?.wxid || '').trim();
     const status = Number(body.status) === 2 ? 2 : 1;
-    const r = await sendIlinkTyping(toWxid, status);
+    const r = await sendIlinkTyping(bot, toWxid, status);
     return sendJson(res, 200, r);
   }
 
@@ -1018,58 +1182,70 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 401, { ok: false, error: 'Unauthorized bridge secret' });
     }
     const body = await readJsonBody(req);
-    const toWxid = String(body.to_wxid || body.chat_id || state.wxid || '').trim();
+    const rawToWxid = String(body.to_wxid || body.chat_id || '').trim();
+    const bot = resolveBotForSend(body.endpoint_token, rawToWxid);
+    const toWxid = rawToWxid || String(bot?.wxid || '').trim();
     const chunks = Array.isArray(body.chunks) ? body.chunks : [];
-    const results = [];
-    for (const chunk of chunks) {
-      if (!chunk) continue;
-      results.push(await sendIlinkTextMessage(toWxid, String(chunk)));
-    }
-    const files = Array.isArray(body.files) ? body.files : [];
-    const fileResults = [];
-    for (const f of files) {
-      if (!f || !f.file_path) continue;
-      fileResults.push(await uploadAndSendIlinkFile(toWxid, String(f.file_path), String(f.file_name || '')));
-    }
-    const voices = Array.isArray(body.voices) ? body.voices : [];
-    const voiceResults = [];
-    for (const v of voices) {
-      if (!v || !v.file_path) continue;
-      voiceResults.push(
-        await uploadAndSendIlinkVoice(
-          toWxid,
-          String(v.file_path),
-          Number(v.playtime_ms) || 2000,
-          Number(v.sample_rate) || 24000,
-          Number(v.bits_per_sample) || 16,
-          String(v.text || '')
-        )
-      );
-    }
-    const images = Array.isArray(body.images) ? body.images : [];
-    const imageResults = [];
-    for (const im of images) {
-      if (!im || !im.file_path) continue;
-      imageResults.push(await uploadAndSendIlinkImage(toWxid, String(im.file_path)));
-    }
-    const videos = Array.isArray(body.videos) ? body.videos : [];
-    const videoResults = [];
-    for (const vd of videos) {
-      if (!vd || !vd.file_path) continue;
-      videoResults.push(await uploadAndSendIlinkVideo(toWxid, String(vd.file_path), Number(vd.play_length) || 0));
-    }
+    const results = await enqueueOutboundSend(async () => {
+      const textResults = [];
+      for (const chunk of chunks) {
+        if (!chunk) continue;
+        let resItem = await sendIlinkTextMessage(bot, toWxid, String(chunk));
+        if (!resItem.ok && resItem.status === 429) {
+          await new Promise((r) => setTimeout(r, 1500));
+          resItem = await sendIlinkTextMessage(bot, toWxid, String(chunk));
+        }
+        textResults.push(resItem);
+      }
+      const files = Array.isArray(body.files) ? body.files : [];
+      const fileResults = [];
+      for (const f of files) {
+        if (!f || !f.file_path) continue;
+        fileResults.push(await uploadAndSendIlinkFile(bot, toWxid, String(f.file_path), String(f.file_name || '')));
+      }
+      const voices = Array.isArray(body.voices) ? body.voices : [];
+      const voiceResults = [];
+      for (const v of voices) {
+        if (!v || !v.file_path) continue;
+        voiceResults.push(
+          await uploadAndSendIlinkVoice(
+            bot,
+            toWxid,
+            String(v.file_path),
+            Number(v.playtime_ms) || 2000,
+            Number(v.sample_rate) || 24000,
+            Number(v.bits_per_sample) || 16,
+            String(v.text || '')
+          )
+        );
+      }
+      const images = Array.isArray(body.images) ? body.images : [];
+      const imageResults = [];
+      for (const im of images) {
+        if (!im || !im.file_path) continue;
+        imageResults.push(await uploadAndSendIlinkImage(bot, toWxid, String(im.file_path)));
+      }
+      const videos = Array.isArray(body.videos) ? body.videos : [];
+      const videoResults = [];
+      for (const vd of videos) {
+        if (!vd || !vd.file_path) continue;
+        videoResults.push(await uploadAndSendIlinkVideo(bot, toWxid, String(vd.file_path), Number(vd.play_length) || 0));
+      }
+      return { textResults, fileResults, voiceResults, imageResults, videoResults };
+    });
     return sendJson(res, 200, {
       ok: true,
-      delivered_chunks: results.filter((r) => r.ok).length,
-      delivered_files: fileResults.filter((r) => r.ok).length,
-      delivered_images: imageResults.filter((r) => r.ok).length,
-      delivered_videos: videoResults.filter((r) => r.ok).length,
-      delivered_voices: voiceResults.filter((r) => r.ok).length,
-      results,
-      file_results: fileResults,
-      image_results: imageResults,
-      video_results: videoResults,
-      voice_results: voiceResults,
+      endpoint_token: bot?.endpoint_token || '',
+      delivered_chunks: results.textResults.filter((r) => r.ok).length,
+      delivered_files: results.fileResults.filter((r) => r.ok).length,
+      delivered_images: results.imageResults.filter((r) => r.ok).length,
+      delivered_videos: results.videoResults.filter((r) => r.ok).length,
+      delivered_voices: results.voiceResults.filter((r) => r.ok).length,
+      results: results.textResults,
+      file_results: results.fileResults,
+      image_results: results.imageResults,
+      video_results: results.videoResults,
+      voice_results: results.voiceResults,
     });
   }
 
@@ -1078,8 +1254,12 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 401, { ok: false, error: 'Unauthorized bridge secret' });
     }
     const body = await readJsonBody(req);
-    const toWxid = String(body.to_wxid || body.chat_id || state.wxid || '').trim();
-    const r = await uploadAndSendIlinkImage(toWxid, String(body.file_path || '').trim());
+    const rawToWxid = String(body.to_wxid || body.chat_id || '').trim();
+    const bot = resolveBotForSend(body.endpoint_token, rawToWxid);
+    const toWxid = rawToWxid || String(bot?.wxid || '').trim();
+    const r = await enqueueOutboundSend(() =>
+      uploadAndSendIlinkImage(bot, toWxid, String(body.file_path || '').trim())
+    );
     return sendJson(res, r.ok ? 200 : 500, r);
   }
 
@@ -1088,11 +1268,16 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 401, { ok: false, error: 'Unauthorized bridge secret' });
     }
     const body = await readJsonBody(req);
-    const toWxid = String(body.to_wxid || body.chat_id || state.wxid || '').trim();
-    const r = await uploadAndSendIlinkVideo(
-      toWxid,
-      String(body.file_path || '').trim(),
-      Number(body.play_length) || 0
+    const rawToWxid = String(body.to_wxid || body.chat_id || '').trim();
+    const bot = resolveBotForSend(body.endpoint_token, rawToWxid);
+    const toWxid = rawToWxid || String(bot?.wxid || '').trim();
+    const r = await enqueueOutboundSend(() =>
+      uploadAndSendIlinkVideo(
+        bot,
+        toWxid,
+        String(body.file_path || '').trim(),
+        Number(body.play_length) || 0
+      )
     );
     return sendJson(res, r.ok ? 200 : 500, r);
   }
@@ -1102,14 +1287,19 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 401, { ok: false, error: 'Unauthorized bridge secret' });
     }
     const body = await readJsonBody(req);
-    const toWxid = String(body.to_wxid || body.chat_id || state.wxid || '').trim();
-    const r = await uploadAndSendIlinkVoice(
-      toWxid,
-      String(body.file_path || '').trim(),
-      Number(body.playtime_ms) || 2000,
-      Number(body.sample_rate) || 24000,
-      Number(body.bits_per_sample) || 16,
-      String(body.text || '')
+    const rawToWxid = String(body.to_wxid || body.chat_id || '').trim();
+    const bot = resolveBotForSend(body.endpoint_token, rawToWxid);
+    const toWxid = rawToWxid || String(bot?.wxid || '').trim();
+    const r = await enqueueOutboundSend(() =>
+      uploadAndSendIlinkVoice(
+        bot,
+        toWxid,
+        String(body.file_path || '').trim(),
+        Number(body.playtime_ms) || 2000,
+        Number(body.sample_rate) || 24000,
+        Number(body.bits_per_sample) || 16,
+        String(body.text || '')
+      )
     );
     return sendJson(res, r.ok ? 200 : 500, r);
   }
@@ -1119,10 +1309,14 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 401, { ok: false, error: 'Unauthorized bridge secret' });
     }
     const body = await readJsonBody(req);
-    const toWxid = String(body.to_wxid || body.chat_id || state.wxid || '').trim();
+    const rawToWxid = String(body.to_wxid || body.chat_id || '').trim();
+    const bot = resolveBotForSend(body.endpoint_token, rawToWxid);
+    const toWxid = rawToWxid || String(bot?.wxid || '').trim();
     const filePath = String(body.file_path || '').trim();
     const fileName = String(body.file_name || '').trim();
-    const r = await uploadAndSendIlinkFile(toWxid, filePath, fileName);
+    const r = await enqueueOutboundSend(() =>
+      uploadAndSendIlinkFile(bot, toWxid, filePath, fileName)
+    );
     return sendJson(res, r.ok ? 200 : 500, r);
   }
 
@@ -1131,21 +1325,43 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 401, { ok: false, error: 'Unauthorized bridge secret' });
     }
     const body = await readJsonBody(req);
-    if (body.ingress_url) {
-      state.ingress_url = String(body.ingress_url).trim();
+    const items = Array.isArray(body.bots) ? body.bots : [];
+    if (items.length > 0) {
+      for (const item of items) {
+        if (!item || typeof item !== 'object') continue;
+        const tok = String(item.endpoint_token || extractTokenFromIngressUrl(item.ingress_url) || '').trim();
+        if (!tok) continue;
+        // 若存在早期迁移的 'default' 账号且当前刚同步出真实 token，仅当该 token 尚未登录时才不覆盖，保持各自独立
+        const bot = getOrCreateBot(tok);
+        if (item.ingress_url) bot.ingress_url = String(item.ingress_url).trim();
+        if (item.access_token) bot.access_token = String(item.access_token).trim();
+        if (bot.active_session && item.ingress_url) {
+          bot.active_session.ingress_url = bot.ingress_url;
+        }
+      }
+    } else if (body.ingress_url || body.access_token) {
+      const tok = String(body.endpoint_token || extractTokenFromIngressUrl(body.ingress_url) || '').trim();
+      const bot = getOrCreateBot(tok || 'default');
+      if (body.ingress_url) bot.ingress_url = String(body.ingress_url).trim();
+      if (body.access_token) bot.access_token = String(body.access_token).trim();
     }
-    if (body.access_token) {
-      state.access_token = String(body.access_token).trim();
-    }
+
     savePersistedSession();
-    if (state.logged_in && state.bot_token && !state.polling_updates) {
-      startGetUpdatesLoop();
+    for (const bot of bots.values()) {
+      if (bot.logged_in && bot.bot_token && !bot.polling_updates) {
+        startGetUpdatesLoop(bot);
+      }
     }
+
     return sendJson(res, 200, {
       ok: true,
-      logged_in: state.logged_in,
-      polling_updates: state.polling_updates,
-      ingress_configured: Boolean(state.ingress_url),
+      bot_count: bots.size,
+      bots: Array.from(bots.values()).map((b) => ({
+        endpoint_token: b.endpoint_token,
+        logged_in: b.logged_in,
+        polling_updates: b.polling_updates,
+        ingress_configured: Boolean(b.ingress_url),
+      })),
     });
   }
 
@@ -1154,9 +1370,11 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, '127.0.0.1', () => {
   loadPersistedSession();
-  console.log(`[AgentHub Weixin ClawBot Bridge] listening on http://127.0.0.1:${PORT} (Tencent iLink Ready)`);
-  if (state.logged_in && state.bot_token) {
-    console.log(`[WeixinBridge] 已自动恢复历史微信登录态: ${state.wxid}`);
-    startGetUpdatesLoop();
+  console.log(`[AgentHub Weixin ClawBot Bridge] listening on http://127.0.0.1:${PORT} (Multi-Bot Tencent iLink Ready, bots=${bots.size})`);
+  for (const bot of bots.values()) {
+    if (bot.logged_in && bot.bot_token) {
+      console.log(`[WeixinBridge] 已自动恢复微信登录态: token=${bot.endpoint_token} user=${bot.wxid}`);
+      startGetUpdatesLoop(bot);
+    }
   }
 });

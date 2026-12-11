@@ -37,37 +37,64 @@ async def _is_bridge_alive(bridge_url: str) -> bool:
         return False
 
 
-async def _resolve_local_clawbot_ingress_url() -> str:
-    """构造同机回环入站回调地址（避免重启或反代变化导致 Sidecar 无法投递给后端）。"""
+async def _resolve_all_local_clawbot_bots(access_token: str = "") -> list[dict[str, str]]:
+    """收集全部已激活的个人微信 ClawBot 通道回调路由，支持多 Bot 独立收发不覆盖。"""
     from ..core.config import settings as _app_settings
 
+    bots: list[dict[str, str]] = []
+    port = int(_app_settings.port or 8686)
     async with db_manager.get_connection() as conn:
         try:
             cur = await conn.execute(
                 """
                 SELECT endpoint_token FROM dialogue_channel_links
                 WHERE channel_type = 'weixin_clawbot' AND status = 'active'
-                ORDER BY created_at DESC LIMIT 1
+                ORDER BY created_at DESC
                 """
             )
-            row = await cur.fetchone()
-            if row and row["endpoint_token"]:
-                tok = str(row["endpoint_token"]).strip()
-                return f"http://127.0.0.1:{int(_app_settings.port or 8686)}/api/v1/dialogue-wiki/ingress/weixin_clawbot/{tok}"
+            rows = await cur.fetchall()
+            for row in rows:
+                tok = str(row["endpoint_token"] or "").strip()
+                if not tok:
+                    continue
+                bots.append(
+                    {
+                        "endpoint_token": tok,
+                        "ingress_url": f"http://127.0.0.1:{port}/api/v1/dialogue-wiki/ingress/weixin_clawbot/{tok}",
+                        "access_token": access_token,
+                    }
+                )
         except Exception:
             pass
-    return ""
+    return bots
 
 
-async def _sync_bridge_runtime_config(bridge_url: str, ingress_url: str, access_token: str) -> None:
-    """将当前最新的本机回调地址与 Access Token 热同步给正在运行的 Sidecar，并写回持久化文件。"""
-    if not ingress_url and not access_token:
+async def _resolve_local_clawbot_ingress_url() -> str:
+    """构造同机回环入站回调地址（兼容单 Bot 环境变量兜底）。"""
+    bots = await _resolve_all_local_clawbot_bots()
+    return bots[0]["ingress_url"] if bots else ""
+
+
+async def _sync_bridge_runtime_config(
+    bridge_url: str,
+    ingress_url: str,
+    access_token: str,
+    bots: list[dict[str, str]] | None = None,
+) -> None:
+    """将当前最新的多 Bot 路由列表与 Access Token 热同步给正在运行的 Sidecar，并写回持久化文件。"""
+    if not ingress_url and not access_token and not bots:
         return
+    payload: dict[str, Any] = {
+        "ingress_url": ingress_url,
+        "access_token": access_token,
+    }
+    if bots:
+        payload["bots"] = bots
     try:
         async with httpx.AsyncClient(timeout=2.5) as client:
             await client.post(
                 f"{bridge_url.rstrip('/')}/config",
-                json={"ingress_url": ingress_url, "access_token": access_token},
+                json=payload,
             )
     except Exception:
         pass
@@ -76,17 +103,18 @@ async def _sync_bridge_runtime_config(bridge_url: str, ingress_url: str, access_
 async def ensure_clawbot_sidecar_running(
     bridge_url: str = "http://127.0.0.1:18791",
 ) -> tuple[bool, str]:
-    """检测本地微信 ClawBot Sidecar 是否在线；未启动时自动在后台静默拉起，并同步最新 Token 与路由。"""
+    """检测本地微信 ClawBot Sidecar 是否在线；未启动时自动在后台静默拉起，并同步全部 Bot 路由与 Token。"""
     global _CLAWBOT_SIDECAR_PROC
     from ..core.config import settings as _app_settings
 
     clean_url = bridge_url.rstrip("/")
-    local_ingress = await _resolve_local_clawbot_ingress_url()
     cur_access_token = _app_settings.access_token or ""
+    all_bots = await _resolve_all_local_clawbot_bots(cur_access_token)
+    local_ingress = all_bots[0]["ingress_url"] if all_bots else ""
 
     if await _is_bridge_alive(clean_url):
-        await _sync_bridge_runtime_config(clean_url, local_ingress, cur_access_token)
-        return True, "本地微信 ClawBot 桥接服务已在运行（已同步最新令牌）"
+        await _sync_bridge_runtime_config(clean_url, local_ingress, cur_access_token, bots=all_bots)
+        return True, "本地微信 ClawBot 桥接服务已在运行（已同步多 Bot 路由与最新令牌）"
 
     # 仅对本机 127.0.0.1 / localhost 自动拉起
     if "127.0.0.1" not in clean_url and "localhost" not in clean_url:
@@ -143,7 +171,7 @@ async def ensure_clawbot_sidecar_running(
     for _ in range(10):
         await asyncio.sleep(0.25)
         if await _is_bridge_alive(clean_url):
-            await _sync_bridge_runtime_config(clean_url, local_ingress, cur_access_token)
+            await _sync_bridge_runtime_config(clean_url, local_ingress, cur_access_token, bots=all_bots)
             return True, "已自动拉起本地微信 ClawBot 桥接服务并同步运行配置"
 
     return False, "已尝试启动本地微信桥接，但端口尚未就绪，请稍后点击刷新二维码"

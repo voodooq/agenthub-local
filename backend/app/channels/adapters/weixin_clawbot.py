@@ -205,6 +205,7 @@ class WeixinClawbotAdapter(BaseChannelAdapter):
                     f"{bridge_url}/typing",
                     headers=req_headers,
                     json={
+                        "endpoint_token": inbound.endpoint_token,
                         "to_wxid": inbound.reply_context.get("to_wxid") or inbound.sender_id,
                         "status": 1 if is_typing else 2,
                     },
@@ -217,13 +218,16 @@ class WeixinClawbotAdapter(BaseChannelAdapter):
     ) -> dict[str, Any]:
         cfg = (link_config or {}).get("channel_config") or {}
         bridge_url = str(cfg.get("bridge_url") or DEFAULT_CLAWBOT_BRIDGE_URL).rstrip("/")
+        endpoint_token = str((link_config or {}).get("endpoint_token") or "").strip()
+        params = {"endpoint_token": endpoint_token} if endpoint_token else None
         try:
             async with httpx.AsyncClient(timeout=4.0) as client:
-                resp = await client.get(f"{bridge_url}/status")
+                resp = await client.get(f"{bridge_url}/status", params=params)
                 if resp.status_code == 200:
                     data = resp.json()
                     return {
                         "channel_type": self.channel_type,
+                        "endpoint_token": data.get("endpoint_token") or endpoint_token,
                         "bridge_url": bridge_url,
                         "bridge_online": True,
                         "connected": bool(data.get("logged_in")),
