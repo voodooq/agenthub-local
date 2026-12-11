@@ -205,14 +205,22 @@ async def keepalive_clawbot_sidecar(bridge_url: str = "http://127.0.0.1:18791") 
                 need_restart = True
             else:
                 st = resp.json()
-                logged_in = bool(st.get("logged_in"))
-                polling_updates = bool(st.get("polling_updates"))
-                poll_age = st.get("poll_age_sec")
-                if logged_in and (not polling_updates or (isinstance(poll_age, (int, float)) and poll_age > 90)):
-                    logger.warning(
-                        f"[WeixinClawbot] 检测到长轮询异常 (polling={polling_updates}, poll_age={poll_age}s)，准备自动自愈重启..."
-                    )
+                bridge_ver = int(st.get("bridge_version") or 1)
+                if bridge_ver < 2:
+                    logger.warning("[WeixinClawbot] 检测到旧版单 Bot Sidecar 仍在运行，准备自动重启切换至多 Bot 版本...")
                     need_restart = True
+                else:
+                    bot_list = st.get("bots") if isinstance(st.get("bots"), list) else [st]
+                    for b in bot_list:
+                        logged_in = bool(b.get("logged_in"))
+                        polling_updates = bool(b.get("polling_updates"))
+                        poll_age = b.get("poll_age_sec")
+                        if logged_in and (not polling_updates or (isinstance(poll_age, (int, float)) and poll_age > 90)):
+                            logger.warning(
+                                f"[WeixinClawbot] 检测到长轮询异常 (token={b.get('endpoint_token')}, polling={polling_updates}, poll_age={poll_age}s)，准备自动自愈重启..."
+                            )
+                            need_restart = True
+                            break
     except Exception:
         need_restart = True
 

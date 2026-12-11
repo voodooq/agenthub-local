@@ -208,6 +208,14 @@ function loadPersistedSession() {
 
     const envIngress = (process.env.AGENTHUB_INGRESS_URL || '').trim();
     const envToken = (process.env.AGENTHUB_ACCESS_TOKEN || '').trim();
+    if (envToken) {
+      for (const bot of bots.values()) {
+        if (bot.access_token !== envToken) {
+          bot.access_token = envToken;
+          changed = true;
+        }
+      }
+    }
     if (envIngress) {
       const envKey = extractTokenFromIngressUrl(envIngress) || defaultBotTokenKey || 'default';
       const bot = getOrCreateBot(envKey);
@@ -1108,6 +1116,7 @@ const server = http.createServer(async (req, res) => {
     }));
     return sendJson(res, 200, {
       ok: true,
+      bridge_version: 2,
       bridge_online: true,
       bot_count: bots.size,
       bots: summaryBots,
@@ -1327,12 +1336,33 @@ const server = http.createServer(async (req, res) => {
     const body = await readJsonBody(req);
     const items = Array.isArray(body.bots) ? body.bots : [];
     if (items.length > 0) {
+      // 若存在早期迁移残留的 'default' 已登录槽位，自动合并到首个有效 endpoint_token 槽位，避免消息转发丢失
+      const legacyDefault = bots.get('default');
       for (const item of items) {
         if (!item || typeof item !== 'object') continue;
         const tok = String(item.endpoint_token || extractTokenFromIngressUrl(item.ingress_url) || '').trim();
         if (!tok) continue;
-        // 若存在早期迁移的 'default' 账号且当前刚同步出真实 token，仅当该 token 尚未登录时才不覆盖，保持各自独立
         const bot = getOrCreateBot(tok);
+        if (
+          legacyDefault &&
+          legacyDefault.logged_in &&
+          legacyDefault.bot_token &&
+          !bot.bot_token &&
+          (!legacyDefault.ingress_url || legacyDefault.ingress_url === String(item.ingress_url || '').trim())
+        ) {
+          bot.bot_token = legacyDefault.bot_token;
+          bot.ilink_base_url = legacyDefault.ilink_base_url;
+          bot.wxid = legacyDefault.wxid;
+          bot.account_label = legacyDefault.account_label;
+          bot.logged_in = true;
+          bot.qr_status = 'confirmed';
+          bot.get_updates_buf = legacyDefault.get_updates_buf;
+          for (const [ck, cv] of legacyDefault.context_tokens.entries()) {
+            bot.context_tokens.set(ck, cv);
+          }
+          bots.delete('default');
+          if (defaultBotTokenKey === 'default') defaultBotTokenKey = tok;
+        }
         if (item.ingress_url) bot.ingress_url = String(item.ingress_url).trim();
         if (item.access_token) bot.access_token = String(item.access_token).trim();
         if (bot.active_session && item.ingress_url) {
