@@ -202,7 +202,7 @@ async def create_dialogue_link(
     bound_role = payload.bound_role.strip() if payload.bound_role in VALID_ROLES else "guest"
     owner_mode_val = (
         1
-        if (payload.owner_mode and (channel_type == "weixin_clawbot" or bound_role == "hq_admin"))
+        if (payload.owner_mode and (payload.channel_type == "weixin_clawbot" or bound_role == "hq_admin"))
         else 0
     )
     bound_scope_dict = parse_scope_input(payload.bound_scope)
