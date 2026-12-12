@@ -170,3 +170,16 @@ class AccountRepository:
                     (access_token, expires_at, account_id)
                 )
             await conn.commit()
+
+    @staticmethod
+    async def update_email(account_id: int, new_email: str) -> None:
+        """同步更新指定托管账号的展示邮箱。"""
+        clean_email = (new_email or "").strip()
+        if not clean_email:
+            return
+        async with db_manager.get_connection() as conn:
+            await conn.execute(
+                "UPDATE accounts SET email = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (clean_email, account_id),
+            )
+            await conn.commit()

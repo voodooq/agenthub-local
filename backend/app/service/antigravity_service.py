@@ -5,7 +5,8 @@ Antigravity IDE 本地凭据管理与无缝切号服务
 """
 import os
 import json
-import shutil
+import sqlite3
+from pathlib import Path
 from typing import Any
 from ..core.logging_config import logger
 from ..repository.account_repository import AccountRepository
@@ -40,6 +41,46 @@ class AntigravityService:
                 return p
         return os.path.join(self.user_home, ".gemini", "google_accounts.json")
 
+    def _resolve_ide_state_db_path(self) -> str | None:
+        """解析跨平台 Antigravity IDE 本地状态库 state.vscdb 路径。"""
+        candidates = [
+            os.path.join(self.appdata, "Antigravity", "User", "globalStorage", "state.vscdb"),
+            os.path.join(self.user_home, "Library", "Application Support", "Antigravity", "User", "globalStorage", "state.vscdb"),
+            os.path.join(self.user_home, ".config", "Antigravity", "User", "globalStorage", "state.vscdb"),
+            "/root/.config/Antigravity/User/globalStorage/state.vscdb",
+        ]
+        for p in candidates:
+            if p and os.path.isfile(p):
+                return p
+        return None
+
+    def _detect_ide_active_email(self) -> str | None:
+        """以只读不加锁模式读取 Antigravity IDE 当前登录邮箱（绝不读取或暴露 apiKey 等敏感凭据）。"""
+        db_path = self._resolve_ide_state_db_path()
+        if not db_path:
+            return None
+        try:
+            uri = f"file:{Path(db_path).resolve().as_posix()}?immutable=1"
+            conn = sqlite3.connect(uri, uri=True, timeout=1.0)
+            try:
+                row = conn.execute(
+                    "SELECT value FROM ItemTable WHERE key = ? LIMIT 1",
+                    ("antigravityAuthStatus",),
+                ).fetchone()
+            finally:
+                conn.close()
+            if not row or not row[0]:
+                return None
+            raw_val = row[0].decode("utf-8", "ignore") if isinstance(row[0], bytes) else str(row[0])
+            data = json.loads(raw_val)
+            if isinstance(data, dict):
+                email = str(data.get("email") or "").strip()
+                if email and "@" in email:
+                    return email
+        except Exception as exc:
+            logger.debug(f"只读探测 Antigravity IDE 状态库邮箱失败（已安全忽略）: {exc}")
+        return None
+
     def detect_environment(self) -> AntigravityDetectResponse:
         """
         探测本地 Antigravity IDE 运行环境及账号凭据状态
@@ -51,23 +92,28 @@ class AntigravityService:
                 installed_path = p
                 break
 
+        ide_active_email = self._detect_ide_active_email()
         accounts_json_path = self._resolve_accounts_json_path()
         accounts_file_exists = os.path.exists(accounts_json_path)
-        active_email = None
+        cli_active_email = None
         old_emails: list[str] = []
 
         if accounts_file_exists:
             try:
                 with open(accounts_json_path, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                    active_email = data.get("active")
+                    cli_active_email = data.get("active")
                     old_emails = data.get("old", [])
             except Exception as e:
                 logger.error(f"读取 google_accounts.json 异常: {e}")
 
+        active_email = ide_active_email or cli_active_email
+        if cli_active_email and ide_active_email and cli_active_email != ide_active_email and cli_active_email not in old_emails:
+            old_emails = [cli_active_email, *old_emails]
+
         total_accounts = (1 if active_email else 0) + len(old_emails)
 
-        detected = bool(installed_path or accounts_file_exists)
+        detected = bool(installed_path or accounts_file_exists or ide_active_email)
 
         return AntigravityDetectResponse(
             detected=detected,

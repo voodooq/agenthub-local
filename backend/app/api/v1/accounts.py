@@ -239,6 +239,11 @@ async def get_antigravity_cli_status() -> dict[str, Any]:
         ),
         None,
     )
+    if imported is not None and env_info.active_email and imported.email != env_info.active_email:
+        try:
+            await AccountRepository.update_email(imported.id, env_info.active_email)
+        except Exception:
+            pass
     return {
         "cli_detected": bool(cli_bin),
         "cli_type": cli_type if cli_bin else None,
