@@ -2292,7 +2292,7 @@ function DesktopWorkbench() {
     );
     const effectiveSceneMode =
       options?.overrideSceneMode ??
-      (isExecuteUnlock && sceneMode === 'chat' ? 'agent' : sceneMode);
+      ((isIdeMode || isExecuteUnlock) && sceneMode === 'chat' ? 'agent' : sceneMode);
     if (effectiveSceneMode === 'agent' && sceneMode !== 'agent') {
       setSceneMode('agent');
       try {
@@ -4373,7 +4373,13 @@ function DesktopWorkbench() {
               type="button"
               onClick={() => {
                 setActiveNavHub('chat');
-                setIsIdeMode((v) => !v);
+                setIsIdeMode((v) => {
+                  const next = !v;
+                  if (next && sceneMode !== 'agent') {
+                    void handleSwitchSceneMode('agent');
+                  }
+                  return next;
+                });
               }}
               className={`flex items-center space-x-1 px-2.5 py-1 rounded-lg text-xs transition-all ${
                 isIdeMode && activeNavHub === 'chat'
@@ -5945,33 +5951,35 @@ function DesktopWorkbench() {
                         <Plus className="w-4 h-4" />
                       </button>
 
-                      {/* 轻量化 [ Chat | Task ] 直达分段开关 */}
-                      <div className="inline-flex items-center rounded-full bg-background/60 p-0.5 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => handleSwitchSceneMode('chat')}
-                          className={`px-3 py-1 rounded-full text-[11px] font-medium transition-all ${
-                            sceneMode === 'chat'
-                              ? 'bg-surface-50 text-foreground shadow-xs'
-                              : 'text-muted-foreground hover:text-foreground'
-                          }`}
-                          title="纯对话推演（不修改本地磁盘）"
-                        >
-                          Chat
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleSwitchSceneMode('agent')}
-                          className={`px-3 py-1 rounded-full text-[11px] font-medium transition-all ${
-                            sceneMode === 'agent'
-                              ? 'bg-emerald-500/18 text-emerald-500 dark:text-emerald-300 shadow-xs'
-                              : 'text-muted-foreground hover:text-foreground'
-                          }`}
-                          title="任务模式（可执行工具并读写工作区）"
-                        >
-                          Task
-                        </button>
-                      </div>
+                      {/* 轻量化 [ Chat | Task ] 直达分段开关（IDE 模式下固定为 Task，不展示切换） */}
+                      {!isIdeMode && (
+                        <div className="inline-flex items-center rounded-full bg-background/60 p-0.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleSwitchSceneMode('chat')}
+                            className={`px-3 py-1 rounded-full text-[11px] font-medium transition-all ${
+                              sceneMode === 'chat'
+                                ? 'bg-surface-50 text-foreground shadow-xs'
+                                : 'text-muted-foreground hover:text-foreground'
+                            }`}
+                            title="纯对话推演（不修改本地磁盘）"
+                          >
+                            Chat
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleSwitchSceneMode('agent')}
+                            className={`px-3 py-1 rounded-full text-[11px] font-medium transition-all ${
+                              sceneMode === 'agent'
+                                ? 'bg-emerald-500/18 text-emerald-500 dark:text-emerald-300 shadow-xs'
+                                : 'text-muted-foreground hover:text-foreground'
+                            }`}
+                            title="任务模式（可执行工具并读写工作区）"
+                          >
+                            Task
+                          </button>
+                        </div>
+                      )}
 
                       {/* 仅在 Task + 谋定而动 (plan_first) 时显示紧凑可点击切换微标，默认自动执行不占位 */}
                       {sceneMode === 'agent' && executionStrategy === 'plan_first' && (
