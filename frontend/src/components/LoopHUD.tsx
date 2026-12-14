@@ -136,10 +136,10 @@ export function LoopHUD({ loop, onRefresh, onResumeRun }: LoopHUDProps) {
 
   return (
     <div className="w-full mb-3 rounded-xl border border-border bg-surface-card shadow-sm overflow-hidden transition-all duration-200">
-      <div className="flex items-center justify-between px-4 py-2.5">
-        <div className="flex items-center space-x-3 min-w-0">
-          <div className="flex items-center space-x-2">
-            <span className="relative flex h-2.5 w-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2">
+        <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
+          <div className="flex items-center space-x-2 shrink-0 whitespace-nowrap">
+            <span className="relative flex h-2.5 w-2.5 shrink-0">
               {['executing', 'planning', 'verifying', 'reflecting'].includes(loop.loop_status) && (
                 <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
               )}
@@ -155,32 +155,32 @@ export function LoopHUD({ loop, onRefresh, onResumeRun }: LoopHUDProps) {
                       : 'bg-emerald-500'
               }`}></span>
             </span>
-            <span className="text-xs font-semibold tracking-wider uppercase text-muted-foreground">
+            <span className="text-xs font-semibold tracking-wider uppercase text-muted-foreground whitespace-nowrap">
               {t('Loop 自主领航舱')}
             </span>
           </div>
 
-          <span className={`text-[11px] px-2 py-0.5 rounded-full border font-medium ${badge.color}`}>
+          <span className={`text-[11px] px-2 py-0.5 rounded-full border font-medium whitespace-nowrap shrink-0 ${badge.color}`}>
             {badge.text}
           </span>
 
-          <span className="text-[11px] text-muted-foreground bg-surface-200 px-2 py-0.5 rounded border border-border">
+          <span className="text-[11px] text-muted-foreground bg-surface-200 px-2 py-0.5 rounded border border-border whitespace-nowrap shrink-0">
             {t('轮次')}: {loop.current_iteration} / {Math.max(loop.max_iterations || 10, loop.current_iteration || 0)}
           </span>
 
-          <span className="text-xs text-foreground truncate max-w-[280px] sm:max-w-[420px] font-mono">
+          <span className="text-xs text-foreground truncate min-w-[100px] max-w-[280px] sm:max-w-[420px] font-mono">
             {loop.goal_prompt}
           </span>
 
           {loop.loop_status === 'executing' && loop.scratchpad_md?.includes('Sub-Agent') && (
-            <span className="text-[10px] px-2 py-0.5 rounded-full bg-surface-200 border border-border text-foreground font-mono flex items-center space-x-1 shrink-0">
+            <span className="text-[10px] px-2 py-0.5 rounded-full bg-surface-200 border border-border text-foreground font-mono flex items-center space-x-1 shrink-0 whitespace-nowrap">
               <span className="w-1.5 h-1.5 rounded-full bg-foreground animate-pulse"></span>
               <span>只读侦察兵并发中</span>
             </span>
           )}
         </div>
 
-        <div className="flex items-center space-x-1.5 flex-shrink-0">
+        <div className="flex flex-wrap items-center gap-1.5 flex-shrink-0 whitespace-nowrap">
           {['executing', 'planning', 'verifying', 'reflecting'].includes(loop.loop_status) && (
             <button
               onClick={() => handleControl('complete')}

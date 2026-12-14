@@ -4,7 +4,7 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import dynamic from 'next/dynamic';
 import { PanelLeftClose, PanelLeftOpen } from 'lucide-react';
 import { apiFetch } from '@/utils/apiClient';
-import { FileTreePanel } from './FileTreePanel';
+import { FileTreePanel, IdeWorkspaceSummary } from './FileTreePanel';
 import { IdeEditorTab, IdeSelectionPayload } from './types';
 
 // 懒加载本地离线 Monaco 编辑器组件，避免影响对话页首屏体积与 SSR
@@ -17,11 +17,14 @@ interface IdeWorkspaceShellProps {
   isIdeMode: boolean;
   workspaceId: string | null;
   workspaceName?: string;
+  workspaces?: IdeWorkspaceSummary[];
   /** 外部通知需要刷新树或重新拉取的文件相对路径列表（由 Agent tool_end 触发） */
   externalChangedPaths?: string[];
   externalChangeSeq?: number;
   /** 外部请求在编辑器中打开指定文件（例如点击已编辑文件台账） */
   openFileRequest?: { relPath: string; seq: number } | null;
+  onSelectWorkspace?: (wsId: string) => void;
+  onWorkspaceMounted?: (newWsId: string) => Promise<void> | void;
   onDirtyStateChange?: (hasDirty: boolean) => void;
   onSendSelectionToAgent: (selection: IdeSelectionPayload) => void;
   onToast?: (msg: string, type?: 'success' | 'error' | 'info') => void;
@@ -33,9 +36,12 @@ export function IdeWorkspaceShell({
   isIdeMode,
   workspaceId,
   workspaceName,
+  workspaces = [],
   externalChangedPaths = [],
   externalChangeSeq = 0,
   openFileRequest,
+  onSelectWorkspace,
+  onWorkspaceMounted,
   onDirtyStateChange,
   onSendSelectionToAgent,
   onToast,
@@ -395,9 +401,12 @@ export function IdeWorkspaceShell({
             <FileTreePanel
               workspaceId={workspaceId}
               workspaceName={workspaceName}
+              workspaces={workspaces}
               activeFilePath={activePath}
               refreshSignal={treeRefreshSeq}
               onOpenFile={(p) => void openOrReloadFile(p)}
+              onSelectWorkspace={onSelectWorkspace}
+              onWorkspaceMounted={onWorkspaceMounted}
               onEntryRenamed={handleEntryRenamed}
               onEntryDeleted={handleEntryDeleted}
               onToast={onToast}

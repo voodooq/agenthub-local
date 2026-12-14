@@ -4466,9 +4466,39 @@ function DesktopWorkbench() {
             isIdeMode={isIdeMode}
             workspaceId={activeWorkspaceId}
             workspaceName={workspaces.find((w) => w.id === activeWorkspaceId)?.name}
+            workspaces={workspaces}
             externalChangedPaths={ideExternalChanges}
             externalChangeSeq={ideExternalChangeSeq}
             openFileRequest={ideOpenFileRequest}
+            onSelectWorkspace={(wsId) => {
+              if (wsId !== activeWorkspaceId && ideHasDirtyTabs) {
+                const ok = window.confirm(
+                  'IDE 编辑器中有未保存的文件修改，切换工作区将清空当前标签页，是否继续？'
+                );
+                if (!ok) return;
+              }
+              if (activeConvIdRef.current) {
+                convMessagesCacheRef.current.set(activeConvIdRef.current, messages);
+                convLoopCacheRef.current.set(activeConvIdRef.current, activeLoop);
+              }
+              lastStreamFactRefsRef.current = null;
+              lastStreamErrorNoticeRef.current = null;
+              lastActiveLoopSigRef.current = 'null';
+              activeConvIdRef.current = null;
+              setActiveWorkspaceId(wsId);
+              setActiveConvId(null);
+              setActiveLoop(null);
+              setMessages([]);
+              setIsStreaming(false);
+              isStreamingRef.current = false;
+            }}
+            onWorkspaceMounted={async (newWsId) => {
+              await fetchWorkspaces();
+              setActiveWorkspaceId(newWsId);
+              setActiveConvId(null);
+              setActiveLoop(null);
+              setMessages([]);
+            }}
             onDirtyStateChange={setIdeHasDirtyTabs}
             onSendSelectionToAgent={handleSendIdeSelectionToAgent}
             onToast={(msg, tp) => showFloatingToast(msg, tp || 'info', 2600)}
@@ -4480,7 +4510,7 @@ function DesktopWorkbench() {
               activeLoop.loop_status !== 'idle' &&
               (activeLoop.loop_status !== 'completed' || isLoopHudExpanded) &&
               messages.length > 0 && (
-                <div className="px-4 md:px-12 lg:px-24 pt-3">
+                <div className={isIdeMode ? 'px-3 pt-2' : 'px-4 md:px-12 lg:px-24 pt-3'}>
                   <LoopHUD
                     loop={activeLoop}
                     onRefresh={fetchActiveLoop}

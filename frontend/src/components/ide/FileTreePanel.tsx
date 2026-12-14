@@ -1,11 +1,12 @@
 'use client';
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   ChevronRight,
   ChevronDown,
   Folder,
   FolderOpen,
+  FolderInput,
   FileCode2,
   FileText,
   FileJson,
@@ -17,16 +18,27 @@ import {
   Eye,
   EyeOff,
   Loader2,
+  Check,
 } from 'lucide-react';
 import { apiFetch } from '@/utils/apiClient';
 import { IdeTreeEntry } from './types';
 
+export interface IdeWorkspaceSummary {
+  id: string;
+  name: string;
+  root_path?: string;
+  type?: string;
+}
+
 interface FileTreePanelProps {
   workspaceId: string | null;
   workspaceName?: string;
+  workspaces?: IdeWorkspaceSummary[];
   activeFilePath: string | null;
   refreshSignal?: number;
   onOpenFile: (relPath: string) => void;
+  onSelectWorkspace?: (wsId: string) => void;
+  onWorkspaceMounted?: (newWsId: string) => Promise<void> | void;
   onEntryRenamed?: (oldRelPath: string, newRelPath: string, type: 'dir' | 'file') => void;
   onEntryDeleted?: (relPath: string) => void;
   onToast?: (msg: string, type?: 'success' | 'error' | 'info') => void;
@@ -54,9 +66,12 @@ function getFileIcon(name: string) {
 export function FileTreePanel({
   workspaceId,
   workspaceName,
+  workspaces = [],
   activeFilePath,
   refreshSignal = 0,
   onOpenFile,
+  onSelectWorkspace,
+  onWorkspaceMounted,
   onEntryRenamed,
   onEntryDeleted,
   onToast,
@@ -67,6 +82,74 @@ export function FileTreePanel({
   const [showHidden, setShowHidden] = useState(false);
   const [selectedDir, setSelectedDir] = useState<string>('');
   const [rootError, setRootError] = useState<string | null>(null);
+  const [isWsDropdownOpen, setIsWsDropdownOpen] = useState(false);
+  const [isMountingFolder, setIsMountingFolder] = useState(false);
+  const wsDropdownRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!isWsDropdownOpen) return;
+    const handleClickOutside = (ev: MouseEvent) => {
+      if (wsDropdownRef.current && !wsDropdownRef.current.contains(ev.target as Node)) {
+        setIsWsDropdownOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', handleClickOutside);
+    return () => window.removeEventListener('mousedown', handleClickOutside);
+  }, [isWsDropdownOpen]);
+
+  const handleMountLocalFolder = async () => {
+    if (isMountingFolder) return;
+    setIsMountingFolder(true);
+    try {
+      const selRes = await apiFetch('/api/v1/workspaces/select-folder', { method: 'POST' });
+      const selData = await selRes.json().catch(() => ({}));
+      let chosenPath = '';
+      if (selData.headless_remote) {
+        const manual = window.prompt(
+          '当前为远程服务器环境，请输入要挂载的服务器目录路径：',
+          selData.suggested_root || ''
+        );
+        chosenPath = (manual || '').trim();
+      } else if (!selData.canceled && selData.selected_path) {
+        chosenPath = String(selData.selected_path).trim();
+      }
+      if (!chosenPath) return;
+
+      // 若该路径已在已挂载工作区列表中，直接切换过去
+      const normChosen = chosenPath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+      const existing = workspaces.find(
+        (w) =>
+          (w.root_path || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase() === normChosen
+      );
+      if (existing) {
+        onSelectWorkspace?.(existing.id);
+        onToast?.(`已切换到已挂载工作区: ${existing.name}`, 'info');
+        return;
+      }
+
+      const folderName = chosenPath.split(/[\\/]/).filter(Boolean).pop() || '本地工作区';
+      const createRes = await apiFetch('/api/v1/workspaces', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: folderName,
+          type: 'local',
+          root_path: chosenPath,
+        }),
+      });
+      if (!createRes.ok) {
+        const errData = await createRes.json().catch(() => ({}));
+        throw new Error(errData.detail || `HTTP ${createRes.status}`);
+      }
+      const created = await createRes.json();
+      await onWorkspaceMounted?.(created.id);
+      onToast?.(`已打开并挂载本地工作区: ${created.name || folderName}`, 'success');
+    } catch (err: any) {
+      onToast?.(`挂载本地目录失败: ${err?.message || err}`, 'error');
+    } finally {
+      setIsMountingFolder(false);
+    }
+  };
 
   const fetchDirEntries = useCallback(
     async (relDir: string, forceHidden = showHidden) => {
@@ -362,54 +445,120 @@ export function FileTreePanel({
 
   return (
     <div className="h-full flex flex-col bg-surface-50 dark:bg-[#11161b] border-r border-border overflow-hidden">
-      <div className="px-2.5 py-2 border-b border-border flex items-center justify-between gap-1 shrink-0">
-        <div className="min-w-0">
-          <div className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
+      <div className="px-2.5 py-2 border-b border-border space-y-1.5 shrink-0">
+        <div className="flex items-center justify-between gap-1">
+          <span className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground shrink-0">
             工作区文件
+          </span>
+          <div className="flex items-center gap-0.5 shrink-0">
+            <button
+              type="button"
+              disabled={isMountingFolder}
+              onClick={() => void handleMountLocalFolder()}
+              title="打开本地文件夹挂载为工作区"
+              className="p-1 rounded hover:bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 transition-colors disabled:opacity-50"
+            >
+              {isMountingFolder ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <FolderInput className="w-3.5 h-3.5" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleCreate('file')}
+              title="新建文件"
+              className="p-1 rounded hover:bg-surface-200 text-muted-foreground hover:text-foreground transition-colors"
+            >
+              <FilePlus className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleCreate('dir')}
+              title="新建文件夹"
+              className="p-1 rounded hover:bg-surface-200 text-muted-foreground hover:text-foreground transition-colors"
+            >
+              <FolderPlus className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={handleRefreshAll}
+              title="刷新文件树"
+              className="p-1 rounded hover:bg-surface-200 text-muted-foreground hover:text-foreground transition-colors"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${loadingDirs.has('') ? 'animate-spin' : ''}`}
+              />
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowHidden((v) => !v)}
+              title={showHidden ? '隐藏点文件' : '显示点文件'}
+              className={`p-1 rounded hover:bg-surface-200 transition-colors ${
+                showHidden ? 'text-emerald-500' : 'text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              {showHidden ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+            </button>
           </div>
-          {workspaceName && (
-            <div className="text-[11px] text-foreground/80 truncate" title={workspaceName}>
-              {workspaceName}
-            </div>
-          )}
         </div>
-        <div className="flex items-center gap-0.5 shrink-0">
+
+        {/* 可点击的工作区切换下拉菜单 */}
+        <div ref={wsDropdownRef} className="relative">
           <button
             type="button"
-            onClick={() => void handleCreate('file')}
-            title="新建文件"
-            className="p-1 rounded hover:bg-surface-200 text-muted-foreground hover:text-foreground transition-colors"
+            onClick={() => setIsWsDropdownOpen((o) => !o)}
+            title="点击切换已挂载的工作区目录"
+            className="w-full flex items-center justify-between gap-1.5 px-2 py-1 rounded-md bg-surface-100/80 hover:bg-surface-200/80 border border-border/80 text-xs text-foreground transition-colors"
           >
-            <FilePlus className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleCreate('dir')}
-            title="新建文件夹"
-            className="p-1 rounded hover:bg-surface-200 text-muted-foreground hover:text-foreground transition-colors"
-          >
-            <FolderPlus className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowHidden((v) => !v)}
-            title={showHidden ? '隐藏点文件' : '显示点文件'}
-            className={`p-1 rounded hover:bg-surface-200 transition-colors ${
-              showHidden ? 'text-emerald-500' : 'text-muted-foreground hover:text-foreground'
-            }`}
-          >
-            {showHidden ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
-          </button>
-          <button
-            type="button"
-            onClick={handleRefreshAll}
-            title="刷新文件树"
-            className="p-1 rounded hover:bg-surface-200 text-muted-foreground hover:text-foreground transition-colors"
-          >
-            <RefreshCw
-              className={`w-3.5 h-3.5 ${loadingDirs.has('') ? 'animate-spin' : ''}`}
+            <span className="truncate font-medium">
+              {workspaceName || '选择工作区'}
+            </span>
+            <ChevronDown
+              className={`w-3.5 h-3.5 text-muted-foreground shrink-0 transition-transform ${
+                isWsDropdownOpen ? 'rotate-180' : ''
+              }`}
             />
           </button>
+
+          {isWsDropdownOpen && (
+            <div className="absolute left-0 right-0 top-full mt-1 z-50 max-h-64 overflow-y-auto rounded-lg border border-border bg-background dark:bg-[#161c22] shadow-xl py-1">
+              {workspaces.length === 0 ? (
+                <div className="px-3 py-2 text-[11px] text-muted-foreground">暂无已挂载工作区</div>
+              ) : (
+                workspaces.map((ws) => {
+                  const isCur = ws.id === workspaceId;
+                  return (
+                    <button
+                      key={ws.id}
+                      type="button"
+                      onClick={() => {
+                        setIsWsDropdownOpen(false);
+                        if (!isCur) {
+                          onSelectWorkspace?.(ws.id);
+                        }
+                      }}
+                      className={`w-full text-left px-2.5 py-1.5 text-xs flex items-center justify-between gap-2 transition-colors ${
+                        isCur
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-medium'
+                          : 'text-foreground/85 hover:bg-surface-200/70'
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate">{ws.name}</div>
+                        {ws.root_path && (
+                          <div className="text-[10px] text-muted-foreground truncate font-mono">
+                            {ws.root_path}
+                          </div>
+                        )}
+                      </div>
+                      {isCur && <Check className="w-3.5 h-3.5 text-emerald-500 shrink-0" />}
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          )}
         </div>
       </div>
 
