@@ -7,7 +7,7 @@ from .v1 import (
     models, settings, sync, system, memories, workspaces, loop, skills,
     artifacts, scheduled, experiences, agents, swarms, processes, knowledge,
     kb_lifecycle, external_expert_gateway, wiki, audio, mobile, biz_sql, schema_profiles, dialogue_wiki, personal_assistant,
-    master_edge, master_admin, edge, desktop
+    master_edge, master_admin, edge, desktop, workspace_files
 )
 
 api_router = APIRouter(prefix="/api/v1")
@@ -29,6 +29,7 @@ api_router.include_router(processes.router)
 api_router.include_router(agents.router)
 api_router.include_router(swarms.router)
 api_router.include_router(workspaces.router)
+api_router.include_router(workspace_files.router)
 api_router.include_router(loop.router)
 api_router.include_router(skills.router)
 api_router.include_router(experiences.router)

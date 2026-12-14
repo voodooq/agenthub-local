@@ -100,6 +100,8 @@ import { SessionTimelineRail } from '@/components/SessionTimelineRail';
 
 import { GeneratedFileChip } from '@/components/GeneratedFileChip';
 import { EditedFilesCard } from '@/components/EditedFilesCard';
+import { IdeWorkspaceShell } from '@/components/ide/IdeWorkspaceShell';
+import { IdeSelectionPayload } from '@/components/ide/types';
 import { DeliverablesCard } from '@/components/DeliverablesCard';
 import { useVerifiedWorkspacePaths } from '@/hooks/useVerifiedWorkspacePaths';
 import { buildActiveSystemOverride } from '@/utils/personalityHelper';
@@ -246,6 +248,11 @@ function DesktopWorkbench() {
   const prevCanvasOpenRef = useRef(false);
   const [showScrollToBottomBtn, setShowScrollToBottomBtn] = useState(false);
   const [copiedUserMsgKey, setCopiedUserMsgKey] = useState<string | null>(null);
+  const [isIdeMode, setIsIdeMode] = useState(false);
+  const [ideHasDirtyTabs, setIdeHasDirtyTabs] = useState(false);
+  const [ideExternalChanges, setIdeExternalChanges] = useState<string[]>([]);
+  const [ideExternalChangeSeq, setIdeExternalChangeSeq] = useState(0);
+  const [ideOpenFileRequest, setIdeOpenFileRequest] = useState<{ relPath: string; seq: number } | null>(null);
   const [isPlusMenuOpen, setIsPlusMenuOpen] = useState(false);
   const plusMenuRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -773,6 +780,46 @@ function DesktopWorkbench() {
       }).catch(() => {});
     },
     []
+  );
+
+  // 将工具事件或台账中的 Windows/POSIX 路径统一归一化为工作区 POSIX 相对路径
+  const normalizeToWorkspaceRelPath = useCallback(
+    (rawPath: string, workspaceRootPath?: string): string => {
+      let norm = String(rawPath || '').replace(/\\/g, '/').trim();
+      const rootNorm = String(workspaceRootPath || '')
+        .replace(/\\/g, '/')
+        .replace(/\/+$/, '');
+      if (rootNorm) {
+        const normLow = norm.toLowerCase();
+        const rootLow = rootNorm.toLowerCase();
+        if (normLow.startsWith(`${rootLow}/`)) {
+          norm = norm.slice(rootNorm.length + 1);
+        } else if (normLow === rootLow) {
+          norm = '';
+        }
+      }
+      return norm.replace(/^\.\//, '').replace(/^\/+/, '');
+    },
+    []
+  );
+
+  // IDE 编辑器「发送选区给 Agent」：仅填充到输入框并聚焦，不自动发送
+  const handleSendIdeSelectionToAgent = useCallback(
+    (sel: IdeSelectionPayload) => {
+      const snippet = `请结合以下工作区代码（\`${sel.relPath}\` 第 ${sel.startLine}-${sel.endLine} 行）协助处理：\n\`\`\`\n${sel.selectedText}\n\`\`\``;
+      setInputPrompt((prev) => {
+        const nextText = prev.trim() ? `${prev.trimEnd()}\n\n${snippet}\n` : `${snippet}\n`;
+        setTimeout(() => {
+          if (textareaRef.current) {
+            textareaRef.current.focus();
+            textareaRef.current.setSelectionRange(nextText.length, nextText.length);
+          }
+        }, 40);
+        return nextText;
+      });
+      showFloatingToast(`已将 ${sel.relPath} 选区代码填入右侧输入框`, 'info', 2000);
+    },
+    [showFloatingToast]
   );
 
   // 用户在方案卡片中确认批准步骤清单并启动自主执行
@@ -2970,6 +3017,20 @@ function DesktopWorkbench() {
                 'approval_required'
               );
             }
+            if (
+              parsed.type === 'tool_end' &&
+              parsed.status !== 'rejected' &&
+              parsed.status !== 'denied' &&
+              (parsed.name === 'write_local_file' || parsed.name === 'replace_in_file') &&
+              parsed.file_path
+            ) {
+              const wsObj = workspaces.find((w) => w.id === activeWorkspaceId);
+              const rel = normalizeToWorkspaceRelPath(String(parsed.file_path), wsObj?.root_path);
+              if (rel) {
+                setIdeExternalChanges([rel]);
+                setIdeExternalChangeSeq((s) => s + 1);
+              }
+            }
             updateStreamMessages((prev) => {
               const updated = [...prev];
               const last = updated[updated.length - 1];
@@ -4081,6 +4142,12 @@ function DesktopWorkbench() {
         onSelectNavHub={(hub) => setActiveNavHub(hub)}
         onOpenCloudWiki={() => setActiveNavHub('llmwiki')}
         onSelectWorkspace={(wsId) => {
+          if (wsId !== activeWorkspaceId && ideHasDirtyTabs) {
+            const ok = window.confirm(
+              'IDE 编辑器中有未保存的文件修改，切换工作区将清空当前标签页，是否继续？'
+            );
+            if (!ok) return;
+          }
           if (activeConvIdRef.current) {
             convMessagesCacheRef.current.set(activeConvIdRef.current, messages);
             convLoopCacheRef.current.set(activeConvIdRef.current, activeLoop);
@@ -4301,6 +4368,24 @@ function DesktopWorkbench() {
                 </button>
               )}
 
+            {/* IDE 代码工作台模式切换按钮 */}
+            <button
+              type="button"
+              onClick={() => {
+                setActiveNavHub('chat');
+                setIsIdeMode((v) => !v);
+              }}
+              className={`flex items-center space-x-1 px-2.5 py-1 rounded-lg text-xs transition-all ${
+                isIdeMode && activeNavHub === 'chat'
+                  ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 font-medium border border-emerald-500/30'
+                  : 'text-muted-foreground hover:text-foreground hover:bg-surface-200/70'
+              }`}
+              title="切换 IDE 代码编辑工作台（左侧文件树 + 中间编辑器 + 右侧 Agent）"
+            >
+              <FolderGit2 className="w-3.5 h-3.5" />
+              <span className="text-[12px]">IDE 模式</span>
+            </button>
+
             {/* Canvas 画布极简入口 */}
             <button
               onClick={() => setCanvasState((prev) => ({ ...prev, isOpen: !prev.isOpen }))}
@@ -4377,7 +4462,17 @@ function DesktopWorkbench() {
         {activeNavHub === 'market' && <CapabilityMarketView />}
 
         {activeNavHub === 'chat' && (
-          <>
+          <IdeWorkspaceShell
+            isIdeMode={isIdeMode}
+            workspaceId={activeWorkspaceId}
+            workspaceName={workspaces.find((w) => w.id === activeWorkspaceId)?.name}
+            externalChangedPaths={ideExternalChanges}
+            externalChangeSeq={ideExternalChangeSeq}
+            openFileRequest={ideOpenFileRequest}
+            onDirtyStateChange={setIdeHasDirtyTabs}
+            onSendSelectionToAgent={handleSendIdeSelectionToAgent}
+            onToast={(msg, tp) => showFloatingToast(msg, tp || 'info', 2600)}
+          >
             {/* 顶部长程任务领航舱 (Loop HUD)：运行中或等待审批时展示；完成后默认收起至顶栏徽标防遮挡正文 */}
             {activeConvId &&
               activeLoop &&
@@ -5012,7 +5107,17 @@ function DesktopWorkbench() {
                                   workspaceId={activeWorkspaceId}
                                   conversationId={activeConvId}
                                   turnId={msg.turn_id}
-                                  onPreviewFile={(targetPath) => handlePreviewGeneratedFile(targetPath)}
+                                  onPreviewFile={(targetPath) => {
+                                    if (isIdeMode) {
+                                      const wsObj = workspaces.find((w) => w.id === activeWorkspaceId);
+                                      const rel = normalizeToWorkspaceRelPath(targetPath, wsObj?.root_path);
+                                      if (rel) {
+                                        setIdeOpenFileRequest({ relPath: rel, seq: Date.now() });
+                                        return;
+                                      }
+                                    }
+                                    handlePreviewGeneratedFile(targetPath);
+                                  }}
                                   onReverted={(toastText) => {
                                     invalidateVerification();
                                     showFloatingToast(toastText, 'success', 3600);
@@ -5025,7 +5130,17 @@ function DesktopWorkbench() {
                                   filePaths={verifiedDeliverablePaths}
                                   workspaceId={activeWorkspaceId}
                                   verifiedMap={verifiedMap}
-                                  onPreviewFile={(targetPath) => handlePreviewGeneratedFile(targetPath)}
+                                  onPreviewFile={(targetPath) => {
+                                    if (isIdeMode) {
+                                      const wsObj = workspaces.find((w) => w.id === activeWorkspaceId);
+                                      const rel = normalizeToWorkspaceRelPath(targetPath, wsObj?.root_path);
+                                      if (rel) {
+                                        setIdeOpenFileRequest({ relPath: rel, seq: Date.now() });
+                                        return;
+                                      }
+                                    }
+                                    handlePreviewGeneratedFile(targetPath);
+                                  }}
                                   onSavedToast={(toastText) => showFloatingToast(toastText, 'success', 3800)}
                                 />
                               )}
@@ -6020,7 +6135,7 @@ function DesktopWorkbench() {
                 </div>
               </div>
             </div>
-          </>
+          </IdeWorkspaceShell>
         )}
       </main>
 
