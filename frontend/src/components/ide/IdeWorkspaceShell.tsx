@@ -57,8 +57,12 @@ export function IdeWorkspaceShell({
   const [activePath, setActivePath] = useState<string | null>(null);
   const tabsRef = useRef<IdeEditorTab[]>([]);
   const activePathRef = useRef<string | null>(null);
+  const onToastRef = useRef(onToast);
+  const onDirtyStateChangeRef = useRef(onDirtyStateChange);
   tabsRef.current = tabs;
   activePathRef.current = activePath;
+  onToastRef.current = onToast;
+  onDirtyStateChangeRef.current = onDirtyStateChange;
 
   // 切换工作区时重置标签页状态
   useEffect(() => {
@@ -69,8 +73,8 @@ export function IdeWorkspaceShell({
   // 同步通知父页面是否存在未保存的脏标签页
   useEffect(() => {
     const hasDirty = tabs.some((t) => !t.readonly && t.content !== t.savedContent);
-    onDirtyStateChange?.(hasDirty);
-  }, [tabs, onDirtyStateChange]);
+    onDirtyStateChangeRef.current?.(hasDirty);
+  }, [tabs]);
 
   const openOrReloadFile = useCallback(
     async (relPath: string, { silentExternalUpdate = false }: { silentExternalUpdate?: boolean } = {}) => {
@@ -143,12 +147,12 @@ export function IdeWorkspaceShell({
         );
       } catch (err: any) {
         if (!silentExternalUpdate) {
-          onToast?.(`打开文件失败: ${err?.message || err}`, 'error');
+          onToastRef.current?.(`打开文件失败: ${err?.message || err}`, 'error');
           setTabs((prev) => prev.filter((t) => t.relPath !== cleanRel));
         }
       }
     },
-    [workspaceId, onToast]
+    [workspaceId]
   );
 
   // 响应外部请求打开文件（如点击对话中的已编辑文件台账）
@@ -213,7 +217,7 @@ export function IdeWorkspaceShell({
                   : t
               )
             );
-            onToast?.('文件已被外部修改，请在 Diff 视图中确认保留版本', 'info');
+            onToastRef.current?.('文件已被外部修改，请在 Diff 视图中确认保留版本', 'info');
             return;
           }
         }
@@ -237,13 +241,13 @@ export function IdeWorkspaceShell({
           )
         );
         setTreeRefreshSeq((s) => s + 1);
-        onToast?.(`已保存 ${target.name}`, 'success');
+        onToastRef.current?.(`已保存 ${target.name}`, 'success');
       } catch (err: any) {
         setTabs((prev) => prev.map((t) => (t.relPath === relPath ? { ...t, isSaving: false } : t)));
-        onToast?.(`保存失败: ${err?.message || err}`, 'error');
+        onToastRef.current?.(`保存失败: ${err?.message || err}`, 'error');
       }
     },
-    [workspaceId, onToast]
+    [workspaceId]
   );
 
   // 容器及窗口层拦截 Ctrl+S / Cmd+S（仅在 IDE 模式下生效），避免焦点不在编辑器内部时误触浏览器“另存为”

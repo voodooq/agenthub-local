@@ -85,6 +85,10 @@ export function FileTreePanel({
   const [isWsDropdownOpen, setIsWsDropdownOpen] = useState(false);
   const [isMountingFolder, setIsMountingFolder] = useState(false);
   const wsDropdownRef = useRef<HTMLDivElement | null>(null);
+  const onToastRef = useRef(onToast);
+  onToastRef.current = onToast;
+  const expandedDirsRef = useRef(expandedDirs);
+  expandedDirsRef.current = expandedDirs;
 
   useEffect(() => {
     if (!isWsDropdownOpen) return;
@@ -176,7 +180,7 @@ export function FileTreePanel({
         if (relDir === '') {
           setRootError(err?.message || '无法加载工作区目录');
         } else {
-          onToast?.(`加载目录失败: ${err?.message || err}`, 'error');
+          onToastRef.current?.(`加载目录失败: ${err?.message || err}`, 'error');
         }
       } finally {
         setLoadingDirs((prev) => {
@@ -186,29 +190,32 @@ export function FileTreePanel({
         });
       }
     },
-    [workspaceId, showHidden, onToast]
+    [workspaceId, showHidden]
   );
 
-  // 切换工作区或显隐配置时重置树状态并加载根目录
+  const fetchDirEntriesRef = useRef(fetchDirEntries);
+  fetchDirEntriesRef.current = fetchDirEntries;
+
+  // 仅当工作区或隐藏文件开关变化时才重置并重载根目录，避免流式渲染触发树形闪动
   useEffect(() => {
     setChildrenByDir({});
     setExpandedDirs(new Set(['']));
     setSelectedDir('');
     setRootError(null);
     if (workspaceId) {
-      void fetchDirEntries('');
+      void fetchDirEntriesRef.current('');
     }
-  }, [workspaceId, showHidden, fetchDirEntries]);
+  }, [workspaceId, showHidden]);
 
-  // 外部变更信号（例如 Agent 修改文件后）刷新当前已展开的目录
+  // 外部变更信号（例如 Agent 修改文件后）静默增量刷新已展开的目录，不清空现有节点
   useEffect(() => {
     if (!workspaceId || refreshSignal === 0) return;
-    const dirsToRefresh = Array.from(expandedDirs);
+    const dirsToRefresh = Array.from(expandedDirsRef.current);
     if (!dirsToRefresh.includes('')) dirsToRefresh.unshift('');
     dirsToRefresh.forEach((d) => {
-      void fetchDirEntries(d);
+      void fetchDirEntriesRef.current(d);
     });
-  }, [refreshSignal, workspaceId, expandedDirs, fetchDirEntries]);
+  }, [refreshSignal, workspaceId]);
 
   const handleToggleDir = (dirRelPath: string) => {
     setSelectedDir(dirRelPath);
