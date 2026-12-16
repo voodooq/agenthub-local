@@ -7,11 +7,12 @@
 """
 import os
 import re
+import shutil
 import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from ..core.logging_config import logger
 from ..core.runtime_paths import get_bundle_root, get_writable_app_root
 from ..extensions.skill_loader import DEPRECATED_OLD_SKILL_IDS
@@ -233,7 +234,9 @@ class SkillService:
         if parsed.get("updated_at"):
             record["updated_at"] = parsed["updated_at"]
         if include_content:
-            sop_text = parsed.get("sop_content", "")
+            raw_sop_text = parsed.get("sop_content", "")
+            record["raw_sop_content"] = raw_sop_text
+            sop_text = raw_sop_text
             if has_playbook:
                 try:
                     pb_raw = playbook_file.read_text(encoding="utf-8", errors="replace").strip()
@@ -518,33 +521,35 @@ class SkillService:
 
         return deleted
 
-    def save_workspace_skill(
+    def _resolve_workspace_skill_dir(self, clean_name: str) -> Path | None:
+        """定位工作区（L2）中指定技能的目录。"""
+        if not self.workspace_root:
+            return None
+        for rel in ("skills", ".agenthub/skills"):
+            cand = self.workspace_root / rel / clean_name
+            if (cand / "SKILL.md").is_file():
+                return cand
+        return None
+
+    def _write_skill_dir(
         self,
-        skill_name: str,
+        target_dir: Path,
+        clean_name: str,
+        scope: Literal["workspace", "global"],
         command: str,
         description: str,
         sop_content: str,
         version: str = "1.0.0",
         updated_at: str | None = None,
         mcp_servers: list[str] | None = None,
+        snapshot_source: str = "api_save",
     ) -> dict[str, Any]:
-        """
-        在当前工作区物理路径下持久化保存一个 L2 专属 Skill（支持绑定多个 MCP 服务）
-        """
-        if not self.workspace_root:
-            raise ValueError("未指定工作区物理路径，无法创建工作区专属技能")
-
-        clean_name = re.sub(r"[^\w\-]", "", skill_name.strip().lower())
-        if not clean_name:
-            raise ValueError("技能名称无效")
-
-        # 优先保存在工作区主流根目录 skills/
-        target_dir = self.workspace_root / "skills" / clean_name
+        """将 Skill 元数据与 SOP 正文原子落盘至指定目录（含版本快照与缓存失效）。"""
         target_dir.mkdir(parents=True, exist_ok=True)
         skill_file = target_dir / "SKILL.md"
         if skill_file.is_file():
             from .skill_version_service import snapshot_skill_before_write
-            snapshot_skill_before_write(target_dir, source="api_save")
+            snapshot_skill_before_write(target_dir, source=snapshot_source)
 
         cmd = command.strip()
         if not cmd.startswith("/"):
@@ -570,9 +575,9 @@ class SkillService:
             f"---\n\n"
             f"{sop_content.strip()}\n"
         )
-        skill_file.write_text(file_body, encoding="utf-8")
+        skill_file.write_text(file_body, encoding="utf-8", newline="\n")
         invalidate_skill_file_cache(skill_file)
-        logger.info(f"成功保存工作区专属技能: {skill_file} (mcp_servers={clean_mcps})")
+        logger.info(f"成功保存技能 ({scope}): {skill_file} (mcp_servers={clean_mcps})")
 
         return {
             "name": clean_name,
@@ -580,26 +585,154 @@ class SkillService:
             "version": norm_ver,
             "description": description.strip(),
             "mcp_servers": clean_mcps,
-            "scope": "workspace",
+            "scope": scope,
             "file_path": str(skill_file),
         }
+
+    def save_workspace_skill(
+        self,
+        skill_name: str,
+        command: str,
+        description: str,
+        sop_content: str,
+        version: str = "1.0.0",
+        updated_at: str | None = None,
+        mcp_servers: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """
+        在当前工作区物理路径下持久化保存一个 L2 专属 Skill（支持绑定多个 MCP 服务）
+        """
+        if not self.workspace_root:
+            raise ValueError("未指定工作区物理路径，无法创建工作区专属技能")
+
+        clean_name = re.sub(r"[^\w\-]", "", skill_name.strip().lower())
+        if not clean_name:
+            raise ValueError("技能名称无效")
+
+        # 优先保存在工作区主流根目录 skills/
+        target_dir = self.workspace_root / "skills" / clean_name
+        return self._write_skill_dir(
+            target_dir=target_dir,
+            clean_name=clean_name,
+            scope="workspace",
+            command=command,
+            description=description,
+            sop_content=sop_content,
+            version=version,
+            updated_at=updated_at,
+            mcp_servers=mcp_servers,
+            snapshot_source="api_save",
+        )
+
+    def save_skill(
+        self,
+        skill_name: str,
+        command: str,
+        description: str,
+        sop_content: str,
+        version: str = "1.0.0",
+        updated_at: str | None = None,
+        mcp_servers: list[str] | None = None,
+        scope: Literal["workspace", "global"] | None = None,
+    ) -> dict[str, Any]:
+        """更新或保存指定作用域（workspace / global）的 Skill 内容并返回最新详情。"""
+        clean_name = re.sub(r"[^\w\-]", "", skill_name.strip().lower())
+        if not clean_name:
+            raise ValueError("技能名称无效")
+
+        resolved_scope = scope
+        if resolved_scope is None:
+            if self._resolve_workspace_skill_dir(clean_name):
+                resolved_scope = "workspace"
+            elif (self.project_root / "skills" / clean_name / "SKILL.md").is_file():
+                resolved_scope = "global"
+            else:
+                resolved_scope = "workspace"
+
+        if resolved_scope == "global":
+            target_dir = self.project_root / "skills" / clean_name
+        elif resolved_scope == "workspace":
+            if not self.workspace_root:
+                raise ValueError("未指定工作区物理路径，无法保存工作区专属技能")
+            target_dir = self._resolve_workspace_skill_dir(clean_name) or (self.workspace_root / "skills" / clean_name)
+        else:
+            raise ValueError("无效的技能作用域，仅支持 workspace 或 global")
+
+        result = self._write_skill_dir(
+            target_dir=target_dir,
+            clean_name=clean_name,
+            scope=resolved_scope,
+            command=command,
+            description=description,
+            sop_content=sop_content,
+            version=version,
+            updated_at=updated_at,
+            mcp_servers=mcp_servers,
+            snapshot_source="api_update",
+        )
+        return self.get_skill_detail(clean_name) or result
+
+    def switch_skill_scope(
+        self,
+        skill_name: str,
+        target_scope: Literal["workspace", "global"],
+    ) -> dict[str, Any] | None:
+        """在工作区专属 (L2) 与全局底座 (L1) 之间切换技能作用域。"""
+        clean_name = re.sub(r"[^\w\-]", "", skill_name.strip().lower())
+        if not clean_name:
+            raise ValueError("技能名称无效")
+        if target_scope not in ("workspace", "global"):
+            raise ValueError("无效的目标作用域，仅支持 workspace 或 global")
+
+        l1_dir = self.project_root / "skills" / clean_name
+        l2_dir = self._resolve_workspace_skill_dir(clean_name)
+
+        if target_scope == "global":
+            if l2_dir and (l2_dir / "SKILL.md").is_file():
+                if (l1_dir / "SKILL.md").is_file():
+                    from .skill_version_service import snapshot_skill_before_write
+                    snapshot_skill_before_write(l1_dir, source="scope_switch")
+                l1_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(l2_dir / "SKILL.md", l1_dir / "SKILL.md")
+                l2_knowledge = l2_dir / "knowledge"
+                if l2_knowledge.is_dir():
+                    shutil.copytree(l2_knowledge, l1_dir / "knowledge", dirs_exist_ok=True)
+                # 移除工作区覆盖副本，避免 L2 继续遮蔽提升后的 L1 全局底座
+                shutil.rmtree(l2_dir, ignore_errors=True)
+                invalidate_skill_file_cache()
+                logger.info(f"技能 `{clean_name}` 已从工作区专属提升为全局底座: {l1_dir}")
+                return self.get_skill_detail(clean_name)
+            if (l1_dir / "SKILL.md").is_file():
+                return self.get_skill_detail(clean_name)
+            return None
+
+        # target_scope == "workspace"
+        if not self.workspace_root:
+            raise ValueError("未指定工作区物理路径，无法切换为工作区专属技能")
+        if l2_dir and (l2_dir / "SKILL.md").is_file():
+            return self.get_skill_detail(clean_name)
+        if not (l1_dir / "SKILL.md").is_file():
+            return None
+
+        target_l2_dir = self.workspace_root / "skills" / clean_name
+        target_l2_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(l1_dir / "SKILL.md", target_l2_dir / "SKILL.md")
+        l1_knowledge = l1_dir / "knowledge"
+        if l1_knowledge.is_dir():
+            shutil.copytree(l1_knowledge, target_l2_dir / "knowledge", dirs_exist_ok=True)
+        invalidate_skill_file_cache()
+        logger.info(f"技能 `{clean_name}` 已派生为当前工作区专属覆盖: {target_l2_dir}")
+        return self.get_skill_detail(clean_name)
 
     def update_workspace_skill_mcp_servers(
         self,
         skill_name: str,
         mcp_servers: list[str],
     ) -> dict[str, Any] | None:
-        """原地更新工作区已有 SKILL.md 的关联 MCP 服务列表（保留原版本、描述与 SOP 正文）。"""
-        if not self.workspace_root:
-            raise ValueError("未指定工作区物理路径，无法更新工作区技能")
-
+        """原地更新已有 SKILL.md（支持工作区专属与全局底座）的关联 MCP 服务列表。"""
         skill_dir = self.resolve_skill_dir(skill_name)
         if not skill_dir:
             return None
-        try:
-            skill_dir.resolve().relative_to(self.workspace_root.resolve())
-        except ValueError:
-            raise PermissionError("全局底座技能受保护，仅支持修改工作区专属技能的关联 MCP")
 
         skill_file = skill_dir / "SKILL.md"
         if not skill_file.is_file():

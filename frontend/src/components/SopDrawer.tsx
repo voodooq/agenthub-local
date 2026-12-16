@@ -7,11 +7,15 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  FolderOpen,
+  Globe,
   History,
   Loader2,
+  Pencil,
   Puzzle,
   RotateCcw,
   RotateCw,
+  Save,
   Trash2,
   X,
 } from 'lucide-react';
@@ -97,6 +101,15 @@ export function SopDrawer({
   const [selectedMcpServers, setSelectedMcpServers] = useState<string[]>([]);
   const [savingMcps, setSavingMcps] = useState(false);
 
+  // 原地编辑内容 & 作用域切换状态
+  const [isEditing, setIsEditing] = useState(false);
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [switchingScope, setSwitchingScope] = useState(false);
+  const [editCommand, setEditCommand] = useState('');
+  const [editVersion, setEditVersion] = useState('1.0.0');
+  const [editDescription, setEditDescription] = useState('');
+  const [editSopContent, setEditSopContent] = useState('');
+
   useEffect(() => {
     setSelectedMcpServers(Array.isArray(liveSkill?.mcp_servers) ? liveSkill.mcp_servers : []);
   }, [liveSkill?.name, liveSkill?.mcp_servers]);
@@ -168,6 +181,7 @@ export function SopDrawer({
   useEffect(() => {
     setLiveSkill(skill);
     setViewMode('sop');
+    setIsEditing(false);
     setVersions([]);
     setVersionsError(null);
     setExpandedVersionId(null);
@@ -348,6 +362,128 @@ export function SopDrawer({
     }
   };
 
+  const handleStartEdit = () => {
+    if (!liveSkill) return;
+    setEditCommand(liveSkill.command || `/${liveSkill.name}`);
+    setEditVersion(liveSkill.version || '1.0.0');
+    setEditDescription(liveSkill.description || '');
+    setEditSopContent(liveSkill.raw_sop_content ?? loadedSop ?? '');
+    setViewMode('sop');
+    setIsEditing(true);
+    setActionBanner(null);
+  };
+
+  const handleSaveEdit = async () => {
+    if (!liveSkill) return;
+    if (!editCommand.trim()) {
+      setActionBanner({ type: 'error', text: t('快捷指令不能为空') });
+      return;
+    }
+    if (!editSopContent.trim()) {
+      setActionBanner({ type: 'error', text: t('SOP 执行规程正文不能为空') });
+      return;
+    }
+    setSavingEdit(true);
+    setActionBanner(null);
+    try {
+      const res = await apiFetch(
+        `/api/v1/skills/${encodeURIComponent(liveSkill.name)}`,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            workspace_id: workspaceId || null,
+            command: editCommand.trim(),
+            version: editVersion.trim() || '1.0.0',
+            description: editDescription.trim(),
+            sop_content: editSopContent,
+            mcp_servers: selectedMcpServers,
+            scope: liveSkill.scope,
+          }),
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setActionBanner({ type: 'error', text: data?.detail || t('保存技能内容失败') });
+        return;
+      }
+      const updatedSkill: SkillItem = {
+        ...liveSkill,
+        ...(data?.skill || {}),
+      };
+      setLiveSkill(updatedSkill);
+      setLoadedSop(updatedSkill.sop_content ?? editSopContent);
+      setIsEditing(false);
+      invalidateWorkspaceSkills(workspaceId);
+      onSkillUpdated?.(updatedSkill);
+      setActionBanner({
+        type: 'success',
+        text: t(`已保存技能「${updatedSkill.name}」(v${updatedSkill.version || editVersion})，历史版本已自动快照备份。`),
+      });
+    } catch {
+      setActionBanner({ type: 'error', text: t('保存技能内容请求异常') });
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  const handleSwitchScope = async (targetScope: 'workspace' | 'global') => {
+    if (!liveSkill || liveSkill.scope === targetScope || switchingScope) return;
+    if (targetScope === 'workspace' && !workspaceId) {
+      setActionBanner({ type: 'error', text: t('当前未选定工作区，无法切换为工作区专属') });
+      return;
+    }
+    const confirmMsg =
+      targetScope === 'global'
+        ? t(`确定将技能「${liveSkill.name}」提升为「全局底座」吗？当前工作区的同名覆盖副本将被合并移除，所有工作区均将使用此版本。`)
+        : t(`确定将技能「${liveSkill.name}」派生为当前「工作区专属」覆盖副本吗？全局底座原文件将保留不受影响。`);
+    if (!window.confirm(confirmMsg)) {
+      return;
+    }
+    setSwitchingScope(true);
+    setActionBanner(null);
+    try {
+      const res = await apiFetch(
+        `/api/v1/skills/${encodeURIComponent(liveSkill.name)}/scope`,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            workspace_id: workspaceId || null,
+            target_scope: targetScope,
+          }),
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setActionBanner({ type: 'error', text: data?.detail || t('切换技能作用域失败') });
+        return;
+      }
+      const updatedSkill: SkillItem = {
+        ...liveSkill,
+        ...(data?.skill || {}),
+        scope: data?.skill?.scope || targetScope,
+      };
+      setLiveSkill(updatedSkill);
+      if (updatedSkill.sop_content !== undefined) {
+        setLoadedSop(updatedSkill.sop_content);
+      }
+      invalidateWorkspaceSkills(workspaceId);
+      onSkillUpdated?.(updatedSkill);
+      setActionBanner({
+        type: 'success',
+        text:
+          targetScope === 'global'
+            ? t(`已切换为「全局底座」，所有工作区已同步生效。`)
+            : t(`已切换为「工作区专属」，仅当前工作区独立维护与覆盖。`),
+      });
+    } catch {
+      setActionBanner({ type: 'error', text: t('切换技能作用域请求异常') });
+    } finally {
+      setSwitchingScope(false);
+    }
+  };
+
   const handleCopyCommand = async () => {
     if (!liveSkill.command) return;
     try {
@@ -435,6 +571,24 @@ export function SopDrawer({
         </div>
 
         <div className="flex items-center space-x-1.5 shrink-0">
+          {!isEditing ? (
+            <button
+              onClick={handleStartEdit}
+              title={t('编辑 SKILL 内容与元数据')}
+              className="px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center space-x-1 border bg-surface-100 hover:bg-surface-200 text-foreground border-border transition"
+            >
+              <Pencil className="w-3.5 h-3.5 text-emerald-500" />
+              <span>{t('编辑内容')}</span>
+            </button>
+          ) : (
+            <button
+              onClick={() => setIsEditing(false)}
+              disabled={savingEdit}
+              className="px-2.5 py-1.5 rounded-lg text-xs font-medium border bg-surface-100 hover:bg-surface-200 text-muted-foreground hover:text-foreground border-border transition disabled:opacity-50"
+            >
+              {t('取消编辑')}
+            </button>
+          )}
           <button
             onClick={handleToggleHistoryView}
             title={viewMode === 'history' ? t('返回 SOP 规程') : t('查看版本历史与回滚')}
@@ -457,14 +611,52 @@ export function SopDrawer({
         </div>
       </div>
 
-      {/* 技能描述区（随热更新与回滚实时同步） */}
+      {/* 技能描述与底座范围切换区（随热更新与回滚实时同步） */}
       <div className="px-5 py-3 border-b border-border bg-surface-100 space-y-2.5">
-        <div className="text-xs text-muted-foreground leading-relaxed whitespace-pre-wrap">
-          {liveSkill.description || t('暂无详细描述')}
+        <div className="flex items-center justify-between gap-2 pb-2 border-b border-border/60">
+          <span className="text-[11px] font-medium text-muted-foreground">
+            {t('底座范围')}
+          </span>
+          <div className="inline-flex items-center rounded-lg border border-border bg-surface-card p-0.5">
+            <button
+              type="button"
+              disabled={switchingScope || !workspaceId}
+              onClick={() => void handleSwitchScope('workspace')}
+              title={!workspaceId ? t('需先选择工作区') : t('仅在当前工作区生效（L2 覆盖）')}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium transition ${
+                liveSkill.scope === 'workspace'
+                  ? 'bg-emerald-600 text-white shadow-sm'
+                  : 'text-muted-foreground hover:text-foreground disabled:opacity-40'
+              }`}
+            >
+              <FolderOpen className="w-3 h-3" />
+              <span>{t('工作区专属')}</span>
+            </button>
+            <button
+              type="button"
+              disabled={switchingScope}
+              onClick={() => void handleSwitchScope('global')}
+              title={t('全局共享底座（L1，所有工作区可用）')}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium transition ${
+                liveSkill.scope === 'global'
+                  ? 'bg-sky-600 text-white shadow-sm'
+                  : 'text-muted-foreground hover:text-foreground disabled:opacity-40'
+              }`}
+            >
+              <Globe className="w-3 h-3" />
+              <span>{t('全局底座')}</span>
+            </button>
+          </div>
         </div>
 
-        {/* 关联 MCP 服务区（工作区专属技能支持直接多选修改，全局底座只读展示） */}
-        {liveSkill.scope === 'workspace' && workspaceId ? (
+        {!isEditing && (
+          <div className="text-xs text-muted-foreground leading-relaxed whitespace-pre-wrap">
+            {liveSkill.description || t('暂无详细描述')}
+          </div>
+        )}
+
+        {/* 关联 MCP 服务区（工作区专属与全局底座均支持直接多选修改） */}
+        {workspaceId ? (
           <div className="pt-2 border-t border-border/60 space-y-1.5">
             <div className="flex items-center justify-between">
               <span className="text-[11px] font-semibold text-foreground flex items-center gap-1.5">
@@ -555,18 +747,73 @@ export function SopDrawer({
         </div>
       )}
 
-      {/* 主内容区：SOP 正文 或 版本历史列表 */}
+      {/* 主内容区：编辑模式 | SOP 正文 | 版本历史列表 */}
       {viewMode === 'sop' ? (
-        <div className="flex-1 overflow-y-auto p-5 text-xs font-mono text-foreground whitespace-pre-wrap leading-relaxed select-text bg-surface-card">
-          {loadingSop ? (
-            <div className="flex items-center space-x-2 text-muted-foreground py-6 font-sans">
-              <Loader2 className="w-4 h-4 animate-spin text-emerald-500" />
-              <span>{t('正在按需读取 SOP 规程...')}</span>
+        isEditing ? (
+          <div className="flex-1 overflow-y-auto p-5 space-y-3 bg-surface-card">
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[11px] font-medium text-muted-foreground mb-1">
+                  {t('快捷指令 (Command)')}
+                </label>
+                <input
+                  type="text"
+                  value={editCommand}
+                  onChange={(e) => setEditCommand(e.target.value)}
+                  placeholder="/my-skill"
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-border bg-surface-50 text-xs font-mono text-foreground focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-muted-foreground mb-1">
+                  {t('版本号 (Version)')}
+                </label>
+                <input
+                  type="text"
+                  value={editVersion}
+                  onChange={(e) => setEditVersion(e.target.value)}
+                  placeholder="1.0.0"
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-border bg-surface-50 text-xs font-mono text-foreground focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                />
+              </div>
             </div>
-          ) : (
-            loadedSop || t('该技能未定义详细 SOP 执行规程。')
-          )}
-        </div>
+            <div>
+              <label className="block text-[11px] font-medium text-muted-foreground mb-1">
+                {t('技能简要描述 (Description)')}
+              </label>
+              <textarea
+                rows={2}
+                value={editDescription}
+                onChange={(e) => setEditDescription(e.target.value)}
+                placeholder={t('描述该技能的适用场景与核心能力...')}
+                className="w-full px-2.5 py-1.5 rounded-lg border border-border bg-surface-50 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-emerald-500 resize-y"
+              />
+            </div>
+            <div className="flex-1 flex flex-col">
+              <label className="block text-[11px] font-medium text-muted-foreground mb-1">
+                {t('SOP 执行规程正文 (Markdown)')}
+              </label>
+              <textarea
+                rows={14}
+                value={editSopContent}
+                onChange={(e) => setEditSopContent(e.target.value)}
+                placeholder={t('请输入 Markdown 格式的 SOP 执行规程...')}
+                className="w-full px-3 py-2 rounded-lg border border-border bg-surface-50 text-xs font-mono text-foreground leading-relaxed focus:outline-none focus:ring-1 focus:ring-emerald-500 resize-y"
+              />
+            </div>
+          </div>
+        ) : (
+          <div className="flex-1 overflow-y-auto p-5 text-xs font-mono text-foreground whitespace-pre-wrap leading-relaxed select-text bg-surface-card">
+            {loadingSop ? (
+              <div className="flex items-center space-x-2 text-muted-foreground py-6 font-sans">
+                <Loader2 className="w-4 h-4 animate-spin text-emerald-500" />
+                <span>{t('正在按需读取 SOP 规程...')}</span>
+              </div>
+            ) : (
+              loadedSop || t('该技能未定义详细 SOP 执行规程。')
+            )}
+          </div>
+        )
       ) : (
         <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-surface-card">
           <div className="flex items-center justify-between px-1">
@@ -707,7 +954,7 @@ export function SopDrawer({
       {/* 底部操作栏 */}
       <div className="p-4 border-t border-border bg-surface-50 flex items-center justify-between">
         <div>
-          {liveSkill.scope === 'workspace' && workspaceId && (
+          {liveSkill.scope === 'workspace' && workspaceId && !isEditing && (
             <button
               onClick={handleDeleteSkill}
               disabled={deleting}
@@ -718,12 +965,28 @@ export function SopDrawer({
             </button>
           )}
         </div>
-        <button
-          onClick={onClose}
-          className="px-4 py-1.5 rounded-lg bg-surface-200 hover:bg-surface-300 text-xs font-medium text-foreground transition"
-        >
-          {t('关闭')}
-        </button>
+        <div className="flex items-center space-x-2">
+          {isEditing && (
+            <button
+              onClick={() => void handleSaveEdit()}
+              disabled={savingEdit}
+              className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium transition disabled:opacity-50 flex items-center space-x-1.5"
+            >
+              {savingEdit ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Save className="w-3.5 h-3.5" />
+              )}
+              <span>{savingEdit ? t('保存中...') : t('保存修改')}</span>
+            </button>
+          )}
+          <button
+            onClick={onClose}
+            className="px-4 py-1.5 rounded-lg bg-surface-200 hover:bg-surface-300 text-xs font-medium text-foreground transition"
+          >
+            {t('关闭')}
+          </button>
+        </div>
       </div>
     </div>
   );

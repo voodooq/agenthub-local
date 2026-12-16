@@ -513,6 +513,7 @@ export interface SkillItem {
   has_sop?: boolean;
   has_playbook?: boolean;
   sop_content?: string;
+  raw_sop_content?: string;
   experience_highlights?: string;
   compatible?: boolean;
   managed_by_master?: boolean;

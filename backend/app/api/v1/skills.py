@@ -2,6 +2,7 @@
 技能 (Skills) 检索与工作区沙盒管理路由
 """
 import asyncio
+from typing import Literal
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 from ...core.logging_config import logger
@@ -37,6 +38,25 @@ class SkillRollbackRequest(BaseModel):
 
     version_id: str = Field(..., description="目标历史版本快照 ID")
     workspace_id: str | None = Field(default=None, description="可选归属工作区 ID")
+
+
+class SkillUpdateRequest(BaseModel):
+    """原地更新已有 Skill 的元数据与 SOP 正文"""
+
+    workspace_id: str | None = Field(default=None, description="可选归属工作区 ID")
+    command: str = Field(..., description="呼出快捷指令 (如 /test)")
+    version: str = Field(default="1.0.0", description="技能版本号")
+    description: str = Field(default="", description="技能简要说明")
+    sop_content: str = Field(..., description="Markdown 格式 SOP 执行规程")
+    mcp_servers: list[str] = Field(default_factory=list, description="关联绑定的 MCP 服务名称列表")
+    scope: Literal["workspace", "global"] | None = Field(default=None, description="目标写入作用域（不传则自动沿用当前作用域）")
+
+
+class SkillScopeSwitchRequest(BaseModel):
+    """切换 Skill 作用域（工作区专属 <-> 全局底座）"""
+
+    workspace_id: str | None = Field(default=None, description="当前工作区 ID")
+    target_scope: Literal["workspace", "global"] = Field(..., description="目标作用域")
 
 
 @router.get("")
@@ -101,6 +121,53 @@ async def create_workspace_skill(req: WorkspaceSkillCreateRequest):
     except Exception as e:
         logger.error(f"创建工作区技能失败: {e}")
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.put("/{name}")
+async def update_skill(name: str, req: SkillUpdateRequest):
+    """更新指定技能的指令、版本号、描述、SOP 正文及关联 MCP（支持工作区专属与全局底座）"""
+    ws_root = await WorkspaceRepository.get_root_path_by_id(req.workspace_id) if req.workspace_id else None
+    if req.workspace_id and not ws_root:
+        raise HTTPException(status_code=404, detail="工作区不存在")
+
+    service = SkillService(workspace_root=ws_root)
+    try:
+        updated = await asyncio.to_thread(
+            service.save_skill,
+            skill_name=name,
+            command=req.command,
+            description=req.description,
+            sop_content=req.sop_content,
+            version=req.version,
+            mcp_servers=req.mcp_servers,
+            scope=req.scope,
+        )
+        latest_skills = await asyncio.to_thread(service.list_all_skills, include_content=False, force_refresh=True)
+        return {"success": True, "skill": updated, "skills": latest_skills}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.put("/{name}/scope")
+async def switch_skill_scope(name: str, req: SkillScopeSwitchRequest):
+    """切换指定技能的作用域：工作区专属 (workspace) <-> 全局底座 (global)"""
+    ws_root = await WorkspaceRepository.get_root_path_by_id(req.workspace_id) if req.workspace_id else None
+    if req.workspace_id and not ws_root:
+        raise HTTPException(status_code=404, detail="工作区不存在")
+
+    service = SkillService(workspace_root=ws_root)
+    try:
+        updated = await asyncio.to_thread(
+            service.switch_skill_scope,
+            skill_name=name,
+            target_scope=req.target_scope,
+        )
+        if not updated:
+            raise HTTPException(status_code=404, detail=f"未找到技能: {name}")
+        latest_skills = await asyncio.to_thread(service.list_all_skills, include_content=False, force_refresh=True)
+        return {"success": True, "skill": updated, "skills": latest_skills}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @router.put("/{name}/mcp-servers")
