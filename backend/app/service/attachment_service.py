@@ -444,17 +444,21 @@ class AttachmentService:
                 has_truncated_rows = False
                 for s_name in sheet_names[:max_sheets]:
                     ws = wb[s_name]
-                    declared_rows = ws.max_row
-                    declared_cols = ws.max_column
+                    if hasattr(ws, "reset_dimensions"):
+                        # 规避部分导出工具将 <dimension> 错写为 A1 导致 read_only 仅读出首单元格的问题
+                        ws.reset_dimensions()
+                    declared_rows = ws.max_row if (ws.max_row and ws.max_row > 1) else None
+                    declared_cols = ws.max_column if (ws.max_column and ws.max_column > 1) else None
                     preview_lines: list[str] = []
                     row_count = 0
                     non_empty_cols = 0
-                    for row in ws.iter_rows(max_col=max_cols, values_only=True):
+                    for row in ws.iter_rows(values_only=True):
                         row_count += 1
-                        if len(row) > non_empty_cols:
-                            non_empty_cols = len(row)
+                        sliced = row[:max_cols]
+                        if len(sliced) > non_empty_cols:
+                            non_empty_cols = len(sliced)
                         if row_count <= max_rows:
-                            row_vals = ["" if v is None else str(v).replace("\n", " ") for v in row]
+                            row_vals = ["" if v is None else str(v).replace("\n", " ") for v in sliced]
                             if any(cell != "" for cell in row_vals):
                                 preview_lines.append(f"Row {row_count}: " + " | ".join(row_vals))
                         elif declared_rows and row_count >= max_rows:

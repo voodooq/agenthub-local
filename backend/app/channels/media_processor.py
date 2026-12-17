@@ -615,14 +615,17 @@ class MediaProcessor:
                 lines: list[str] = []
                 for sname in wb.sheetnames[:5]:
                     ws = wb[sname]
+                    if hasattr(ws, "reset_dimensions"):
+                        # 规避部分导出工具将 <dimension> 错写为 A1 导致 read_only 仅读出首单元格的问题
+                        ws.reset_dimensions()
                     lines.append(f"### Sheet: {sname}")
                     for r_idx, row in enumerate(ws.iter_rows(values_only=True)):
                         if r_idx >= 80:
                             lines.append("... (更多行已省略，请用 Python 脚本读取完整文件)")
                             break
-                        vals = [str(c).strip() if c is not None else "" for c in row]
+                        vals = [str(c).strip() if c is not None else "" for c in row[:12]]
                         if any(vals):
-                            lines.append(" | ".join(vals[:12]))
+                            lines.append(" | ".join(vals))
                 wb.close()
                 preview = "\n".join(lines)
             elif ext == ".docx":
