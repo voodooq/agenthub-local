@@ -26,6 +26,7 @@ interface IdeWorkspaceShellProps {
   onSelectWorkspace?: (wsId: string) => void;
   onWorkspaceMounted?: (newWsId: string) => Promise<void> | void;
   onDirtyStateChange?: (hasDirty: boolean) => void;
+  onIdeContextChange?: (ctx: { activeFile: string | null; openFiles: string[] }) => void;
   onSendSelectionToAgent: (selection: IdeSelectionPayload) => void;
   onToast?: (msg: string, type?: 'success' | 'error' | 'info') => void;
   /** 右侧插槽：复用现有 Agent 对话区 */
@@ -43,6 +44,7 @@ export function IdeWorkspaceShell({
   onSelectWorkspace,
   onWorkspaceMounted,
   onDirtyStateChange,
+  onIdeContextChange,
   onSendSelectionToAgent,
   onToast,
   children,
@@ -59,10 +61,12 @@ export function IdeWorkspaceShell({
   const activePathRef = useRef<string | null>(null);
   const onToastRef = useRef(onToast);
   const onDirtyStateChangeRef = useRef(onDirtyStateChange);
+  const onIdeContextChangeRef = useRef(onIdeContextChange);
   tabsRef.current = tabs;
   activePathRef.current = activePath;
   onToastRef.current = onToast;
   onDirtyStateChangeRef.current = onDirtyStateChange;
+  onIdeContextChangeRef.current = onIdeContextChange;
 
   // 切换工作区时重置标签页状态
   useEffect(() => {
@@ -75,6 +79,14 @@ export function IdeWorkspaceShell({
     const hasDirty = tabs.some((t) => !t.readonly && t.content !== t.savedContent);
     onDirtyStateChangeRef.current?.(hasDirty);
   }, [tabs]);
+
+  // 同步通知父页面当前 IDE 模式打开的文件列表与激活标签页路径
+  useEffect(() => {
+    onIdeContextChangeRef.current?.({
+      activeFile: activePath,
+      openFiles: tabs.map((t) => t.relPath),
+    });
+  }, [activePath, tabs]);
 
   const openOrReloadFile = useCallback(
     async (relPath: string, { silentExternalUpdate = false }: { silentExternalUpdate?: boolean } = {}) => {

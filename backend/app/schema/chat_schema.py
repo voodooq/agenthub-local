@@ -52,6 +52,7 @@ class ChatStreamRequest(BaseModel):
     caller_channel: str = Field(default="local_agent", description="接入端通道: local_agent | im_bot | web_ui | external_api")
     simulated_role: str | None = Field(default=None, description="仅 local_agent 调试用的模拟身份角色")
     simulated_scope: dict[str, Any] | str | None = Field(default=None, description="仅 local_agent 调试用的模拟作用域")
+    ide_context: dict[str, Any] | None = Field(default=None, description="AgentHub IDE 模式当前打开的工作区文件上下文")
 
 
 class ToolApprovalRequest(BaseModel):

@@ -201,6 +201,7 @@ async def chat_stream(req: ChatStreamRequest, request: Request):
                         caller_channel=req.caller_channel,
                         simulated_role=req.simulated_role,
                         simulated_scope=req.simulated_scope,
+                        ide_context=req.ide_context,
                     ):
                         await queue.put(("event", event))
                     await queue.put(("done", None))

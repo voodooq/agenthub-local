@@ -111,6 +111,33 @@ from ..tools.git_checkpoint import (
 )
 
 
+def _build_ide_context_prompt(ide_context: dict[str, Any] | None) -> str:
+    """构建 AgentHub IDE 模式沙盒上下文强绑定提示，避免模型误读外部桌面 IDE 打开的文件。"""
+    if not isinstance(ide_context, dict) or not ide_context.get("enabled"):
+        return ""
+    ws_name = str(ide_context.get("workspace_name") or "").strip() or "当前工作区"
+    active_file = str(ide_context.get("active_file") or "").strip()
+    open_files = [str(p).strip() for p in (ide_context.get("open_files") or []) if str(p).strip()]
+
+    lines = [
+        "### [AgentHub IDE 模式沙盒上下文强绑定（最高优先级）]",
+        f"- 当前所处环境：AgentHub 内置 IDE 模式（工作区：{ws_name}）。",
+    ]
+    if active_file:
+        lines.append(f"- **当前激活打开的文件（相对沙盒根目录）**：`{active_file}`")
+    else:
+        lines.append("- **当前激活打开的文件**：（暂无已打开的标签页）")
+    if open_files:
+        lines.append(f"- 已打开的编辑器标签页列表：{', '.join(f'`{p}`' for p in open_files[:15])}")
+    lines.extend([
+        "- **沙盒作用域绝对隔离铁律（无论用户是否提及“当前打开的文件”）**：",
+        "  1. 在 IDE 模式下，你的一切代码检查、分析、检索、修改与命令执行，**必须且只能**限定在当前工作区沙盒目录内。",
+        "  2. 当用户未显式指定其他文件路径（例如仅说“检查一下”、“看看有什么问题”、“分析代码”等）时，默认优先围绕上述**当前激活打开的文件**（以及已打开标签页列表）展开分析，必要时仅检索当前沙盒工作区内的相关文件。",
+        "  3. **严禁**越出当前沙盒工作区去读取、猜测或引用外部桌面应用（如 Antigravity IDE / VS Code 等其他进程）或历史记忆中的非本沙盒项目/文件。",
+    ])
+    return "\n".join(lines)
+
+
 class AgentRuntime:
     """微内核智能体双层循环编排器"""
 
@@ -1058,6 +1085,7 @@ class AgentRuntime:
         endpoint_token: str | None = None,
         simulated_role: str | None = None,
         simulated_scope: dict[str, Any] | str | None = None,
+        ide_context: dict[str, Any] | None = None,
         im_context: dict[str, str] | None = None,
         owner_mode: bool = False,
     ) -> AsyncGenerator[dict[str, Any], None]:
@@ -1719,6 +1747,11 @@ class AgentRuntime:
                 system_override = f"{system_override}{auth_hint}" if system_override else auth_hint
             except Exception as biz_gate_err:
                 logger.warning(f"[AutoOntology] 专家业务数据门控检查异常: {biz_gate_err}")
+
+        # AgentHub IDE 模式沙盒上下文强绑定：确保“当前打开的文件”严格指向当前沙盒编辑器激活页，避免误读外部桌面 IDE
+        ide_prompt = _build_ide_context_prompt(ide_context)
+        if ide_prompt:
+            system_override = f"{ide_prompt}\n\n{system_override}" if system_override else ide_prompt
 
         # 轻量追问引导约定：仅在桌面端最终答复末尾输出 2~3 条下一步引导（IM 渠道不需要卡片，省去冗余 Token）
         if not is_planning_phase and not swarm_role and caller_identity.channel != "im_bot":

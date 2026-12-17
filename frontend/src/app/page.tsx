@@ -250,6 +250,10 @@ function DesktopWorkbench() {
   const [copiedUserMsgKey, setCopiedUserMsgKey] = useState<string | null>(null);
   const [isIdeMode, setIsIdeMode] = useState(false);
   const [ideHasDirtyTabs, setIdeHasDirtyTabs] = useState(false);
+  const ideContextRef = useRef<{ activeFile: string | null; openFiles: string[] }>({
+    activeFile: null,
+    openFiles: [],
+  });
   const [ideExternalChanges, setIdeExternalChanges] = useState<string[]>([]);
   const [ideExternalChangeSeq, setIdeExternalChangeSeq] = useState(0);
   const [ideOpenFileRequest, setIdeOpenFileRequest] = useState<{ relPath: string; seq: number } | null>(null);
@@ -2527,6 +2531,14 @@ function DesktopWorkbench() {
                  workspaces.find((w) => w.id === activeWorkspaceId)?.bound_agent_id ||
                  undefined),
           swarm_id: effectiveSwarmMode ? (activeSwarmId || null) : null,
+          ide_context: isIdeMode
+            ? {
+                enabled: true,
+                workspace_name: workspaces.find((w) => w.id === activeWorkspaceId)?.name || '',
+                active_file: ideContextRef.current.activeFile,
+                open_files: ideContextRef.current.openFiles,
+              }
+            : null,
           is_retry: isRetry,
           force_live: Boolean(options?.forceLive),
           attachments: currentAttachments.map((a) => ({
@@ -4506,6 +4518,9 @@ function DesktopWorkbench() {
               setMessages([]);
             }}
             onDirtyStateChange={setIdeHasDirtyTabs}
+            onIdeContextChange={(ctx) => {
+              ideContextRef.current = ctx;
+            }}
             onSendSelectionToAgent={handleSendIdeSelectionToAgent}
             onToast={(msg, tp) => showFloatingToast(msg, tp || 'info', 2600)}
           >
