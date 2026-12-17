@@ -56,11 +56,20 @@ def _clean_im_system_artifacts(text: str) -> str:
     t = _re.sub(r"\[已折叠命令[\s\S]*?\]", "", t)
     t = _re.sub(r"\[已更新工作草稿纸[\s\S]*?\]", "", t)
     t = _re.sub(r"\[连续精读切片[\s\S]*?\]", "", t)
+    # 剥离模型协议残余标记（如 </tool_call>、<tool_call...>、</slot>、</think>、DSML 等）
+    t = _re.sub(r"<tool_call\b[^>]*>[\s\S]*?</tool_call>", "", t, flags=_re.IGNORECASE)
+    t = _re.sub(r"\[tool_call\b[^\]]*\][\s\S]*?\[/tool_call\]", "", t, flags=_re.IGNORECASE)
+    t = _re.sub(r"[<\[]tool_call\b(?![\s\S]*?[<\[]/tool_call[>\]])[\s\S]*$", "", t, flags=_re.IGNORECASE)
+    t = _re.sub(r"</?tool_call\b[^>]*>", "", t, flags=_re.IGNORECASE)
+    t = _re.sub(r"\[/?tool_call\b[^\]]*\]", "", t, flags=_re.IGNORECASE)
+    t = _re.sub(r"</?(?:tool_code|slot|think|thinking)\b[^>]*>", "", t, flags=_re.IGNORECASE)
+    t = _re.sub(r"</?\s*(?:[\uFF5C|]+\s*DSML\b|\s*DSML\s*[\uFF5C|]+)[^>]*>", "", t, flags=_re.IGNORECASE)
     # 剥离自证清白口吻与机械免责
     t = _re.sub(r"以上信息均来自本地知识库真实文档元数据[，,]\s*未编造[。.]?", "", t)
     t = _re.sub(r"以上数据均来自真实文档[，,]\s*未编造[。.]?", "", t)
     t = _re.sub(r"以上信息均来自本地知识库真实文档[，,]\s*未编造[。.]?", "", t)
     t = _re.sub(r"如果您需要查看某份规程的具体章节内容[，,]?\s*可以告诉我[，,]?\s*我帮您进一步读取[。.]?", "", t)
+    t = _re.sub(r"\n{3,}", "\n\n", t)
     return t.strip()
 
 
@@ -554,14 +563,17 @@ class ChannelGateway:
                 )
 
                 async def _flush_stream_segment(seg_raw: str) -> None:
+                    cleaned_seg = _clean_im_system_artifacts(seg_raw)
+                    if not cleaned_seg:
+                        return
                     fmt_seg, seg_chunks = format_for_im_channel(
-                        seg_raw, max_chunk_chars=getattr(adapter, "max_chunk_chars", 1500)
+                        cleaned_seg, max_chunk_chars=getattr(adapter, "max_chunk_chars", 1500)
                     )
                     if not fmt_seg:
                         return
                     streamed_segments.append(fmt_seg)
                     seg_out = OutboundMessage(
-                        raw_markdown=seg_raw,
+                        raw_markdown=cleaned_seg,
                         formatted_text=fmt_seg,
                         chunks=seg_chunks or [fmt_seg],
                         metadata={"stream_segment": len(streamed_segments)},
